@@ -229,18 +229,19 @@ scratch branch's CI run before main), never assume it. **A CI red that turns gre
 defect until reproduced**: reproduce it (the test looped, under load) before the next push, and the
 push ask names it — two such reds closed as "cause unknown" were real races, and main stayed red
 for eight hours.
-Push as `git [-C <dir>] push <remote> <ref>…`. The checks run in git's pre-push hook, which reads
-the exact refs a push sends; `--no-verify` is held. `--activate` writes it into the repository, or
-— where `core.hooksPath` names a user-level directory — prints the `--install-pre-push` command
-that writes it there. **Ask the user before you run `--install-pre-push`**: it writes into their
-hooks directory (their own `pre-push` is kept and runs after it). Where `core.hooksPath` points
-into a repository or comes from system or command-line config, no hook is written and the Bash
-guard reads the command instead: a push with no refspec, `--all`, a ref moved earlier in the command, other git options
-before `push`, a `GIT_*` variable, a `pushd`, `sudo`/`xargs`, a script, stdin or computed string
-fed to a shell, a computed command name, or a `cd` to a directory the command computes is held,
-since what it would send cannot be read from it. With the hook in place the Bash guard still reads
-a push whose command changes git's environment or config, and holds the forms that hide how git
-runs, as which user or host, or in which repository.
+Push as `git push <remote> <ref>…` in a command of its own, perhaps after `cd <dir> &&`; its output
+may go to a file or through `tail`/`grep`. Any other push is held, with or without git's hook:
+beside another command, after `git -C`, a wrapper or an assignment (`env -i`, `HOME=`), in a script,
+a shell fed a file or string, an alias or `eval`, or run as another user, session, host or
+container (`sudo`, `systemd-run`, `ssh`, a `.exe`, `git submodule foreach`) — what runs first may
+change what it sends. The checks run in git's pre-push hook, which reads the exact refs a push
+sends; `--no-verify` is held. `--activate` writes it into the repository, or — where
+`core.hooksPath` names a user-level directory — prints the `--install-pre-push` command that writes
+it there. **Ask the user before you run `--install-pre-push`**: it writes into their hooks
+directory (their own `pre-push` is kept and runs after it). Where `core.hooksPath` points into a
+repository or comes from system or command-line config, no hook is written and the Bash guard
+checks the push's refs against the gate logs itself: a push with no refspec, `--all` or the
+matching refspec `:` is held there, since what it would send cannot be read from it.
 **Every gate run — yours included — goes through `gate.py`**, its log read by its last `exit=` line and a grep
 for failing tests, never piped through `tail` or `head` (`failure-modes` F31): one lead piped 22
 gates through `tail`, and one hid the lint error of a red commit. A gate log is never edited — a
@@ -265,8 +266,9 @@ first-proposed fix that would have crashed at every launch (`failure-modes` F70)
 
 **Outward actions are the user's, each time.** A push, a PR closed or merged, a branch deleted, an
 issue closed, a release: ask for each when it happens — an earlier answer authorizes only what its
-option named. While a route is active the hook asks the user before your `gh pr close|merge`,
-`gh issue close|delete`, `gh release create|delete|edit|upload`, `gh repo delete|archive|rename`, a
+option named. While a route is active the hook asks the user before your `gh pr close|create|merge`,
+`gh issue close|comment|delete`, `gh release create|delete|edit|upload`,
+`gh repo archive|create|delete|rename`, `gh workflow run`, `glab mr merge`, `glab release create`, a
 `gh api` write, `--delete-branch` or a remote branch delete by `git push`, and refuses them to every
 route agent. **Why:** a lead closed nine
 dependency-update PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer
@@ -275,6 +277,11 @@ dependency-update PRs with `--delete-branch`, unasked, 16 minutes after the user
 **CI**, after you push (an outward action — yours and the user's): one background blocking watch
 (`gh run watch <run-id> --exit-status`, or the CI's equivalent) — one notification, no polling loop;
 on red read only the failed job's log (`gh run view <run-id> --log-failed`).
+
+A command that may leave a process running (a status or start script, a server) runs as
+`timeout -k 10 <seconds> bash -c '<command>'` around the whole pipeline, or with its output
+redirected to a file: a call moved to the background reports only when its pipeline ends, so a child
+holding a pipe keeps the lead waiting for a notification that never comes.
 
 ## Registering the phase
 - Run an **unwired-producer audit** (every new public producer has a production caller) before the

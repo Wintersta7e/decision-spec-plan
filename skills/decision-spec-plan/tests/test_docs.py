@@ -56,6 +56,196 @@ def role_rules(path: Path) -> str:
     return "" if start is None else "\n".join(lines[start:]).rstrip("\n")
 
 
+def flat(text: str) -> str:
+    """Text with Python's adjacent string literals joined and whitespace collapsed."""
+    return " ".join(re.sub(r'"\s*\n\s*"', "", text).split())
+
+
+def hook_git_seconds() -> float:
+    """HOOK_GIT_SECONDS as dsp_route/common.py assigns it: the deadline's one owner."""
+    tree = ast.parse((SCRIPTS / "dsp_route/common.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "HOOK_GIT_SECONDS"
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, int | float)
+        ):
+            return float(node.value.value)
+    return 0.0
+
+
+# Texts the push's host cases, its reader and its deadline replaced: a text that came
+# back would describe the old guard (file, the text as it stood, whitespace collapsed).
+SUPERSEDED = (
+    (
+        SCRIPTS / "push_guard.py",
+        (
+            "(the repository's own pre-push hook, if any, is kept as "
+            "`pre-push.dsp-orig` and runs after it; none is written where "
+            "core.hooksPath is set)"
+        ),
+    ),
+    (
+        SCRIPTS / "push_guard.py",
+        (
+            "While that hook is in place the command guard leaves a push to it and "
+            "holds only what would skip it: `--no-verify`, and a command that names "
+            "CLAUDECODE or hooks."
+        ),
+    ),
+    (
+        SCRIPTS / "push_guard.py",
+        (
+            "core.hooksPath is set: no pre-push hook installed; push_guard.py reads "
+            "each push command instead"
+        ),
+    ),
+    (
+        PLUGIN / "references/execution.md",
+        (
+            "Where the repository sets `core.hooksPath` no hook is installed, and the "
+            "Bash guard reads the command instead:"
+        ),
+    ),
+    (
+        PLUGIN / "references/gates.md",
+        (
+            "and a repository with `core.hooksPath` set gets no hook: there the Bash "
+            "hook reads each push command instead, and holds the forms it cannot read."
+        ),
+    ),
+    (PLUGIN / "references/gates.md", "Every check that throws lets the call through"),
+    (
+        REPO / "README.md",
+        "git's `pre-push`, written into the repository by `--activate`",
+    ),
+    (
+        REPO / "README.md",
+        "every push, where the repository's hooks live elsewhere (`core.hooksPath`)",
+    ),
+    (SCRIPTS / "dsp_route/outward.py", "`gh pr create`/`issue create`."),
+    (SCRIPTS / "route_state.py", "A check that fails lets the call through."),
+)
+SUPERSEDED_ROWS = 10
+# ...and what each file says in their place
+REPLACED = (
+    (
+        SCRIPTS / "push_guard.py",
+        (
+            "where `core.hooksPath` names a user-level directory, `route_state.py "
+            "--install-pre-push` writes the same hook there on the user's answer"
+        ),
+    ),
+    (
+        SCRIPTS / "push_guard.py",
+        (
+            "While that hook is in place the command guard leaves a push that is the "
+            "whole command to it, but holds one with `--no-verify`"
+        ),
+    ),
+    (
+        PLUGIN / "references/execution.md",
+        "**Ask the user before you run `--install-pre-push`**",
+    ),
+    (
+        PLUGIN / "references/execution.md",
+        "Push as `git push <remote> <ref>…` in a command of its own",
+    ),
+    (
+        PLUGIN / "references/execution.md",
+        (
+            "A command that may leave a process running (a status or start script, a "
+            "server) runs as `timeout -k 10 <seconds> bash -c '<command>'`"
+        ),
+    ),
+    (
+        PLUGIN / "references/gates.md",
+        "Git's pre-push hook checks every push where git runs it",
+    ),
+    (
+        PLUGIN / "references/gates.md",
+        "a push a non-shell program makes (`python3 rel.py`) is not seen",
+    ),
+    (
+        PLUGIN / "references/gates.md",
+        (
+            "a check whose pass would let a push, an outward action or a find-only "
+            "agent's write through holds instead"
+        ),
+    ),
+    (
+        REPO / "README.md",
+        (
+            "per repository by `--activate`, or in your user-level hooks directory by "
+            "`--install-pre-push`"
+        ),
+    ),
+    (REPO / "README.md", "where git runs no hook of this plugin"),
+    (SCRIPTS / "dsp_route/outward.py", "`gh issue create`."),
+    (
+        SCRIPTS / "route_state.py",
+        (
+            "A check that fails lets the call through, except a safety check whose "
+            "git passes the deadline: it holds"
+        ),
+    ),
+)
+REPLACED_ROWS = 12
+# What `push_guard.py --help` names: the three host cases, the forms the reader holds
+# and the stated limit.
+GUARD_HELP = (
+    "(per repository;",
+    "`route_state.py --install-pre-push` writes the same hook there",
+    "Where git runs no shim",
+    "`env -i`",
+    "`HOME=",
+    "`sudo`",
+    "`systemd-run`",
+    "`ssh`",
+    "a `.exe`",
+    "`git submodule foreach`",
+    "`bash < f`",
+    "an alias the command defines",
+    "(`python3 rel.py`) is not seen",
+)
+GUARD_HELP_ROWS = 13
+# The lead's count, before this section's docs were written, of the permission-prompt
+# notifications the route's event records hold: "pass" — one was recorded while only an
+# agent's call was open, so the hooks do see an agent's prompt, and gates.md's section
+# on Claude Code internals claims no blind spot and keeps its earlier bytes.
+B0A_VERDICT = "pass"
+B0A_SENTENCES = (
+    "The skill cannot see an agent's permission prompt; only the user's terminal shows "
+    "it. A lead that is idle sees nothing either: no hook of the lead fires."
+)
+INTERNALS = (
+    "## What depends on Claude Code internals\n"
+    "\n"
+    "The budget hold, the ETAs, the answer tally, the own-jobs wait, the context stop "
+    "and\n"
+    "`usage_report.py` read the session transcripts "
+    "(`~/.claude/projects/*/<session>.jsonl`), a format\n"
+    "Claude Code does not document. When it changes, those checks go quiet rather than "
+    "wrong: each one\n"
+    "that cannot read a record lets the call through. The push gate, the gate runner "
+    "and the stage\n"
+    "checkers read only git and the planning directory.\n"
+)
+
+
+def section(text: str, heading: str) -> str:
+    """The section of a markdown text from its heading line to the next `## ` one."""
+    head = re.search(f"^{re.escape(heading)}$", text, re.MULTILINE)
+    if not head:
+        return ""
+    nxt = re.search(r"^## ", text[head.end() :], re.MULTILINE)
+    return (
+        text[head.start() : head.end() + nxt.start()] if nxt else text[head.start() :]
+    )
+
+
 class PluginFiles(support.Sandbox):
     """Checks of the plugin's shipped files against each other."""
 
@@ -532,6 +722,64 @@ class PluginFiles(support.Sandbox):
         text = " ".join(section.split())
         said = "requests nothing but its own server"
         self.ok(f"README's Monitor section says {said!r}", said in text, text)
+
+    @in_checkout
+    def test_push_texts_are_true(self) -> None:
+        """The texts that describe the push say what the guard does (AC-P13-2-14).
+
+        No superseded text came back, each replacement is there, `--help` names the
+        host cases, the held forms, the stated limit and the deadline, and the deadline
+        gates.md states is the one dsp_route/common.py owns.
+        """
+        texts: dict[Path, str] = {}
+
+        def text(path: Path) -> str:
+            if path not in texts:
+                texts[path] = flat(path.read_text(encoding="utf-8"))
+            return texts[path]
+
+        for path, gone in SUPERSEDED:
+            self.ok(f"{path.name}: no {gone!r}", flat(gone) not in text(path))
+        n_gone = len(SUPERSEDED)
+        self.ok(f"{n_gone} superseded texts", n_gone == SUPERSEDED_ROWS)
+        for path, said in REPLACED:
+            self.ok(f"{path.name} says {said!r}", flat(said) in text(path))
+        self.ok(f"{len(REPLACED)} replacements", len(REPLACED) == REPLACED_ROWS)
+        guard = flat(self.py("push_guard.py", "--help").out)
+        for said in GUARD_HELP:
+            self.ok(f"push_guard.py --help names {said!r}", said in guard)
+        self.ok(f"{len(GUARD_HELP)} --help names", len(GUARD_HELP) == GUARD_HELP_ROWS)
+        self.ok(
+            "route_state.py --help names --install-pre-push",
+            "--install-pre-push" in self.py("route_state.py", "--help").out,
+        )
+        n = hook_git_seconds()
+        gates = text(PLUGIN / "references/gates.md")
+        stated = [float(m[1]) for m in re.finditer(r"\b(\d+) s deadline", gates)]
+        self.ok(
+            f"gates.md states the deadline: {stated} = [{n:g}]",
+            n > 0 and stated == [n],
+        )
+        self.ok(
+            f"push_guard.py --help states a {n:g} s deadline",
+            f"a {n:g} s deadline (`HOOK_GIT_SECONDS`" in guard,
+        )
+
+    def test_b0a_branch(self) -> None:
+        """gates.md states the agent-prompt blind spot only where the count found one.
+
+        AC-P13-2-18: with the count's verdict a pass, the section on Claude Code
+        internals keeps its earlier bytes; not settled, it carries the two sentences.
+        """
+        gates = (PLUGIN / "references/gates.md").read_text(encoding="utf-8")
+        internals = section(gates, "## What depends on Claude Code internals")
+        if B0A_VERDICT == "pass":
+            self.ok("the internals section keeps its bytes", internals == INTERNALS)
+        else:
+            self.ok(
+                "the internals section states the blind spot",
+                B0A_SENTENCES in flat(internals),
+            )
 
     def test_skill_fits_a_compaction(self) -> None:
         """SKILL.md stays under the size a compaction re-attaches."""

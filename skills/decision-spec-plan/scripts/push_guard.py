@@ -32,8 +32,9 @@ x.sh`, `source x`, three files deep), a file fed to a shell, and a git alias rea
 what it runs — each in the repository its `cd`s and `-C`s reach (shell_cmd.py reads the
 command as bash does: a pipeline's `cd` stays in its subshell, a `cd` that fails skips
 only its `&&` chain). A push is checked only when it is the whole command: one `git push
-…` with static words, perhaps after `cd <path> &&`, with no assignment, wrapper or git
-option before `push`, no `--receive-pack` or `--exec`, and no input redirect; its output
+…` with static words, perhaps after `cd <path> &&`, with no assignment (`HOME=<dir>`;
+a `DSP_SKIP_*` bypass aside), wrapper (`env -i`, `nohup`) or git option before `push`,
+no `--receive-pack` or `--exec`, and no input redirect; its output
 may go to a file a static word names (`2>&1`, `>f`), never one that decides how git
 checks it (its hooks, config, repository or this guard), and through one pipeline of
 `tail`, `head`, `grep`, `rg`, `wc` or a bare `cat`.
@@ -57,9 +58,9 @@ an alias the command defines are read. A `cd` to a fresh `mktemp` directory leav
 push in no route's repository.
 
 Where git runs no shim (a project's hooks directory, `system`-scope hooks, an install
-the user declined) the reader is the only check: a non-shell program that pushes
-(`python3 rel.py`) is not seen, and forms it cannot read pass. It reads files, never
-runs one.
+the user declined) the reader is the only check: it holds the forms above, but a push a
+non-shell program makes (`python3 rel.py`) is not seen and passes. It reads files,
+never runs one.
 
 Why: on 2026-10-07 a lead pushed main twice without a gate and both CI runs went red; CI
 confirms a state already proven green locally, it never discovers one (failure-modes
@@ -82,6 +83,9 @@ holds one with `--no-verify`; where it is not, the command guard checks that pus
 refs against the gate logs itself, and holds one with no refspec or the matching
 refspec `:`.
 
+Every git call of one run shares a 30 s deadline (`HOOK_GIT_SECONDS` in
+dsp_route/common.py); past it a route's command or push is blocked, naming the timeout.
+
 Bypass, only on the user's explicit word: DSP_SKIP_PUSH_GUARD=1 in the command skips
 both checks; DSP_SKIP_REVIEW=1 skips only the review. Both reach the hook as environment
 variables. While a route is active, the command guard asks the user to approve a push
@@ -97,12 +101,11 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
-import subprocess
 import sys
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import NamedTuple, cast
 
+from dsp_route import common
 from shell_cmd import (
     OUTPUTS,
     REDIRECTS,
@@ -307,20 +310,13 @@ def _json_object(text: str) -> dict[str, object]:
     return cast("dict[str, object]", value) if isinstance(value, dict) else {}
 
 
-def run_git(repo: StrPath, *args: str) -> subprocess.CompletedProcess[str]:
-    """Return git run in repo, its stdout and stderr captured."""
-    return subprocess.run(
-        [shutil.which("git") or "git", "-C", os.fspath(repo), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-
 def git(repo: StrPath, *args: str) -> str | None:
-    """Return git's stripped stdout in repo, or None when it fails."""
-    p = run_git(repo, *args)
-    return p.stdout.strip() if p.returncode == 0 else None
+    """Return git's stripped stdout in repo, or None when it fails (common.git).
+
+    Only the run's deadline raises (`common.GitDeadlineError`).
+    """
+    rc, out = common.git(repo, *args)
+    return out if rc == 0 else None
 
 
 def commit(repo: StrPath, rev: str) -> str | None:
@@ -683,7 +679,7 @@ def hooks_config(repo: StrPath) -> HooksPath | int | None:
     The directory is git's own resolution (hooks_dir): `~` expanded, a relative value
     against the worktree.
     """
-    p = run_git(
+    p = common.run_git(
         repo, "config", "--show-origin", "--show-scope", "--get", "core.hooksPath"
     )
     if p.returncode == 1:
@@ -707,7 +703,7 @@ def _work_tree(repo: StrPath, hooks: pathlib.Path) -> str | None:
     d = hooks
     while not d.is_dir() and d != d.parent:
         d = d.parent
-    p = run_git(d, "rev-parse", "--show-toplevel")
+    p = common.run_git(d, "rev-parse", "--show-toplevel")
     if p.returncode == 0:
         return p.stdout.strip()
     if p.returncode != GIT_FATAL or "not a git repository" not in p.stderr:
@@ -715,7 +711,7 @@ def _work_tree(repo: StrPath, hooks: pathlib.Path) -> str | None:
     for a in (d, *d.parents):
         if os.path.lexists(a / ".git"):
             return str(a)
-    listed = run_git(repo, "worktree", "list", "--porcelain")
+    listed = common.run_git(repo, "worktree", "list", "--porcelain")
     if listed.returncode != 0:
         return "unreadable"
     for line in listed.stdout.splitlines():
@@ -2091,20 +2087,34 @@ still applies).""")
 
 
 def _pre_push() -> int:
-    """Run as git's pre-push hook, at the top of the worktree; a held push exits 1."""
+    """Run as git's pre-push hook, at the top of the worktree; a held push exits 1.
+
+    Its git calls share one deadline (HOOK_GIT_SECONDS): past it the push is held.
+    """
     if os.environ.get("DSP_SKIP_PUSH_GUARD") == "1":
         return 0
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     top = str(pathlib.Path.cwd())
-    if not (marker := route_marker(top, session)):
-        return 0
-    guard = Guard(session, review_skip=os.environ.get("DSP_SKIP_REVIEW") == "1")
-    remote = sys.argv[2] if sys.argv[2:] else "origin"
-    guard.pre_push(top, marker, remote, sys.stdin)
-    if guard.blocked is None:
-        return 0
-    print(guard.report(guard.blocked), file=sys.stderr)
-    return 1
+    try:
+        with common.git_deadline(common.HOOK_GIT_SECONDS):
+            if not (marker := route_marker(top, session)):
+                return 0
+            skip = os.environ.get("DSP_SKIP_REVIEW") == "1"
+            guard = Guard(session, review_skip=skip)
+            remote = sys.argv[2] if sys.argv[2:] else "origin"
+            guard.pre_push(top, marker, remote, sys.stdin)
+            if guard.blocked is None:
+                return 0
+            print(guard.report(guard.blocked), file=sys.stderr)
+            return 1
+    except common.GitDeadlineError as e:
+        print(
+            f"[push_guard] pre-push: {e} — git took longer than "
+            f"{common.HOOK_GIT_SECONDS:g} s, so this push could not be checked — "
+            "BLOCKED. Push again; if git stays slow, find what holds it first.",
+            file=sys.stderr,
+        )
+        return 1
 
 
 def _ask(*, bypass: bool) -> None:
@@ -2126,11 +2136,33 @@ def _ask(*, bypass: bool) -> None:
 
 
 def _bash_hook() -> int:
-    """Run as the PreToolUse:Bash hook on the event on stdin; a held push exits 2."""
+    """Run as the PreToolUse:Bash hook on the event on stdin; a held push exits 2.
+
+    Its git calls share one deadline (HOOK_GIT_SECONDS): past it, while a route is
+    active, the command is blocked whatever its words; with none it passes.
+    """
     try:
         event = _json_object(sys.stdin.read())
     except ValueError:
         return 0
+    try:
+        with common.git_deadline(common.HOOK_GIT_SECONDS):
+            return _bash_event(event)
+    except common.GitDeadlineError as e:
+        if not active_route():
+            return 0
+        print(
+            f"[push_guard] {e} — git took longer than {common.HOOK_GIT_SECONDS:g} s "
+            "while a decision-spec-plan route is active, so this command's pushes "
+            "could not be checked — BLOCKED. Run it again; if git stays slow, find "
+            "what holds it (a lock, a slow PATH entry) first.",
+            file=sys.stderr,
+        )
+        return 2
+
+
+def _bash_event(event: Mapping[str, object]) -> int:
+    """Check the Bash call event names; 2 when it holds a push, else 0."""
     given = event.get("tool_input")
     given = cast("dict[str, object]", given) if isinstance(given, dict) else {}
     command = str(given.get("command") or "")
@@ -2167,6 +2199,8 @@ def _bash_hook() -> int:
             else ()
         ):
             guard.check(p)
+    except common.GitDeadlineError:
+        raise
     except Exception as e:  # noqa: BLE001 — a hook that exits 1 lets the push through
         if active_route() and re.search(r"push|git|\\", command):
             print(

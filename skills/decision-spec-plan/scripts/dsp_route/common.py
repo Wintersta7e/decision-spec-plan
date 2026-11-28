@@ -15,7 +15,7 @@ import pathlib
 import re
 import subprocess
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from typing import Literal, NotRequired, TypedDict, TypeVar, TypeVarTuple, cast
 
 MARKER = "dsp-route.json"
@@ -217,24 +217,46 @@ def git_deadline(seconds: float) -> Generator[None, None, None]:
         GIT_DEADLINE.reset(token)
 
 
-def git(repo: StrPath, *args: str, stdin: str | None = None) -> tuple[int, str]:
-    """Run git in repo, fed stdin; its exit code and its stripped stdout.
+# One bound for every git call of one hook run: ≈39× the costliest hook git call
+# measured (a 20-commit range-diff, ≈0.76 s on a Windows mount) and 1/20 of Claude
+# Code's 600 s hook default, so it fires on a hang, not on a slow repository.
+HOOK_GIT_SECONDS: float = 30
+
+
+def timed_out() -> str:
+    """Return what a hook names when its git calls passed HOOK_GIT_SECONDS."""
+    return f"git did not finish within {HOOK_GIT_SECONDS:g} s"
+
+
+def time_left(args: Sequence[str]) -> float | None:
+    """Return the seconds left for git args under `git_deadline`; None: no bound.
+
+    It raises `GitDeadlineError` once the deadline has passed.
+    """
+    deadline = GIT_DEADLINE.get()
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        msg = f"git {' '.join(args)}: deadline passed"
+        raise GitDeadlineError(msg)
+    return left
+
+
+def run_git(
+    repo: StrPath, *args: str, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Return git run in repo, fed stdin, its stdout and stderr captured.
 
     Under `git_deadline`, a call raises `GitDeadlineError` without spawning git once
     the deadline has passed, and stops a git that outlives it.
     """
-    deadline = GIT_DEADLINE.get()
-    timeout = None
-    if deadline is not None:
-        timeout = deadline - time.monotonic()
-        if timeout <= 0:
-            msg = f"git {' '.join(args)}: deadline passed"
-            raise GitDeadlineError(msg)
+    timeout = time_left(args)
     # shutil loads bz2, lzma and zlib, and the no-route hook never spawns git
     from shutil import which
 
     try:
-        r = subprocess.run(
+        return subprocess.run(
             [which("git") or "git", "-C", str(repo), *args],
             input=stdin,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
@@ -246,6 +268,11 @@ def git(repo: StrPath, *args: str, stdin: str | None = None) -> tuple[int, str]:
     except subprocess.TimeoutExpired as e:
         msg = f"git {' '.join(args)}: stopped at the deadline"
         raise GitDeadlineError(msg) from e
+
+
+def git(repo: StrPath, *args: str, stdin: str | None = None) -> tuple[int, str]:
+    """Run git in repo, fed stdin; its exit code and its stripped stdout (run_git)."""
+    r = run_git(repo, *args, stdin=stdin)
     return r.returncode, r.stdout.strip()
 
 
@@ -449,10 +476,13 @@ def failed_closed(check: Callable[[*Ts], T], *args: *Ts) -> tuple[T | None, str 
     """Return `check(*args)` and None, or None and the type of what it raised.
 
     For a check whose failure must not pass the call (the outward check): checked's
-    None read as "nothing outward" and let a command the reader raised on through.
+    None read as "nothing outward" and let a command the reader raised on through. A
+    check stopped at the deadline (GitDeadlineError) returns `timed_out()` instead.
     """
     try:
         return check(*args), None
+    except GitDeadlineError:
+        return None, timed_out()
     except (Exception, SystemExit) as e:  # noqa: BLE001
         return None, type(e).__name__
 
