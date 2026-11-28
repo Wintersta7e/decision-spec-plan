@@ -307,14 +307,19 @@ def _json_object(text: str) -> dict[str, object]:
     return cast("dict[str, object]", value) if isinstance(value, dict) else {}
 
 
-def git(repo: StrPath, *args: str) -> str | None:
-    """Return git's stripped stdout in repo, or None when it fails."""
-    p = subprocess.run(
+def run_git(repo: StrPath, *args: str) -> subprocess.CompletedProcess[str]:
+    """Return git run in repo, its stdout and stderr captured."""
+    return subprocess.run(
         [shutil.which("git") or "git", "-C", os.fspath(repo), *args],
         check=False,
         capture_output=True,
         text=True,
     )
+
+
+def git(repo: StrPath, *args: str) -> str | None:
+    """Return git's stripped stdout in repo, or None when it fails."""
+    p = run_git(repo, *args)
     return p.stdout.strip() if p.returncode == 0 else None
 
 
@@ -504,6 +509,9 @@ def route_marker(repo: StrPath, session: str) -> str | None:
 
 
 HOOK_TAG = "# decision-spec-plan pre-push"
+# the name a pre-push hook the shim replaces is kept under, run after the shim
+ORIG = "pre-push.dsp-orig"
+GIT_FATAL = 128  # git's exit on a fatal error (`not a git repository`)
 GATE = pathlib.Path(__file__).resolve().with_name("gate.py")
 # the directory of the guard the hook runs, and of the modules it imports
 GUARD_DIR = pathlib.Path(__file__).resolve().parent
@@ -539,17 +547,6 @@ def shim() -> str:
     return SHIM.format(
         tag=HOOK_TAG, guard=shlex.quote(str(pathlib.Path(__file__).resolve()))
     )
-
-
-def hook_file(repo: StrPath) -> pathlib.Path | None:
-    """Return git's pre-push hook in repo; None where core.hooksPath points elsewhere.
-
-    A tracked hooks directory (husky's) is the project's, not the route's.
-    """
-    if git(repo, "config", "core.hooksPath") is not None:
-        return None
-    hooks = git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
-    return pathlib.Path(hooks, "pre-push") if hooks else None
 
 
 def hook_installed(repo: StrPath) -> bool:
@@ -607,35 +604,208 @@ def _runs_shim(hooks: pathlib.Path | None) -> bool:
         return False
 
 
-def install_hook(repo: StrPath) -> str:
+def install_hook(repo: StrPath, install_cmd: str) -> str:
     """Install the pre-push hook (route_state.py --activate); return the line it prints.
 
     Why: the command guard reads what a push would send from the command's text, so it
     holds whatever it cannot read (`--all`, no refspec, a ref moved earlier in the
     command) — live sessions met those holds on pushes that were gated. Git hands its
-    pre-push hook the exact refs and commits instead.
+    pre-push hook the exact refs and commits instead. While core.hooksPath is set git
+    runs no repository's own hook, so nothing is written: the line names the hook git
+    runs (hooks_line), for a user-level directory with install_cmd, printed, never run.
     """
-    f = hook_file(repo)
-    if f is None:
+    hp = hooks_config(repo)
+    if isinstance(hp, HooksPath):
+        return hooks_line(repo, hp, install_cmd)
+    hooks = hooks_dir(repo) if hp is None else None
+    if hooks is None:
         return (
-            "core.hooksPath is set: no pre-push hook installed; push_guard.py reads "
-            "each push command instead"
+            "no pre-push hook installed: git cannot say where its hooks are; "
+            "push_guard.py reads each push command instead"
         )
-    orig = f.with_name("pre-push.dsp-orig")
-    if f.exists() and HOOK_TAG not in f.read_text(errors="replace"):
-        if orig.exists():
-            return (
-                f"no pre-push hook installed: {f} and {orig} both exist; push_guard.py "
-                "reads each push command instead"
-            )
+    f = hooks / "pre-push"
+    orig = f.with_name(ORIG)
+    if _clashes(f):
+        return (
+            f"no pre-push hook installed: {f} and {orig} both exist; push_guard.py "
+            "reads each push command instead"
+        )
+    _, kept = _write_shim(f)
+    kept_line = f" (the repository's own runs after it: {ORIG})" if kept else ""
+    return f"pre-push hook installed: {f}{kept_line}"
+
+
+def _foreign(f: pathlib.Path) -> bool:
+    """Whether the pre-push hook f exists and is no shim of this plugin (HOOK_TAG)."""
+    return f.exists() and HOOK_TAG not in f.read_text(errors="replace")
+
+
+def _clashes(f: pathlib.Path) -> bool:
+    """Whether a foreign pre-push hook f sits beside a kept one: the shim waits."""
+    return _foreign(f) and f.with_name(ORIG).exists()
+
+
+def _write_shim(f: pathlib.Path) -> tuple[bool, bool]:
+    """Write the shim as the pre-push hook f; return (written, kept a hook as ORIG).
+
+    One already in place (_runs_shim) is left as it is; another copy's shim (HOOK_TAG)
+    is rewritten; any other hook is renamed to ORIG first, after the caller refused a
+    clash (_clashes). The directory is created when missing.
+    """
+    orig = f.with_name(ORIG)
+    if _runs_shim(f.parent):
+        return False, orig.exists()
+    if _foreign(f):
         _ = f.rename(orig)
     f.parent.mkdir(parents=True, exist_ok=True)
     _ = f.write_text(shim())
     f.chmod(0o755)
-    kept = (
-        f" (the repository's own runs after it: {orig.name})" if orig.exists() else ""
+    return True, orig.exists()
+
+
+class HooksPath(NamedTuple):
+    """git's effective core.hooksPath: its config's scope and origin, its directory.
+
+    tree: the work tree holding the directory, "unreadable" when git cannot tell, or
+    None.
+    """
+
+    scope: str
+    origin: str
+    hooks: pathlib.Path
+    tree: str | None
+
+
+def hooks_config(repo: StrPath) -> HooksPath | int | None:
+    """Return where core.hooksPath points git's hooks in repo; None where it is unset.
+
+    An int: git's exit code when it fails otherwise (a git rejecting `--show-scope`).
+    The directory is git's own resolution (hooks_dir): `~` expanded, a relative value
+    against the worktree.
+    """
+    p = run_git(
+        repo, "config", "--show-origin", "--show-scope", "--get", "core.hooksPath"
     )
-    return f"pre-push hook installed: {f}{kept}"
+    if p.returncode == 1:
+        return None
+    if p.returncode != 0:
+        return p.returncode
+    scope, origin, value = p.stdout.rstrip("\n").split("\t", 2)
+    hooks = hooks_dir(repo)
+    if hooks is None:
+        return HooksPath(scope, origin, pathlib.Path(value), "unreadable")
+    return HooksPath(scope, origin, hooks, _work_tree(repo, hooks))
+
+
+def _work_tree(repo: StrPath, hooks: pathlib.Path) -> str | None:
+    """Return the work tree holding hooks, "unreadable" when git cannot tell, or None.
+
+    git is asked from hooks' nearest existing directory (`rev-parse --show-toplevel`,
+    which stops at a filesystem boundary); a `.git` entry in it or above it, or one of
+    repo's worktrees holding hooks, counts as well.
+    """
+    d = hooks
+    while not d.is_dir() and d != d.parent:
+        d = d.parent
+    p = run_git(d, "rev-parse", "--show-toplevel")
+    if p.returncode == 0:
+        return p.stdout.strip()
+    if p.returncode != GIT_FATAL or "not a git repository" not in p.stderr:
+        return "unreadable"
+    for a in (d, *d.parents):
+        if os.path.lexists(a / ".git"):
+            return str(a)
+    listed = run_git(repo, "worktree", "list", "--porcelain")
+    if listed.returncode != 0:
+        return "unreadable"
+    for line in listed.stdout.splitlines():
+        top = line.removeprefix("worktree ")
+        if top != line and hooks.is_relative_to(top):
+            return top
+    return None
+
+
+def hooks_line(repo: StrPath, hp: HooksPath, install_cmd: str) -> str:
+    """Return --activate's line where core.hooksPath (hp) is set: the hook git runs.
+
+    This guard's shim (hook_installed); a directory in a repository (local or worktree
+    config, or inside a work tree); a user-level one, with install_cmd; one set
+    elsewhere (system or command config). A repository's own pre-push beside it is
+    named as not run; install_cmd stays last, so it runs as printed.
+    """
+    reads = "push_guard.py reads each push command and holds the forms it cannot read"
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    own = pathlib.Path(common, "hooks") if common else None
+    # a core.hooksPath naming the repository's own hooks directory runs that hook
+    shadowed = (
+        own and (own / "pre-push").exists() and own.resolve() != hp.hooks.resolve()
+    )
+    unrun = (
+        "; the repository's own .git/hooks/pre-push is not run while core.hooksPath "
+        "is set"
+        if shadowed
+        else ""
+    )
+    if hook_installed(repo):
+        f = hp.hooks / "pre-push"
+        return f"pre-push hook in place: {f} (core.hooksPath, {hp.scope} config){unrun}"
+    if hp.scope in {"local", "worktree"} or hp.tree is not None:
+        return (
+            f"core.hooksPath points into a repository ({hp.hooks}): no pre-push hook "
+            f"written, so git does not check this route's pushes — {reads}{unrun}"
+        )
+    if hp.scope == "global":
+        return (
+            f"core.hooksPath is {hp.hooks} (global config) and holds no pre-push hook "
+            "of this copy of the plugin: push_guard.py reads each push command until "
+            f"one is installed{unrun}. Ask the user, then run: {install_cmd}"
+        )
+    return (
+        f"core.hooksPath is set in the {hp.scope} config ({hp.hooks}): no pre-push "
+        f"hook written; {reads}{unrun}"
+    )
+
+
+def install_user_hook(repo: StrPath) -> tuple[int, str]:
+    """Install the shim in the user-level hooks directory; return (exit, its line).
+
+    route_state.py --install-pre-push, on the user's answer. Every refusal comes before
+    any change: core.hooksPath unset, set by a config other than the global one, or
+    pointing into a work tree, or a pre-push beside a kept ORIG.
+    Why: while core.hooksPath is set git runs no repository's own hook, so --activate
+    cannot install one, and the command guard alone holds what it cannot read.
+    """
+    tag = "--install-pre-push:"
+    hp = hooks_config(repo)
+    if hp is None:
+        return 1, (
+            f"{tag} core.hooksPath is not set for {repo}; --activate installs the "
+            "repository's own pre-push hook"
+        )
+    scope, origin = (
+        ("unknown", "git config --show-scope failed")
+        if isinstance(hp, int)
+        else (hp.scope, hp.origin)
+    )
+    if isinstance(hp, int) or scope != "global":
+        return 1, (
+            f"{tag} core.hooksPath comes from the {scope} config ({origin}); only a "
+            "user-level hooks directory is written — nothing changed"
+        )
+    if hp.tree is not None:
+        return 1, (
+            f"{tag} {hp.hooks} is inside a git work tree ({hp.tree}); a project's "
+            "hooks directory is never written — nothing changed"
+        )
+    f = hp.hooks / "pre-push"
+    if _clashes(f):
+        return 1, f"{tag} {f} and {f.with_name(ORIG)} both exist — nothing changed"
+    written, kept = _write_shim(f)
+    if not written:
+        return 0, f"pre-push hook already in place: {f}"
+    after = f" (your own pre-push runs after it: {ORIG})" if kept else ""
+    undo = f" and rename {ORIG} back" if kept else ""
+    return 0, f"pre-push hook installed: {f}{after}. To remove: delete {f}{undo}."
 
 
 def cd(state: str | None, target: str | None, made: Collection[str] = ()) -> str | None:
@@ -1456,8 +1626,9 @@ class _Walk:
         When the command names push (pushing), or when the runner's words hold one:
         walked as a command from every word position, each word also as a command line,
         and the file fed to it as a script, each in a child of the shell. A runner of
-        another user, session, host or container (elsewhere) gives git a config the
-        guard cannot see, so its child counts as one whose config changed.
+        another user, session, host or container, or one that runs in another
+        repository (`git submodule foreach`), gives git a config the guard cannot see
+        (elsewhere), so its child counts as one whose config changed.
         """
 
         def child() -> State:
@@ -1520,7 +1691,9 @@ class _Walk:
             )
         elif program := git_runner(sub, texts):
             ws = [literal(t) for t in ["git", *texts]]
-            self._runner(Cmd([], ws), repo, program, elsewhere=False)
+            # each submodule is its own repository, with a local config of its own
+            foreach = program == "git submodule foreach"
+            self._runner(Cmd([], ws), repo, program, elsewhere=foreach)
 
 
 def walk(

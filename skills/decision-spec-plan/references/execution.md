@@ -229,14 +229,18 @@ scratch branch's CI run before main), never assume it. **A CI red that turns gre
 defect until reproduced**: reproduce it (the test looped, under load) before the next push, and the
 push ask names it — two such reds closed as "cause unknown" were real races, and main stayed red
 for eight hours.
-Push as `git [-C <dir>] push <remote> <ref>…`. The checks run in git's pre-push hook, which
-`--activate` installs and which reads the exact refs a push sends; `--no-verify` is held. Where the
-repository sets `core.hooksPath` no hook is installed, and the Bash guard reads the command
-instead: a push with no refspec, `--all`, a ref moved earlier in the command, other git options
+Push as `git [-C <dir>] push <remote> <ref>…`. The checks run in git's pre-push hook, which reads
+the exact refs a push sends; `--no-verify` is held. `--activate` writes it into the repository, or
+— where `core.hooksPath` names a user-level directory — prints the `--install-pre-push` command
+that writes it there. **Ask the user before you run `--install-pre-push`**: it writes into their
+hooks directory (their own `pre-push` is kept and runs after it). Where `core.hooksPath` points
+into a repository or comes from system or command-line config, no hook is written and the Bash
+guard reads the command instead: a push with no refspec, `--all`, a ref moved earlier in the command, other git options
 before `push`, a `GIT_*` variable, a `pushd`, `sudo`/`xargs`, a script, stdin or computed string
 fed to a shell, a computed command name, or a `cd` to a directory the command computes is held,
-since what it would send cannot be read from it. With the hook in place, only the forms that hide
-how git runs or in which repository stay held (all but the first three).
+since what it would send cannot be read from it. With the hook in place the Bash guard still reads
+a push whose command changes git's environment or config, and holds the forms that hide how git
+runs, as which user or host, or in which repository.
 **Every gate run — yours included — goes through `gate.py`**, its log read by its last `exit=` line and a grep
 for failing tests, never piped through `tail` or `head` (`failure-modes` F31): one lead piped 22
 gates through `tail`, and one hid the lint error of a red commit. A gate log is never edited — a
