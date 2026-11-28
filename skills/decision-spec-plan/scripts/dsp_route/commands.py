@@ -69,7 +69,193 @@ PUBLISHERS = {
     "docker": {"push"},
     "podman": {"push"},
     "helm": {"push"},
+    "dart": {"publish"},
+    "flutter": {"publish"},
+    "pod": {"push"},
+    "mix": {"hex.publish"},
+    "cabal": {"upload"},
+    "stack": {"upload"},
+    "conan": {"upload"},
+    # release automation that publishes by a verb
+    "changeset": {"publish"},
+    "lerna": {"publish"},
+    "goreleaser": {"release"},
 }
+# Release tools that publish on any run (outward.py: O2).
+RELEASERS = frozenset({"semantic-release", "release-it"})
+# HTTP clients: a write to a host that is not loopback is outward (outward.py: O4).
+HTTP_TOOLS = frozenset({"curl", "wget", "http", "https", "httpie", "xh", "xhs"})
+# The variables that send an HTTP client's requests through a proxy, which may be past
+# loopback (outward.py: O4); a no-proxy setting is not read.
+PROXY_VARS = (
+    *("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"),
+    *("ALL_PROXY", "all_proxy"),
+)
+# With tri, the programs that run no command their arguments name: none of their words
+# is searched for one (`echo npm publish` was held as a publish). Never a wrapper,
+# shell, interpreter, task runner, `xargs`, `find`, `watch` or `timeout`; `rg --pre X`
+# runs X on each file, so X is read as a command (_pre). ag and ack run a pager.
+DATA_ONLY = frozenset(
+    {"echo", "printf", "grep", "egrep", "fgrep", "rg", "test", "["}
+    | {"true", "false", ":"}
+)
+# The options whose value a program runs as a command (_pre): on each file it searches,
+# for its host name, as its pager or to ask for a password. ag, ack and wget take a
+# long option by any prefix of its name, rg only by the whole name.
+PROGRAM_OPTIONS = {
+    "rg": ("--pre", "--hostname-bin"),
+    "ag": ("--pager",),
+    "ack": ("--pager",),
+    "wget": ("--use-askpass",),
+}
+# The variables that name a file of options a search program or an HTTP client reads,
+# or the directory it looks for one in, or its pager: set for one (_set), K4 (a curl,
+# wget or httpie config may make any request a write). A file it finds by itself is
+# not read.
+SEARCH_ENV = {
+    "rg": ("RIPGREP_CONFIG_PATH",),
+    "ack": ("ACKRC", "ACK_OPTIONS", "ACK_PAGER", "ACK_PAGER_COLOR"),
+    "curl": ("CURL_HOME", "XDG_CONFIG_HOME", "HOME"),
+    "wget": ("WGETRC", "SYSTEM_WGETRC", "HOME"),
+    **dict.fromkeys(
+        ("http", "https", "httpie"), ("HTTPIE_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME")
+    ),
+    **dict.fromkeys(("xh", "xhs"), ("XH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME")),
+}
+# The programs that run a command their words name, by the subcommands that do (none:
+# every run), a package runner's or a container's: a computed word after one may name
+# any program, K3 (_launched). A literal name runs that program's own code, which the
+# check does not classify, as it does not any installed tool's.
+LAUNCHERS: dict[str, tuple[str, ...]] = {
+    "npx": (),
+    "bunx": (),
+    "uvx": (),
+    "npm": ("exec", "x"),
+    "pnpm": ("exec", "dlx"),
+    "yarn": ("exec", "dlx"),
+    "bun": ("x",),
+    "uv": ("tool",),
+    "pipx": ("run",),
+    "docker": ("run", "exec"),
+    "podman": ("run", "exec"),
+    "kubectl": ("run", "exec"),
+}
+# Each launcher's options that take the next word (or `=`) as a value that names no
+# program: only there, after the launch point, is a computed word a value (_launched).
+# `--entrypoint`, `-c`/`--call` and the like name the program, so are none of these.
+_CONTAINER_VALUED = frozenset(
+    [
+        "-e",
+        "--env",
+        "--env-file",
+        "-v",
+        "--volume",
+        "--mount",
+        "-w",
+        "--workdir",
+        "-u",
+        "--user",
+        "--name",
+        "-p",
+        "--publish",
+        "--network",
+        "--net",
+        "-l",
+        "--label",
+        "--label-file",
+        "--platform",
+        "-h",
+        "--hostname",
+        "--add-host",
+        "--device",
+        "--cap-add",
+        "--cap-drop",
+        "--restart",
+        "--log-driver",
+        "--log-opt",
+        "--pull",
+        "--shm-size",
+        "--tmpfs",
+        "--ulimit",
+        "--gpus",
+        "--ipc",
+        "--pid",
+        "--security-opt",
+        "--stop-signal",
+        "--runtime",
+        "--dns",
+        "--expose",
+        "--cpus",
+        "-m",
+        "--memory",
+        "--cidfile",
+        "--detach-keys",
+        "--volumes-from",
+        "-a",
+        "--attach",
+        "--group-add",
+        "--ip",
+        "--mac-address",
+    ]
+)
+LAUNCH_VALUED = {
+    "docker": _CONTAINER_VALUED,
+    "podman": _CONTAINER_VALUED,
+    "kubectl": frozenset(
+        [
+            "-n",
+            "--namespace",
+            "-c",
+            "--container",
+            "--context",
+            "--cluster",
+            "--kubeconfig",
+            "--image",
+            "--env",
+            "--port",
+            "-l",
+            "--labels",
+            "--restart",
+            "--image-pull-policy",
+            "--request-timeout",
+            "-s",
+            "--server",
+            "--user",
+            "--as",
+        ]
+    ),
+    **dict.fromkeys(
+        ("npx", "npm"), frozenset({"-p", "--package", "-w", "--workspace"})
+    ),
+    "pnpm": frozenset({"--package", "--filter", "-C", "--dir"}),
+    "yarn": frozenset({"-p", "--package", "--cwd"}),
+    **dict.fromkeys(("bunx", "bun"), frozenset({"-p", "--package"})),
+    **dict.fromkeys(
+        ("uvx", "uv"),
+        frozenset(
+            [
+                "--from",
+                "--with",
+                "--python",
+                "-p",
+                "--index-url",
+                "--extra-index-url",
+                "--index",
+                "--directory",
+                "--project",
+            ]
+        ),
+    ),
+    "pipx": frozenset({"--spec", "--python", "--pip-args", "--index-url"}),
+}
+# How many words that are neither options nor their values a launcher reads after its
+# launch point before the program's words start (_launched), 1 where not named: the
+# program itself, or docker's image or container. kubectl reads its options past the
+# pod's name up to the program, `uv tool` its `run` first.
+LAUNCH_ARGS = {"kubectl": 2, "uv": 2}
+# The launchers whose computed subcommand may be the one that launches: K3
+# (_launched). A package manager's is read as its publish verb (outward.py: O2).
+LAUNCH_SUBCOMMANDS = frozenset({"docker", "podman", "kubectl", "pipx"})
 # How many script files deep a command's scripts are read.
 SCRIPT_DEPTH = 3
 # The hosts' command-line tools: `glab`'s review notes are held like `gh`'s (F104).
@@ -86,15 +272,27 @@ RUNNERS = {
 FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir"}
 # The interpreters whose program the reader reads: a file's text word by word, a body
 # (`-c`, `-e`) the same way and for what starts a process (SPAWNS).
-INTERPRETERS = re.compile(r"python(?:[23](?:\.\d+)?)?|nodejs|node|perl|ruby")
+INTERPRETERS = re.compile(r"(?:python|pypy)(?:[23](?:\.\d+)?)?|nodejs|node|perl|ruby")
 # What in an interpreter body may start a process, which may run any command: the
-# design's names, `popen`, perl's `qx`, ruby's `%x`, and the lookups that reach a call
-# without spelling its name (`__import__`, `getattr`, `eval`). A name counts inside a
-# longer one, in any case: bounded, `os.posix_spawn` and `create_subprocess_shell`
-# passed.
+# design's names, `popen`, perl's `qx`, ruby's `%x`, and each language's dynamic
+# dispatch, which reaches a call by a name it builds: python's `__import__`, `getattr`
+# (`__getattribute__`), `__dict__`, `builtins`, `eval`, `exec`, `compile`, `globals()`,
+# `vars()`, `locals()`, `methodcaller`, `attrgetter`; node's computed member call
+# (`x[n](`), `Function(`, a `require(` or `import(` of no literal name; ruby's `send`,
+# `public_send`, `const_get`, `.method(`; php's `call_user_func`, `create_function`,
+# `$f(`, `->$m(`; lua's `load`, `loadstring`, `loadfile`, `dofile`; perl's `&$f`,
+# `&{…}`, `->$m`. A name counts inside a longer one, in any case: bounded,
+# `os.posix_spawn` and `create_subprocess_shell` passed; `compile` and lua's loaders
+# only alone (`re.compile`, `json.load` name no call).
 SPAWNS = re.compile(
     r"subprocess|spawn|popen|fork|exec|system|pty|child_process|open3|__import__"
-    r"|importlib|getattr|eval|\bqx\b|`|%x\W",
+    r"|importlib|getattr|eval|\bqx\b|`|%x\W"
+    r"|__dict__|builtins|(?<![\w.])compile\b|(?<![\w.])(?:globals|vars|locals)\s*\("
+    r"|methodcaller|attrgetter|\]\s*\(|(?-i:\bFunction\s*\()"
+    r"|(?<![\w.$])(?:require\s*\(|import\()(?!\s*(?:\"[^\"]*\"|'[^']*')\s*\))"
+    r"|\.send\b|__send__|public_send|const_get|\.method\s*\("
+    r"|call_user_func|create_function|\$\w+\s*\(|->\s*\$"
+    r"|(?<![\w.:])(?:load(?:string|file)?|dofile)\s*\(|(?<!&)&[$\{]",
     re.IGNORECASE,
 )
 # The variables each interpreter reads the directories it looks for a module in from,
@@ -106,12 +304,83 @@ MODULE_PATHS = {
     "ruby": ("RUBYLIB",),
 }
 # The variables an interpreter reads options or code from, which the reader does not
-# model (`PERL5OPT=-MEvil perl -e 1` loads Evil.pm): set for one, its program is K4.
+# model (`PERL5OPT=-MEvil perl -e 1` loads Evil.pm, `PYTHONWARNINGS=::m.C` imports m,
+# `LUA_INIT` runs first, `PHPRC` names an ini that may prepend a file): set for one,
+# its program is K4.
 INJECTS = {
-    "python": ("PYTHONSTARTUP", "PYTHONHOME", "PYTHONINSPECT"),
+    "python": (
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONINSPECT",
+        "PYTHONWARNINGS",
+        "PYTHONUSERBASE",
+    ),
     "node": ("NODE_OPTIONS",),
     "perl": ("PERL5OPT",),
     "ruby": ("RUBYOPT",),
+    "lua": ("LUA_INIT", "LUA_INIT_5_1", "LUA_INIT_5_2", "LUA_INIT_5_3", "LUA_INIT_5_4"),
+    "php": ("PHPRC", "PHP_INI_SCAN_DIR"),
+}
+# The modules Python's site imports at start-up from any directory on its path.
+SITE_MODULES = ("sitecustomize", "usercustomize")
+# make's variables that change the shell its recipes run in or the files it reads,
+# from its command line (the first three MAKE_UNREAD refuses in a Makefile too) or,
+# MAKE_ENV_VARS, its environment: K4.
+MAKE_ENV_VARS = ("MAKEFLAGS", "MFLAGS", "MAKEFILES", "GNUMAKEFLAGS")
+MAKE_UNREAD_VARS = frozenset(
+    {"SHELL", ".SHELLFLAGS", ".RECIPEPREFIX", ".ONESHELL", *MAKE_ENV_VARS}
+)
+# A package manager's variables, which set any of its options (`npm_config_script_
+# shell`), and node's: set for one, K4. `npm_config_ignore_scripts` is read instead.
+PM_ENV = re.compile(
+    r"(?:(?:npm_config_|NPM_CONFIG_)(?!(?:ignore_scripts|IGNORE_SCRIPTS)\b)"
+    r"|YARN_|PNPM_|BUN_)\w*|NODE_OPTIONS"
+)
+PM_IGNORE_SCRIPTS = ("npm_config_ignore_scripts", "NPM_CONFIG_IGNORE_SCRIPTS")
+# The files a package manager reads its configuration from, beside package.json: one
+# the line writes is K6, its text unread.
+PM_CONFIGS = (".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml")
+# The scripts an install runs from the package's own package.json, in npm's order.
+LIFECYCLE = (
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepublish",
+    "preprepare",
+    "prepare",
+    "postprepare",
+)
+# Each package manager's subcommands that install the package, running LIFECYCLE
+# ("" for none: a bare `yarn`); npm's INSTALL_TESTS run its `test` script after.
+INSTALL_TESTS = frozenset(
+    ["install-test", "it", "install-ci-test", "cit", "clean-install-test", "sit"]
+)
+INSTALLS = {
+    "npm": frozenset(
+        [
+            "install",
+            "i",
+            "in",
+            "ins",
+            "inst",
+            "insta",
+            "instal",
+            "isnt",
+            "isnta",
+            "isntal",
+            "isntall",
+            "add",
+            "ci",
+            "clean-install",
+            "ic",
+            "install-clean",
+            "isntall-clean",
+        ]
+    )
+    | INSTALL_TESTS,
+    "pnpm": frozenset({"install", "i"}),
+    "yarn": frozenset({"install", ""}),
+    "bun": frozenset({"install", "i"}),
 }
 # git's variables whose value is a command git runs, read as its config keys' are.
 GIT_RUN_VARS = (
@@ -142,6 +411,10 @@ AWKS = frozenset({"awk", "gawk", "mawk", "nawk"})
 # An awk pipe to or from a command (any `|` or `|&` but `||`), and what in a pwsh body
 # runs a command it builds (`Invoke-Expression`, `& $x`): K7 too.
 AWK_PIPES = re.compile(r"(?<!\|)\|(?!\|)")
+# awk's options whose file is its program, in place of the first other word; an
+# include (`-i`) is read beside it, a loaded extension (AWK_LOADS) is not readable.
+AWK_PROGRAMS = frozenset({"-f", "-E", "--file", "--exec"})
+AWK_LOADS = frozenset({"-l", "--load"})
 PWSH_RUNS = re.compile(r"invoke-|start-process|\biex\b|&\s*[$({\[]", re.IGNORECASE)
 # php's `-d` keys that run nothing (`-d auto_prepend_file=x` runs x): any other, K4.
 PHP_DATA_INI = frozenset(
@@ -285,6 +558,20 @@ DENO_RUN = _Opts(
         r"--(?:allow|deny)-[a-z-]+(?:=.*)?|--unstable(?:-[a-z-]+)?|-[ENPRSW](?:=.*)?"
     ),
 )
+# `coverage run`'s options: the program after them runs as Python's (`-m`, a module),
+# read so (_covered); an option off them is K4, and so is `--rcfile`: its config may
+# import plugins (`[run] plugins`), and so may the COVERAGE_ENV files and the
+# COVERAGE_CONFIGS one the line writes (K6).
+COVERAGE_RUN = _Opts(
+    _opts("-a --append --branch -L --pylib -p --parallel-mode --timid -m --module"),
+    valued=_opts(
+        "--concurrency --context --data-file --debug --include --omit "
+        "--source --save-signal --core"
+    ),
+    idle=_opts("-h --help"),
+)
+COVERAGE_ENV = ("COVERAGE_RCFILE", "COVERAGE_PROCESS_START")
+COVERAGE_CONFIGS = (".coveragerc", "setup.cfg", "tox.ini", "pyproject.toml")
 INLINE_OPTIONS = {
     "awk": _Opts(
         _opts(
@@ -312,9 +599,8 @@ INLINE_OPTIONS = {
             "--strip --version --ini --rf --rc --re --rz --ri"
         ),
     ),
-    "lua": _Opts(
-        _opts("-E -W -i"), valued=_opts("-l"), bodies=_opts("-e"), idle=_opts("-v")
-    ),
+    # `-l name` loads a module from lua's path, which the reader does not follow: K4
+    "lua": _Opts(_opts("-E -W -i"), bodies=_opts("-e"), idle=_opts("-v")),
     "deno": _Opts(
         _opts("-q --quiet --unstable"),
         valued=_opts("-L --log-level"),
@@ -438,7 +724,8 @@ PACKAGE_MANAGERS = {
         bare=False,
         flags=_opts(
             "-s --silent -q --quiet -d -dd -ddd --verbose --if-present "
-            "--ignore-scripts --foreground-scripts --color --no-color --json -y --yes "
+            "--ignore-scripts --no-ignore-scripts --foreground-scripts --color "
+            "--no-color --json -y --yes "
             "--no-audit --no-fund --no-update-notifier --progress --no-progress"
         ),
         valued=_opts(
@@ -519,7 +806,9 @@ class _Writes(NamedTuple):
     writers, each part the walk has passed that may write any file (_may_write); runs,
     each part that ran a script read from disk; order, each run (False) and writer
     (True) in walk order with where it runs in the line; where, the place of each part
-    being walked, the line's own last. Shared like written.
+    being walked, the line's own last; blind, each part walked that may set a variable
+    the reader cannot name (`source`, `printf -v`, `export "$V=x"`), after which an
+    interpreter's or runner's variables are unknown (_value). Shared like written.
     """
 
     targets: list[tuple[list[shell_cmd.Word], str | None]]
@@ -527,6 +816,7 @@ class _Writes(NamedTuple):
     runs: list[str]
     order: list[tuple[str, bool, shell_cmd.At]]
     where: list[shell_cmd.At]
+    blind: list[str]
 
 
 class _Text(NamedTuple):
@@ -550,6 +840,14 @@ class _Text(NamedTuple):
 def _basename(text: str) -> str:
     """Return the last `/`-separated part of text, as os.path.basename does."""
     return text.rpartition("/")[2]
+
+
+def program_name(text: str) -> str:
+    """Return the program a command word names: its basename, a trailing `.exe` off.
+
+    `/usr/bin/gh` and `gh.exe` run the same tool as `gh`, and are held as it is.
+    """
+    return _basename(text).removesuffix(".exe")
 
 
 def _home(text: str) -> str:
@@ -786,11 +1084,15 @@ def _args(c: shell_cmd.Cmd) -> list[shell_cmd.Word]:
 
     An interpreter's own program is the one it runs, not one it writes: the words
     after it, and each word of a static body (`open("p.sh", "w")`); awk's, php's or
-    pwsh's (_inline) the same; make's `-f` files are the ones it reads.
+    pwsh's (_inline) the same, `coverage run`'s as Python's (its own options may name
+    its data file); make's `-f` files are the ones it reads.
     """
     if c.name in ("make", "gmake"):
         read = {id(w) for w in _make_args(c.words[1:]).files}
         return [w for w in c.words[1:] if id(w) not in read]
+    python, start, _ = _coverage_run(c)
+    if python is not None:
+        return [*c.words[2:start], *_args(python)]
     spec = _interpreter(c.name)
     if spec is None:
         got = _inline(c)
@@ -1042,21 +1344,31 @@ def _dir_after(c: shell_cmd.Cmd, here: str | None) -> str | None:
     return os.path.normpath(pathlib.Path(here or "", path))
 
 
-def _tools(c: shell_cmd.Cmd) -> list[shell_cmd.Cmd] | None:
+def _tools(c: shell_cmd.Cmd, *, tri: bool = False) -> list[shell_cmd.Cmd] | None:
     """Return each `git` command in c and its first host tool or publisher, from there.
 
     None when a git subcommand is computed. Every `git` word counts (`sudo -u git git
-    push`); only the first `gh`, `glab` or publisher, whose check reads all the words
-    after it (each later one took the line to quadratic time).
+    push`); only the first `gh`, `glab`, publisher, release tool or HTTP client, whose
+    check reads all the words after it (each later one took the line to quadratic
+    time). Each is named by its program (program_name: `gh.exe` is `gh`) and keeps its
+    own words, an HTTP client its stdin too. With tri, a DATA_ONLY program's words are
+    searched for none.
     """
     out: list[shell_cmd.Cmd] = []
-    names = [_basename(w) for w in c.argv]
+    names = [program_name(w) for w in c.argv]
+    if tri and names[:1] and names[0] in DATA_ONLY:
+        return out
+    tools = (*HOSTS, *PUBLISHERS, *RELEASERS, *HTTP_TOOLS)
     for i, name in enumerate(names):
-        if name == "git" or (name in (*HOSTS, *PUBLISHERS) and name not in names[:i]):
-            cmd = shell_cmd.Cmd([], c.words[i:])
-            if (g := shell_cmd.git_args(cmd)) and g[1] is None:
+        if name == "git" or (name in tools and name not in names[:i]):
+            named = shell_cmd.Cmd([], [shell_cmd.literal(name), *c.words[i + 1 :]])
+            if (g := shell_cmd.git_args(named)) and g[1] is None:
                 return None
-            out.append(cmd)
+            tool = shell_cmd.Cmd([], c.words[i:])
+            if name in HTTP_TOOLS:  # its stdin, which httpie sends as a body
+                tool.after, tool.fed, tool.fed_text = c.after, c.fed, c.fed_text
+                tool.redirects = c.redirects
+            out.append(tool)
     return out
 
 
@@ -1293,7 +1605,11 @@ def _interpreter(name: str) -> _Interp | None:
 
 
 def _interp_key(name: str) -> str:
-    """Return the INTERPRETER_OPTIONS key of an interpreter's command name."""
+    """Return the INTERPRETER_OPTIONS key of an interpreter's command name.
+
+    pypy is a Python: its options, variables and modules are Python's.
+    """
+    name = re.sub(r"^pypy", "python", name)
     return next((k for k in ("python", "node") if name.startswith(k)), name)
 
 
@@ -1301,15 +1617,17 @@ class _Program(NamedTuple):
     """What an interpreter's words run (_program).
 
     bodies and modules, the values of its body and module options; dirs, those of
-    `-I`, where perl and ruby look for a module first; file, the word naming its
-    program file, None for none; end, where its program's arguments start; state, ""
-    for a program read so, "stdin" for one it reads on stdin, "idle" when it runs
-    nothing, else the option the reader does not know.
+    `-I`, where perl and ruby look for a module first; warns, Python's warning filters
+    (`-W`, `-X warnings=`); file, the word naming its program file, None for none;
+    end, where its program's arguments start; state, "" for a program read so,
+    "stdin" for one it reads on stdin, "idle" when it runs nothing, else the option
+    the reader does not know.
     """
 
     bodies: list[shell_cmd.Word]
     modules: list[shell_cmd.Word]
     dirs: list[shell_cmd.Word]
+    warns: list[shell_cmd.Word]
     file: shell_cmd.Word | None
     end: int
     state: str
@@ -1317,7 +1635,7 @@ class _Program(NamedTuple):
 
 def _program(spec: _Interp, words: Sequence[shell_cmd.Word]) -> _Program:
     """Return what an interpreter's words run, its options read as spec lists them."""
-    got = _Program([], [], [], None, len(words), "")
+    got = _Program([], [], [], [], None, len(words), "")
     i = 1
     while i < len(words):
         if (end := _operand(words, i, body=bool(got.bodies))) is not None:
@@ -1403,6 +1721,10 @@ def _take(
         got.modules.append(value)
     elif opt == "-I":
         got.dirs.append(value)
+    elif opt == "-W" or (
+        opt == "-X" and not (value.static and not value.text.startswith("warnings"))
+    ):
+        got.warns.append(value)
     return ("" if opt in spec.ends else None), i
 
 
@@ -1519,20 +1841,18 @@ def _interpreted(
     what starts a process (SPAWNS), K3 when computed; the program it reads on stdin as
     a body (static text) or a file, K2 when the reader cannot see it; a module by path,
     or Python's from the directory it runs in. An option the reader does not know is
-    K4. A `./f` whose `#!` names no shell is read as its interpreter's file.
+    K4, and so is a variable it reads code or options from (_injected) or a warning
+    filter naming a module (_dotted). A `./f` whose `#!` names no shell is read as its
+    interpreter's file, that interpreter's variables checked first.
     """
     part = _part(c)
     spec = _interpreter(c.name)
     if spec is None:
-        w = c.words[0] if c.words else None
-        text = shell_cmd.read_script(w, here) if w and "/" in w.text else None
-        if w is None or not text or not text.startswith("#!"):
-            return [], []
-        shell = shell_cmd.SHELL_SHEBANG.match(text)
-        return ([], []) if shell else _file_read(w, c, read, here, env)
-    if any(_set(c, v, read, env) for v in INJECTS[_interp_key(c.name)]):
-        return [], [Unknown("K4", part)]
+        return _by_shebang(c, read, here, env)
+    key = _interp_key(c.name)
     p = _program(spec, c.words)
+    if _injected(c, key, read, here, env) or _dotted(p.warns):
+        return [], [Unknown("K4", part)]
     if p.state not in ("", "stdin"):
         return [], [] if p.state == "idle" else [Unknown("K4", part)]
     found: list[tuple[list[shell_cmd.Cmd], list[Unknown]]] = [
@@ -1551,6 +1871,117 @@ def _interpreted(
     for cmds, missed in found:
         out, unknown = out + cmds, unknown + missed
     return out, unknown
+
+
+def _by_shebang(
+    c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what a `./f` whose `#!` names an interpreter, no shell, runs.
+
+    Its file read as that interpreter's, K4 when a variable of it is set (_injected).
+    """
+    w = c.words[0] if c.words else None
+    text = shell_cmd.read_script(w, here) if w and "/" in w.text else None
+    if w is None or not text or not text.startswith("#!"):
+        return [], []
+    if shell_cmd.SHELL_SHEBANG.match(text):
+        return [], []
+    key = _shebang_key(text)
+    if key is not None and _injected(c, key, read, here, env):
+        return [], [Unknown("K4", _part(c))]
+    return _file_read(w, c, read, here, env)
+
+
+def _injects_key(name: str) -> str | None:
+    """Return the INJECTS key of the interpreter a program name runs, or None."""
+    if INTERPRETERS.fullmatch(name):
+        return _interp_key(name)
+    if re.fullmatch(r"lua(?:\d(?:\.\d)?)?|luajit", name):
+        return "lua"
+    return "php" if re.fullmatch(r"php(?:\d(?:\.\d)?)?(?:-cli)?", name) else None
+
+
+def _shebang_key(text: str) -> str | None:
+    """Return the INJECTS key of the interpreter a file's `#!` line names, or None.
+
+    `#!/usr/bin/env [-S] [NAME=v] perl -w` names perl, as `#!/usr/bin/perl -w` does.
+    """
+    words = text.partition("\n")[0][2:].split()
+    if words and _basename(words[0]) == "env":
+        words = [x for x in words[1:] if not x.startswith("-") and "=" not in x]
+    return _injects_key(_basename(words[0])) if words else None
+
+
+def _injected(
+    c: shell_cmd.Cmd, key: str, read: _Text, here: str | None, env: dict[str, str]
+) -> bool:
+    """Return whether an interpreter (key) c runs may read code the reader does not.
+
+    A variable of INJECTS set (_set); for Python, a module site imports at start-up
+    from its path (_site).
+    """
+    if any(_set(c, v, read, env) for v in INJECTS[key]):
+        return True
+    return key == "python" and _site(c, read, here, env)
+
+
+def _site(c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]) -> bool:
+    """Return whether Python c may import a SITE_MODULES module from its PYTHONPATH.
+
+    A directory there holding one, as a file or a package; a computed PYTHONPATH, or a
+    relative one where the reader cannot name the directory it runs in, too; and one
+    the line may write there first (_site_written).
+    """
+    dirs = _search(c, MODULE_PATHS["python"], [], read, env)
+    if dirs is None or (dirs and _site_written(read, dirs)):
+        return True
+    for d in dirs:
+        path = pathlib.Path(_home(d))
+        if not path.is_absolute():
+            if not here:
+                return True
+            path = pathlib.Path(here) / path
+        try:
+            if any(next(path.glob(f"{m}*"), None) for m in SITE_MODULES):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _site_written(read: _Text, dirs: Sequence[str]) -> bool:
+    """Return whether the reading may write a SITE_MODULES module into one of dirs.
+
+    A name it writes (_Text.written) that is one or names one of dirs (`cp f ev/`);
+    with tri, a redirect target the reader cannot name or one passing through such a
+    module's name, or a part before that may write any file, as for a script
+    (_written). The old contents are never what Python imports then.
+    """
+    names = {_basename(d.rstrip("/")) for d in dirs}
+
+    def site(name: str) -> bool:
+        return name.partition(".")[0] in SITE_MODULES
+
+    if any(site(n) or n in names for n in read.written):
+        return True
+    if not read.tri:
+        return False
+    return bool(read.writes.writers) or any(
+        target is None or any(map(site, pathlib.PurePath(target).parts))
+        for _, target in read.writes.targets
+    )
+
+
+def _dotted(warns: Sequence[shell_cmd.Word]) -> bool:
+    """Return whether a Python warning filter (`-W`) names a category by its module.
+
+    `::mod.Class` imports mod; a computed filter may. `error`, `ignore::Warning` not.
+    """
+    for w in warns:
+        fields = w.text.removeprefix("warnings=").split(":")
+        if not w.static or "." in "".join(fields[2:3]):
+            return True
+    return False
 
 
 def _stdin(
@@ -1649,19 +2080,57 @@ def _value(c: shell_cmd.Cmd, var: str, read: _Text, env: dict[str, str]) -> str 
     """Return the value of var a command c runs with: set on c or by the line before.
 
     Empty when the line sets it nowhere; None when computed, or set where the reader
-    cannot follow it (`export`, a loop).
+    cannot follow it (`export`, a loop, after a part that may set any variable).
     """
     on = [v for n, v in c.assigns if n == var]
     if on:
         return on[-1].expand(env)
     if var in env:
         return env[var]
+    if read.writes.blind:
+        return None
     return None if re.search(rf"(?<![\w$]){var}=", read.command) else ""
 
 
 def _set(c: shell_cmd.Cmd, var: str, read: _Text, env: dict[str, str]) -> bool:
     """Return whether a command c may run with var set (_value), to any value."""
     return _value(c, var, read, env) != ""
+
+
+def _proxies(
+    tools: list[shell_cmd.Cmd], c: shell_cmd.Cmd, read: _Text, env: dict[str, str]
+) -> None:
+    """Give the HTTP client among c's tools each PROXY_VARS variable c may run with.
+
+    As its assigns, which outward.py reads: a value set (_value) as a static word, or
+    a computed one where the reader cannot follow it (`export`, a part that may set
+    any variable): that proxy may be any host.
+    """
+    for tool in tools:
+        if program_name(tool.words[0].text) not in HTTP_TOOLS:
+            continue
+        for var in PROXY_VARS:
+            value = _value(c, var, read, env)
+            if value is None:
+                word = shell_cmd.Word()
+                word.add("exp", f"${var}")
+            elif not value:
+                continue
+            else:
+                word = shell_cmd.literal(value)
+            tool.assigns.append((var, word))
+
+
+def _set_like(
+    c: shell_cmd.Cmd, names: re.Pattern[str], read: _Text, env: dict[str, str]
+) -> bool:
+    """Return whether c may run with a variable whose name names matches set (_set)."""
+    return bool(
+        read.writes.blind
+        or any(names.fullmatch(n) for n, _ in c.assigns)
+        or any(names.fullmatch(n) for n in env)
+        or re.search(rf"(?<![\w$])(?:{names.pattern})=", read.command)
+    )
 
 
 def _module_files(key: str, name: str) -> list[str]:
@@ -1688,9 +2157,14 @@ def _inlined(
     process, an awk pipe (AWK_PIPES) or a pwsh body's built command (PWSH_RUNS) too;
     K3 when computed, or encoded (pwsh's `-EncodedCommand`). A program file read as an
     interpreter's (_file_read), the program it reads on stdin as _stdin reads it. An
-    option off its table is K4.
+    option off its table is K4, and so are lua's and php's INJECTS (_injected) and an
+    awk extension that exists (AWK_LOADS; one missing K1). An awk file is K7 as a body.
     """
     part = _part(c)
+    name = c.name.lower().removesuffix(".exe")
+    key = _injects_key(name)
+    if key in ("lua", "php") and _injected(c, key, read, here, env):
+        return [], [Unknown("K4", part)]
     got = _inline(c)
     if got.state == "idle":
         return [], []
@@ -1698,9 +2172,17 @@ def _inlined(
         return [], [Unknown("K4", part)]
     out: list[shell_cmd.Cmd] = []
     unknown: list[Unknown] = []
-    extra = AWK_PIPES if c.name in AWKS else PWSH_RUNS
+    extra = AWK_PIPES if name in AWKS else PWSH_RUNS
+    loads = [v for opt, v in got.values if opt in AWK_LOADS]
     for w in got.files:
+        if any(w is v for v in loads):
+            kind = "K4" if w.static and _opens(w.text, here) else "K1"
+            unknown.append(Unknown(kind, part))
+            continue
         found = _file_read(w, c, read, here, env)
+        text = shell_cmd.read_script(w, here) if name in AWKS and not found[1] else None
+        if text is not None and (SPAWNS.search(text) or extra.search(text)):
+            found = found[0], [Unknown("K7", part)]
         out, unknown = out + found[0], unknown + found[1]
     for w in got.bodies:
         text = (
@@ -1748,7 +2230,9 @@ def _inline(c: shell_cmd.Cmd) -> _Inline:
     words = c.words[1:]
     if name in AWKS:
         got = _options(INLINE_OPTIONS["awk"], words)
-        program = not (got.bodies or got.files or got.state) and got.end < len(words)
+        # an include or a loaded extension leaves the first other word the program
+        files = any(opt in AWK_PROGRAMS for opt, _ in got.values)
+        program = not (got.bodies or files or got.state) and got.end < len(words)
         return got._replace(bodies=[words[got.end]]) if program else got
     if name in ("pwsh", "powershell"):
         return _pwsh(words)
@@ -1789,7 +2273,9 @@ def _subcommand(name: str, words: Sequence[shell_cmd.Word]) -> _Inline:
     """
     got = _options(INLINE_OPTIONS[name], words)
     rest = list(words[got.end :])
-    if got.state or got.bodies or (rest and not rest[0].static):
+    # an install's scripts are read as an install's (_installs)
+    installs = name == "bun" and bool(rest) and rest[0].text in INSTALLS["bun"]
+    if got.state or got.bodies or (rest and not rest[0].static) or installs:
         return got
     if not rest:
         return got._replace(state="stdin") if name == "deno" else got
@@ -2185,7 +2671,8 @@ def _scripts(
     """Return the package.json a package script c runs (form) is read from, its scripts.
 
     K1 where there is none (None for a bare form: no script form), K6 where the line
-    writes it; a file that holds no JSON object of scripts holds none.
+    writes it or a PM_CONFIGS file beside it, where it starts or in the home; K5 for
+    one that holds no JSON object; one with no object of scripts holds none.
     """
     part = _part(c)
     start = here if form.where is None else _dir_after(_cd(form.where), here)
@@ -2193,13 +2680,19 @@ def _scripts(
     if path is None:
         return None if form.bare else Unknown("K1", part)
     word = shell_cmd.literal(str(path))
-    if _written(read, word, here, c)[0]:
+    if _written(read, word, here, c)[0] or any(
+        _written(read, shell_cmd.literal(str(pathlib.Path(d, n))), here, c)[0]
+        for d in (path.parent, start or path.parent, _home("~"))
+        for n in PM_CONFIGS
+    ):
         return Unknown("K6", part)
     try:
         data = parse_json(shell_cmd.read_script(word, None) or "")
     except ValueError:
         data = None
-    table = cast("dict[str, object]", data) if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return Unknown("K5", part)
+    table = cast("dict[str, object]", data)
     scripts = table.get("scripts")
     return path, cast("dict[str, object]", scripts) if isinstance(scripts, dict) else {}
 
@@ -2228,6 +2721,16 @@ def _package(
         return [], [Unknown("K1", part, deep=True)]
     given = " ".join(shlex.quote(w.text) if w.static else '"$1"' for w in form.args)
     lines = [scripts.get(f"pre{s}"), f"{scripts[s]} {given}", scripts.get(f"post{s}")]
+    return _script_lines(read, path, lines, part)
+
+
+def _script_lines(
+    read: _Text, path: pathlib.Path, lines: Sequence[object], part: str
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what a package.json's (path) script lines run, but None ones, the unread.
+
+    Each a shell line in the package's directory; one that is no string is K5.
+    """
     word = shell_cmd.literal(str(path))
     out: list[shell_cmd.Cmd] = []
     unknown: list[Unknown] = []
@@ -2239,6 +2742,115 @@ def _package(
         more = _nested(read, word, line, str(path.parent), part) or ([], [])
         out, unknown = out + more[0], unknown + more[1]
     return out, unknown
+
+
+def _ignore_flag(words: Sequence[shell_cmd.Word]) -> tuple[bool | None, int | None]:
+    """Return whether an install's options say to ignore scripts, and the value word.
+
+    The last of `--ignore-scripts[=v]` (with a `true` or `false` word after it, that is
+    its value) and `--no-ignore-scripts` wins, as npm reads them; a value other than
+    `true` runs them. None when there is none: the variables decide (_installs).
+    """
+    flag: bool | None = None
+    value_at: int | None = None
+    for i, w in enumerate(words):
+        if not w.static:
+            continue
+        key, eq, value = w.text.partition("=")
+        if w.text == "--no-ignore-scripts":
+            flag = False
+        elif key == "--ignore-scripts" and eq:
+            flag = value == "true"
+        elif key == "--ignore-scripts":
+            after = words[i + 1] if i + 1 < len(words) else None
+            if after is not None and after.static and after.text in ("true", "false"):
+                flag, value_at = after.text == "true", i + 1
+            else:
+                flag = True
+    return flag, value_at
+
+
+def _installs(
+    c: shell_cmd.Cmd, name: str, read: _Text, here: str | None, env: dict[str, str]
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]] | None:
+    """Return what an install c of a package manager (name) runs, the unread.
+
+    None when c is none of its INSTALLS. The package's own LIFECYCLE scripts, read as
+    a package script is (_scripts), npm's `test` too after INSTALL_TESTS, and so are
+    each local package's its words name as files (`./a`, `file:a`, `~/a`): under
+    `-g` only `-g` alone installs the package it runs in. None when told to ignore
+    them (_ignores_scripts). A tarball (`p.tgz`) is K4, its scripts unread; a computed
+    word K3; an option before the subcommand off the table, or one changing where it
+    installs, K4. Registry packages' and dependencies' own scripts are not read.
+    """
+    words = c.words[1:]
+    flag, value_at = _ignore_flag(words)
+    if name == "bun":
+        opts = _options(INLINE_OPTIONS["bun"], words)
+        rest = words[opts.end :]
+        where = next((v for opt, v in opts.values if opt == "--cwd"), None)
+        state, exact = opts.state, False
+    else:
+        spec = PACKAGE_MANAGERS[name]
+        got = _pm_words(spec, words)
+        rest = [words[p] for p in got.pos if p != value_at]
+        changing = "" if got.changing in ("-g", "--global") else got.changing
+        state = changing or (got.unknown if got.at == 0 else "")
+        where, exact = got.where, spec.exact and got.where is not None
+    sub = rest[0].text if rest else ""
+    if (rest and not rest[0].static) or sub not in INSTALLS[name]:
+        return None
+    globally = any(w.text in ("-g", "--global") for w in words)
+    # each package word npm reads as a file names a local package, which runs its own
+    # scripts (`./a`, `file:x`, `~/x`, `/x`, `C:x`), globally installed or not
+    local = [
+        w.text.removeprefix("file:")
+        for w in rest[1:]
+        if re.match(r"file:|[.]|~/|[/\\]|[a-zA-Z]:", w.text)
+        or re.search(r"(?i)[.](?:tgz|tar[.]gz|tar)$", w.text)
+    ]
+    ignored = (
+        flag
+        if flag is not None
+        else any(
+            n in PM_IGNORE_SCRIPTS and (v.text if v.static else "") == "true"
+            for n, v in c.assigns
+        )
+        or any(env.get(n) == "true" for n in PM_IGNORE_SCRIPTS)
+    )
+    # a computed word may be any option's value, or any package: unread beats ignored
+    computed = not all(w.static for w in words)
+    if not computed and ignored:
+        return [], []
+    part = _part(c)
+    if computed or state:
+        return [], [Unknown("K3" if computed else "K4", part)]
+    if any(re.search(r"(?i)[.](?:tgz|tar[.]gz|tar)$", s) for s in local):
+        return [], [Unknown("K4", part)]  # a tarball's package.json is not read
+    # its own package, but under `-g` (where `--prefix` names the global directory)
+    # only `-g` alone installs the one it runs in; each local package from there
+    base = "" if globally or where is None else f"{where.text}/"
+    forms = [
+        *([(where, exact)] if not globally or len(rest) == 1 else []),
+        *((shell_cmd.literal(s if s[:1] in "~/" else base + s), True) for s in local),
+    ]
+    ran: list[shell_cmd.Cmd] = []
+    unknown: list[Unknown] = []
+    for at, only in forms:
+        form = _Script(shell_cmd.literal(sub), [], at, only, bare=False, state="")
+        found = _scripts(c, form, read, here)
+        if found is None or isinstance(found, Unknown):
+            unknown += [found] if found is not None else []
+            continue
+        if read.depth >= SCRIPT_DEPTH:
+            return [], [Unknown("K1", part, deep=True)]
+        path, scripts = found
+        tests = ("pretest", "test", "posttest") if sub in INSTALL_TESTS else ()
+        more = _script_lines(
+            read, path, [scripts.get(s) for s in (*LIFECYCLE, *tests)], part
+        )
+        ran, unknown = [*ran, *more[0]], [*unknown, *more[1]]
+    return ran, unknown
 
 
 class _MakeArgs(NamedTuple):
@@ -2330,18 +2942,25 @@ class _Makefile:
         self.defs: dict[str, list[tuple[str, str]]] = {}
         self.shells: list[str] = []
         self.oneshell: bool = False
+        self.overrides: dict[str, list[tuple[str, str]]] = {}
 
     def value(self, name: str) -> str | None:
         """Return a variable's value: the command line's, else one set by `=`/`:=`.
 
+        An `override` definition's before both: make keeps it over the command line.
         Appended to with `+=` too; None for any other (set twice, `?=`, the
         environment's, an automatic variable): a computed word.
         """
-        if name in self.given.values:
-            return self.given.values[name]
-        defs = self.defs.get(name, [])
-        if self.given.env or not defs or defs[0][0] not in ("=", ":=", "::=", ":::="):
-            return "make" if name == "MAKE" and not defs else None
+        set_by = ("=", ":=", "::=", ":::=")
+        defs = self.overrides.get(name)
+        if defs is None:
+            if name in self.given.values:
+                return self.given.values[name]
+            defs = self.defs.get(name, [])
+            if self.given.env or not defs or defs[0][0] not in set_by:
+                return "make" if name == "MAKE" and not defs else None
+        elif defs[0][0] not in set_by:
+            return None
         if any(op != "+=" for op, _ in defs[1:]):
             return None
         return " ".join(v for _, v in defs)
@@ -2447,8 +3066,10 @@ def _make_line(line: str, mk: _Makefile, load: _Load) -> list[str] | Unknown | N
             mk.defs.setdefault(rest.strip(), []).append(("?=", ""))
         return []
     if (m := MAKE_ASSIGN.fullmatch(line)) is not None:
-        op = "?=" if m[1] == "override" else m[3]
-        mk.defs.setdefault(m[2], []).append((op, m[4].strip()))
+        op = m[3]
+        override = "override" in line[: m.start(2)].split()
+        defs = mk.overrides if override else mk.defs
+        defs.setdefault(m[2], []).append((op, m[4].strip()))
         if op in (":=", "::=", ":::="):
             _ = mk.expand(m[4])
         elif op == "!=":
@@ -2496,7 +3117,7 @@ def _make_rule(line: str, mk: _Makefile) -> list[str] | None:
 
 
 def _make(
-    c: shell_cmd.Cmd, read: _Text, here: str | None
+    c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown], bool]:
     """Return what `make` c runs, the parts unread, and whether c may write unread.
 
@@ -2505,10 +3126,16 @@ def _make(
     first target with no target given. A Makefile missing, or past SCRIPT_DEPTH, is K1,
     one the line writes K6 (_make_read); a target absent or computed K5. A file whose
     entries the reader cannot isolate (MAKE_UNREAD, a pattern rule) is word-read whole.
+    A MAKE_UNREAD_VARS variable on its command line, or MAKE_ENV_VARS in its
+    environment (_set), is K4.
     """
     part = _part(c)
     args = _make_args(c.words[1:])
-    if args.state:
+    if (
+        args.state
+        or any(n in MAKE_UNREAD_VARS for n in args.values)
+        or any(_set(c, v, read, env) for v in MAKE_ENV_VARS)
+    ):
         return [], [] if args.state == "idle" else [Unknown("K4", part)], False
     if read.depth >= SCRIPT_DEPTH:
         return [], [Unknown("K1", part, deep=True)], False
@@ -2623,15 +3250,23 @@ def _recipes(
 
 
 def _task(
-    c: shell_cmd.Cmd, read: _Text, here: str | None
+    c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown], bool] | None:
     """Return what a task runner c runs, the unread, and whether c may write unread.
 
-    A make target (_make) or a package script of the npm family or bun (_package);
-    None when c runs neither.
+    A make target (_make), a package script of the npm family or bun (_package) or an
+    install's own scripts (_installs); None when c runs neither. A package manager
+    run with a PM_ENV variable set (_set_like) is K4.
     """
     if c.name in ("make", "gmake"):
-        return _make(c, read, here)
+        return _make(c, read, here, env)
+    name = c.name.lower().removesuffix(".exe")
+    if name not in PACKAGE_MANAGERS and name != "bun":
+        return None
+    if _set_like(c, PM_ENV, read, env):
+        return [], [Unknown("K4", _part(c))], False
+    if (installs := _installs(c, name, read, here, env)) is not None:
+        return (*installs, True)  # it writes the packages it installs
     if c.name in PACKAGE_MANAGERS:
         form = _pm_form(PACKAGE_MANAGERS[c.name], c.words[1:])
     elif (
@@ -2647,6 +3282,186 @@ def _task(
     return None if found is None else (*found, False)
 
 
+def _pre(
+    c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what a PROGRAM_OPTIONS value runs, read as a command (`rg --pre X`).
+
+    A computed `--pre=…` value is K3, as a computed command name is; a SEARCH_ENV
+    variable set for c (_set) is K4.
+    """
+    ran: list[shell_cmd.Cmd] = []
+    unknown = [
+        Unknown("K4", _part(c))
+        for v in SEARCH_ENV.get(c.name, ())
+        if _set(c, v, read, env)
+    ][:1]
+    options = PROGRAM_OPTIONS.get(c.name)
+    if options is None:
+        return [], unknown
+    words = c.words
+    for i, w in enumerate(words[1:], 1):
+        if w.text == "--":
+            break
+        name, eq, value = w.text.partition("=")
+        prefix = c.name != "rg" and re.match(r"--.", name) is not None
+        if not (
+            name in options or (prefix and any(o.startswith(name) for o in options))
+        ):
+            continue
+        if not eq:
+            if i + 1 >= len(words):
+                continue
+            program = words[i + 1]
+        elif not w.static:
+            unknown.append(Unknown("K3", _part(c)))
+            continue
+        else:
+            program = shell_cmd.literal(value)
+        more, unread, _ = _cmd(shell_cmd.Cmd([], [program]), read, here, env)
+        ran, unknown = [*ran, *more], [*unknown, *unread]
+    return ran, unknown
+
+
+def _blinds(c: shell_cmd.Cmd) -> bool:
+    """Return whether c may set a variable the reader cannot name (_Writes.blind).
+
+    `printf -v`, a declaration whose name is computed (`export "$V=x"`), or a name
+    reference (`declare -n`).
+    """
+    args = c.words[1:]
+    if c.name == "printf":
+        for w in args:
+            if w.text == "--" or not w.text.startswith("-"):
+                return False
+            if w.text.startswith("-v"):
+                return True
+        return False
+    declares = ("export", "declare", "typeset", "local", "readonly")
+    return c.name in declares and any(_blind_word(c.name, w) for w in args)
+
+
+def _blind_word(name: str, w: shell_cmd.Word) -> bool:
+    """Return whether a declaration's word w is `-n` or names its variable computed.
+
+    name is the declaration's program: `export -n` unexports, naming no reference.
+    """
+    if w.static and w.text.startswith("-"):
+        return "n" in w.text[1:] and name != "export"
+    for kind, s in w.parts:
+        if kind == "exp":
+            return True
+        if "=" in s:
+            return False
+    return False
+
+
+def _launched(c: shell_cmd.Cmd) -> list[Unknown]:
+    """Return K3 when a LAUNCHERS program c may run a command its words compute."""
+    return [Unknown("K3", _part(c))] if launch_words(c)[0] else []
+
+
+def launch_words(c: shell_cmd.Cmd) -> tuple[bool, frozenset[int]]:
+    """Return whether LAUNCHERS program c may run a command its words compute, values.
+
+    The values: the index in c.words of each computed launcher option value before
+    its program. A computed word where a LAUNCH_SUBCOMMANDS program's subcommand is
+    (before any word but an option) may be the one that launches. After the one that
+    launches (from the first word, for a program that has none), a computed word may
+    be the program's name or its path (`./$X`, `$D/run`), unless it is the value of a
+    LAUNCH_VALUED option: the word after one (`-v $PWD:/a`, `-e K=$V`) or one attached
+    to it (`--env=K=$V`). Once LAUNCH_ARGS words that are neither options nor values
+    have passed, or `--`, every computed word is the program's: `docker run img node
+    -e $X`.
+    """
+    name = program_name(c.words[0].text) if c.words else ""
+    subs = LAUNCHERS.get(name)
+    if subs is None:
+        return False, frozenset()
+    valued = LAUNCH_VALUED.get(name, frozenset())
+    started, named, args = not subs, False, 0
+    values: set[int] = set()
+    before: shell_cmd.Word | None = None
+    for i, w in enumerate(c.words[1:], 1):
+        last, before = before, w
+        value = last is not None and last.static and last.text in valued
+        if w.static:
+            positional = not (w.text.startswith("-") or value)
+            if not started:
+                started, named = w.text in subs, named or positional
+            elif w.text == "--":
+                args = LAUNCH_ARGS.get(name, 1)
+            else:
+                args += positional
+            continue
+        head = w.parts[0][1] if w.parts and w.parts[0][0] != "exp" else ""
+        value |= head.partition("=")[0] in valued and "=" in head
+        if (not (started or named or value) and name in LAUNCH_SUBCOMMANDS) or (
+            started and (args >= LAUNCH_ARGS.get(name, 1) or not value)
+        ):
+            return True, frozenset(values)
+        if value and started:
+            values.add(i)
+    return False, frozenset(values)
+
+
+def _coverage_run(c: shell_cmd.Cmd) -> tuple[shell_cmd.Cmd | None, int, str]:
+    """Return the Python command a `coverage run` c runs as, where it starts, the state.
+
+    `coverage run [options] [-m] <program> [args]` (or `python3 -m coverage run …`)
+    runs as `python3 [-m] <program> [args]` does, from c's word at the index returned;
+    the state "" when read so, "idle" when it runs nothing, "command_line" when it
+    names no program (it runs its config's), else the option off COVERAGE_RUN. None
+    for any other command, or one naming no program.
+    """
+    name = program_name(c.words[0].text) if c.words else ""
+    lead = (
+        2
+        if INTERPRETERS.fullmatch(name)
+        and _interp_key(name) == "python"
+        and [w.text if w.static else None for w in c.words[1:3]] == ["-m", "coverage"]
+        else 0
+    )
+    words = c.words[1 + lead :]
+    if not words or (name != "coverage" and not lead):
+        return None, 0, ""
+    if not (words[0].static and words[0].text == "run"):
+        return None, 0, ""
+    got = _options(COVERAGE_RUN, words[1:])
+    start = 2 + lead + got.end
+    if got.state or start >= len(c.words):
+        return None, start, got.state or "command_line"
+    module = any(
+        w.static and re.fullmatch(r"-[aLpm]*m[aLpm]*|--module", w.text)
+        for w in c.words[2 + lead : start]
+    )
+    flag = [shell_cmd.literal("-m")] if module else []
+    words = [shell_cmd.literal("python3"), *flag, *c.words[start:]]
+    return shell_cmd.Cmd(c.assigns, words), start, ""
+
+
+def _covered(
+    c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what `coverage run` c runs: its program, read as Python's (_interpreted).
+
+    An option off COVERAGE_RUN, no program or a COVERAGE_ENV variable set is K4
+    (_coverage_run, _set); a COVERAGE_CONFIGS file where it runs that the line may
+    write, K6: a config may import plugins.
+    """
+    python, _, state = _coverage_run(c)
+    if state == "idle" or (python is None and not state):
+        return [], []
+    if state or any(_set(c, v, read, env) for v in COVERAGE_ENV):
+        return [], [Unknown("K4", _part(c))]
+    if any(
+        _written(read, shell_cmd.literal(str(pathlib.Path(here or "", n))), here, c)[0]
+        for n in COVERAGE_CONFIGS
+    ):
+        return [], [Unknown("K6", _part(c))]
+    return ([], []) if python is None else _interpreted(python, read, here, env)
+
+
 def _cmd(
     event: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown], str | None]:
@@ -2655,9 +3470,10 @@ def _cmd(
     A script it runs by path is read in turn (_nested), what sudo, su, ssh or `uv run`
     runs by their grammar (_runner), a shell or `eval` it runs through another runner
     too (_runs). A computed name or git subcommand is K3; with tri a
-    path that cannot be opened is K1 (_by_path), an interpreter's program is read
-    (_interpreted) and so are git's config options (_git_config), and a command that
-    may write a file makes each script run after it K6 (_written).
+    path that cannot be opened is K1 (_by_path), a package runner's or container's
+    computed command K3 (_launched), an interpreter's program is read (_interpreted,
+    `coverage run`'s too: _covered) and so are git's config options (_git_config),
+    and a command that may write a file makes each script run after it K6 (_written).
     """
     c = _resolve(event, env, read)
     if c is None:
@@ -2670,21 +3486,26 @@ def _cmd(
         return *more, here
     if (more := _nested(read, script, text, here, _part(c))) is not None:
         return *more, here
-    tools = _tools(c)
+    tools = _tools(c, tri=read.tri)
+    _proxies(tools or [], c, read, env)
     runner = _runner(c, read, here, env)
     ran, unknown = runner if runner is not None else _runs(c, read, here, env)
     if tools is None:
         unknown = [Unknown("K3", _part(c)), *unknown]
     if read.tri:
-        unknown = [*_by_path(c, here, read.depth), *unknown]
-        task = _task(c, read, here)
+        if _blinds(c):
+            read.writes.blind.append(_part(c))
+        unknown = [*_by_path(c, here, read.depth), *_launched(c), *unknown]
+        task = _task(c, read, here, env)
         empty: tuple[list[shell_cmd.Cmd], list[Unknown]] = ([], [])
         for more in (
             _interpreted(c, read, here, env),
+            _covered(c, read, here, env),
             _inlined(c, read, here, env),
             _git_config(c, read, here, env),
             _git_vars(c, read, here, env),
             task[:2] if task is not None else empty,
+            _pre(c, read, here, env),
         ):
             ran, unknown = [*ran, *more[0]], [*unknown, *more[1]]
         # after its own program was read: it runs that one; a task runner's recipes
@@ -2784,6 +3605,7 @@ def _walk(
                 if event.sourced:
                     # a sourced file may set any variable: none assigned before it fills
                     env.clear()
+                    read.writes.blind.append(_part(event))
         finally:
             _ = where.pop()
         out += ran
@@ -2810,7 +3632,7 @@ def _lines(
     if (found := _read(command)) is None:
         return None
     written = {} if within is None else within.written
-    writes = _Writes([], [], [], [], [()]) if within is None else within.writes
+    writes = _Writes([], [], [], [], [()], []) if within is None else within.writes
     try:
         for name, text in _writes(command).items():
             old = written.get(name, "")
@@ -2905,7 +3727,9 @@ def read_line(command: str, cwd: str | None = None) -> Reading:
 
 
 def text_commands(command: str) -> list[shell_cmd.Cmd]:
-    """Return each `git`, HOSTS and PUBLISHERS command in text the reader cannot follow.
+    """Return each git, HOSTS, PUBLISHERS, RELEASERS and HTTP_TOOLS command in text.
+
+    Text the reader cannot follow.
 
     Read word by word: from that word to the next such word (a publisher's: to the next
     HOSTS word), at most 40 words. A regex over the text for `gh` or `push` held a stub
@@ -2922,10 +3746,10 @@ def text_commands(command: str) -> list[shell_cmd.Cmd]:
         read = []
     words = [*read, *map(_text_word, command.split())]
     # a NAME=value word is read as its value (`X='gh pr close 5'`)
-    names = [_basename(re.sub(r"^[A-Za-z_]\w*=", "", w.text)) for w in words]
+    names = [program_name(re.sub(r"^[A-Za-z_]\w*=", "", w.text)) for w in words]
     out: list[shell_cmd.Cmd] = []
     for i, name in enumerate(names):
-        if name in ("git", *HOSTS, *PUBLISHERS):
+        if name in ("git", *HOSTS, *PUBLISHERS, *RELEASERS, *HTTP_TOOLS):
             # only a git, gh or glab word ends one: a publisher's may be a value
             # (`gh -R npm pr merge`). A publisher's own words go on past a git word,
             # which may be the command it runs (`uv run git $X`)

@@ -5,12 +5,15 @@ The lead's `route_state.py --hook` asks the user each time, read as bash reads t
 command (F81).
 """
 
+import collections
 import contextlib
 import io
 import json
 import os
 import pathlib
+import sys
 import tempfile
+import types
 import typing
 import unittest
 from unittest import mock
@@ -21,6 +24,26 @@ import shell_cmd
 import support
 from dsp_route import commands
 from support import decision_index, ev, jstr
+
+# The proxy variables an HTTP client reads: one in the environment the tests run in
+# makes each loopback write far, so every test here runs without them.
+PROXY_NAMES = (
+    *("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"),
+    *("ALL_PROXY", "all_proxy"),
+)
+_PROXIES_SET: dict[str, str] = {}
+
+
+def setUpModule() -> None:
+    """Run every test of the module with no proxy variable in its environment."""
+    for name in PROXY_NAMES:
+        if (value := os.environ.pop(name, None)) is not None:
+            _PROXIES_SET[name] = value
+
+
+def tearDownModule() -> None:
+    """Give the environment back its proxy variables."""
+    os.environ.update(_PROXIES_SET)
 
 
 def leadbash(session: str, command: str) -> str:
@@ -209,8 +232,11 @@ class OutwardActions(support.Route):
                 "node",
             ),
         )
+        # a container's computed command may be any program: refused, never asked
         _ = self.hook(
-            "ask:docker exec c \\$ACTION", leadbash("s1", "docker exec c $ACTION")
+            r"deny:`docker exec c \$ACTION` runs what this check cannot read "
+            r"\(a computed command name",
+            leadbash("s1", "docker exec c $ACTION"),
         )
         # a line the reader fails on is refused: restated, its action is asked
         deep = "$(" * 1500 + "gh -R npm pr merge 5" + ")" * 1500
@@ -243,8 +269,9 @@ class OutwardActions(support.Route):
         _ = self.hook(UNPARSED, leadbash("s1", deep))
         # ...and only then: a command that names gh or push for anything else passes
         # (a stub gh, a JS .push(, a plain push held 5 agents' local work on 2026-10-31)
+        # (a `gh` subcommand off the read-only list is asked: `gh cache delete` writes)
         _ = self.hook(
-            "silent",
+            "ask:gh cache delete 5",
             leadbash("s1", "echo ls | bash; node -e a.push(1); gh cache delete 5"),
         )
         _ = self.hook(
@@ -320,6 +347,318 @@ class ForgeHolds(support.Route):
         self.ok(f"{rows} forge rows", rows == 6 + 6 + 6)
 
 
+# Each `gh` or `glab` command off its read-only list acts on the hosted repository: an
+# unknown subcommand, an alias or an extension may write too.
+FORGE_O1 = (
+    "gh frobnicate",
+    "gh my-alias x",
+    "gh ext-name x",
+    "gh my-alias --help",
+    "gh pr create",
+    "gh pr edit 5 --title x",
+    "gh pr ready 5",
+    "gh pr comment 5 -b ok",
+    "gh pr review 5 --approve",
+    "gh issue create --title x",
+    "gh issue comment 5 -b ok",
+    "gh repo create o/new",
+    "gh repo fork o/r",
+    "gh workflow run ci.yml",
+    "gh run rerun 5",
+    "gh secret set K",
+    "gh variable set K",
+    "gh label create x",
+    "gh gist create f",
+    "glab mr create",
+    "glab release create v1",
+    "glab issue create",
+    "glab mr note 5 -m x",
+    "gh pr view 5 --delete-branch",
+    "gh pr $V 5",
+    "gh pr create --title --help",
+    "gh api -X POST repos/o/r/pulls",
+    "gh api -X FOO x",
+    "gh api repos/o/r/pulls -f title=x",
+    "gh api graphql -f query='mutation { x }'",
+    "glab api -X POST projects/1/issues",
+    "gh.exe pr create",
+)
+# ...and each of these reads only
+FORGE_LOCAL = (
+    *(f"gh run {v} 5" for v in ("watch", "view", "list", "download")),
+    *(f"gh pr {v} 5" for v in ("view", "list", "diff", "checks", "status", "checkout")),
+    *(f"gh issue {v} 5" for v in ("view", "list", "status")),
+    "gh repo view o/r",
+    "gh repo clone o/r",
+    *(f"gh release {v} v1" for v in ("view", "list", "download")),
+    "gh workflow view ci.yml",
+    "gh auth status",
+    "gh search repos x",
+    "gh help",
+    "gh help pr",
+    "gh --version",
+    "gh pr create --help",
+    "gh pr create -b x -h",
+    "gh browse -n",
+    "gh browse 5 --no-browser",
+    "gh -R o/r pr view 5",
+    "gh api repos/o/r/pulls",
+    "gh api -X HEAD repos/o/r/pulls",
+    "gh api -X GET repos/o/r/pulls -f state=open",
+    "gh api graphql -f query='query { viewer { login } }'",
+    *(f"glab mr {v} 5" for v in ("view", "list", "diff", "checkout")),
+    *(f"glab issue {v} 5" for v in ("view", "list")),
+    *(f"glab ci {v}" for v in ("view", "list", "status", "trace")),
+    *(f"glab release {v} v1" for v in ("view", "list", "download")),
+    "glab repo view g/p",
+    "glab repo clone g/p",
+    "glab auth status",
+    "glab help",
+    "glab --version",
+    "glab api projects/1/merge_requests",
+)
+
+
+class ForgeLists(unittest.TestCase):
+    """A forge command off its CLI's read-only list is O1 (AC-P13-3-15, AC-P13-3-17)."""
+
+    def test_forge_lists(self) -> None:
+        """Every write, alias and extension is O1; every read-only pair is local."""
+        from dsp_route import outward  # the hook imports it lazily (TID253)
+
+        for command in FORGE_O1:
+            with self.subTest(command):
+                held = outward.line_state(command)
+                assert (held and held.kind) == "O1", held
+        for command in FORGE_LOCAL:
+            with self.subTest(command):
+                assert outward.line_state(command) is None
+        assert not hasattr(outward, "GH_ACTIONS")
+        assert not hasattr(outward, "GLAB_ACTIONS")
+
+    def test_loose(self) -> None:
+        """Words read from text are a read only when their first two are a read pair."""
+        from dsp_route.outward import outward_kind  # lazily, as the hook does (TID253)
+
+        for text, kind in (
+            ("gh pr view 5", None),
+            ("gh x y", "O1"),
+            # in no known order, any word after the noun may be its verb
+            ("gh pr view merge", "O1"),
+            ("gh issue list close", "O1"),
+            ("glab mr view 5 merge", "O1"),
+            ("gh repo view o/r delete", "O1"),
+        ):
+            with self.subTest(text):
+                cmds = commands.text_commands(text)
+                assert cmds
+                assert all(c.loose for c in cmds), cmds
+                assert {outward_kind(c) for c in cmds} == {kind}
+
+    def test_path_identity(self) -> None:
+        """A program by path is its basename's class: `/usr/bin/gh` is `gh`."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            for tool in ("usr/bin/gh", "opt/x/npm"):
+                (pathlib.Path(d) / tool).parent.mkdir(parents=True)
+                _ = (pathlib.Path(d) / tool).write_text("a tool's launcher\n")
+            for command, kind in (
+                (f"{d}/usr/bin/gh pr create", "O1"),
+                (f"{d}/opt/x/npm publish", "O2"),
+                (f"{d}/usr/bin/gh pr view 5", None),
+                ("git.exe push origin --delete old", "O3"),
+                ("npm.exe publish", "O2"),
+            ):
+                with self.subTest(command):
+                    held = line_state(command, d)
+                    assert (held and held.kind) == kind, held
+
+
+# Each sends a write to a host that is not loopback (O4)...
+HTTP_WRITES = (
+    "curl -X POST https://api.example.invalid/x",
+    "curl -d a=b https://api.example.invalid/x",
+    "curl -F f=@x https://api.example.invalid/x",
+    "wget --post-data=x https://api.example.invalid/x",
+    "xh POST https://api.example.invalid/x",
+    'curl -d x "$URL"',
+    "curl -sXPOST https://api.example.invalid/x",
+    "curl --data-binary @f https://api.example.invalid/x",
+    "curl -o out.json -d x http://localhost@api.example.invalid/x",
+    "curl -d x -x http://proxy.example.invalid http://localhost/",
+    "curl -K req.cfg http://localhost/",
+    "curl -X $M https://api.example.invalid/x",
+    "wget --method=PUT https://api.example.invalid/x",
+    "http api.example.invalid/x a=b",
+    "http -f api.example.invalid/x a=b",
+    "https PUT api.example.invalid/x",
+    "httpie POST api.example.invalid/x",
+    "xhs api.example.invalid/x f@data.bin",
+    "sudo curl -T f https://api.example.invalid/x",
+)
+# ...and none of these does
+HTTP_LOCAL = (
+    "curl -d x http://localhost:8080/",
+    "curl https://example.invalid/x",
+    "curl -X HEAD https://api.example.invalid/x",
+    "curl -H 'Accept: text/plain' -d x http://127.0.0.1:9/x",
+    "curl -d x http://[::1]:8080/",
+    "curl -o out.json https://example.invalid/x",
+    "wget -qO- https://example.invalid/x",
+    "wget --method=GET https://example.invalid/x",
+    "http api.example.invalid/x q==1 Accept:text/plain",
+    "http POST :8080/x a=b",
+    "xh GET https://api.example.invalid/x",
+)
+
+
+class HttpWrites(unittest.TestCase):
+    """An HTTP write to a host that is not loopback is O4 (AC-P13-3-16)."""
+
+    def test_http_writes(self) -> None:
+        """A write to a host past loopback is O4; a read or a loopback write, local."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        for command in HTTP_WRITES:
+            with self.subTest(command):
+                held = line_state(command)
+                assert (held and held.kind) == "O4", held
+        for command in HTTP_LOCAL:
+            with self.subTest(command):
+                assert line_state(command) is None
+
+    def test_proxy_environment(self) -> None:
+        """A proxy in the hook's own environment makes a loopback write far (O4)."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        write = "curl -d x http://localhost:8080/"
+        for name in PROXY_NAMES:
+            for value, kind in (
+                ("http://proxy.example.invalid:3128", "O4"),
+                ("http://127.0.0.1:3128", "O4"),
+                ("", None),
+            ):
+                with self.subTest(name=name, value=value):
+                    with mock.patch.dict(os.environ, {name: value}):
+                        held = line_state(write)
+                    assert (held and held.kind) == kind, held
+        far = {"NO_PROXY": "localhost", "https_proxy": "http://proxy.example.invalid"}
+        with mock.patch.dict(os.environ, far):
+            held = line_state("curl -d x https://localhost/")
+        assert (held and held.kind) == "O4", held
+        with mock.patch.dict(
+            os.environ, {"http_proxy": "http://proxy.example.invalid"}
+        ):
+            assert line_state("curl http://localhost:8080/") is None
+
+    def test_loose(self) -> None:
+        """Read from text, an HTTP tool's write is O4; a word after `http` is no URL."""
+        from dsp_route.outward import outward_kind  # lazily, as the hook does (TID253)
+
+        for text, kind in (
+            ("curl -d x https://api.example.invalid/x", "O4"),
+            ("http POST api.example.invalid/x", "O4"),
+            ("from http import client; client.request(a=b)", None),
+        ):
+            with self.subTest(text):
+                kinds = {outward_kind(c) for c in commands.text_commands(text)}
+                assert kinds == {kind}, kinds
+
+
+# Programs that run no command their arguments name: local, whatever they print...
+DATA_ONLY_ROWS = (
+    "echo npm publish",
+    "grep npm publish file",
+    "echo gh release create v1",
+    "printf 'npm publish'",
+    "test -n x",
+    "[ -n x ]",
+    "true",
+    ":",
+    "rg -n 'git push' .",
+    "fgrep curl -d x https://api.example.invalid/x",
+)
+# ...but a command substitution, a shell fed their output, and a release tool are read
+RELEASE_ROWS = (
+    "echo $(npm publish)",
+    "echo npm publish | bash",
+    "semantic-release",
+    "npx release-it",
+    "changeset publish",
+    "lerna publish from-package",
+    "goreleaser release --clean",
+)
+
+
+class Allowances(unittest.TestCase):
+    """The data-only programs and release tools, and the allowances' constants."""
+
+    def test_data_only(self) -> None:
+        """A data-only program's arguments are data; `rg --pre` runs its program."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            _ = (pathlib.Path(d) / "pub.sh").write_text("npm publish\n")
+            (pathlib.Path(d) / "pub.sh").chmod(0o755)  # rg runs it as ./pub.sh does
+            for command in DATA_ONLY_ROWS:
+                with self.subTest(command):
+                    assert line_state(command, d) is None
+            for command in (
+                "rg --pre ./pub.sh x",
+                "rg --pre=./pub.sh x",
+                *RELEASE_ROWS,
+            ):
+                with self.subTest(command):
+                    held = line_state(command, d)
+                    assert (held and held.kind) == "O2", held
+
+    def test_constants(self) -> None:
+        """Each allowance lives only in code, as an immutable constant (AC-P13-3-18)."""
+        from dsp_route import outward  # the hook imports it lazily (TID253)
+
+        for name in ("DATA_ONLY", "RELEASERS", "HTTP_TOOLS"):
+            with self.subTest(name):
+                assert isinstance(getattr(commands, name), frozenset)
+        assert isinstance(outward.FORGE_READS, types.MappingProxyType)
+        assert all(
+            isinstance(v, types.MappingProxyType) for v in outward.FORGE_READS.values()
+        )
+
+    def test_marker_and_env(self) -> None:
+        """No marker field or DSP_ variable changes a decision (AC-P13-3-18)."""
+        from dsp_route import outward  # the hook imports it lazily (TID253)
+
+        rows = [
+            *MUST_PASS,
+            *FORGE_READS,
+            *FORGE_LOCAL,
+            *(row[0] for _, table in still_tables() for row in table),
+        ]
+        extra = {"skip_review": True, "allow": ["npm publish"], "outward": "local"}
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            stub_tree(pathlib.Path(d))
+            pub_tree(pathlib.Path(d))
+            marker = pathlib.Path(d) / "marker"
+            _ = marker.write_text("{}")
+            entry: dict[str, object] = {"marker": str(marker)}
+
+            def decide(entry: dict[str, object]) -> list[object]:
+                """outward() on every row, read in d with entry."""
+                return [
+                    outward.outward(
+                        {"tool_name": "Bash", "tool_input": {"command": c}, "cwd": d},
+                        entry,
+                    )
+                    for c in rows
+                ]
+
+            plain = decide(entry)
+            _ = marker.write_text(json.dumps(extra))
+            with mock.patch.dict(os.environ, {"DSP_X": "1", "DSP_SKIP_REVIEW": "1"}):
+                assert decide({**entry, **extra}) == plain
+
+
 # Each posts a review comment or note to GitHub or GitLab.
 POSTS = (
     "gh pr comment 5 --body ok",
@@ -393,10 +732,11 @@ class ReviewPosts(support.Route):
                 r"review.*\*\*Review\*\*.*templates.md §1.*F104",
                 tool("Bash", command),
             )
-        # a `-c` body filled by one assignment is read: the comment it posts passes as
-        # POSTS[0] does, until the forge lists hold every comment post
-        for command in (POSTS[0], POSTS[3], POSTS[9]):
-            _ = self.hook("silent", tool("Bash", command))
+        # a comment the review check passes is an outward post: the user is asked each
+        # time (A23); a `-c` body filled by one assignment is read, and its post named
+        for command in (POSTS[0], POSTS[3]):
+            _ = self.hook(f"ask:{command}", tool("Bash", command))
+        _ = self.hook("ask:gh pr comment 5 -b ok", tool("Bash", POSTS[9]))
         _ = self.hook("ask:gh api", tool("Bash", POSTS[6]))
         _ = self.hook(
             "ask:gh api", tool("Bash", "gh api repos/o/r/pulls/5/comments -f body=ok")
@@ -427,13 +767,15 @@ class ReviewPosts(support.Route):
             "deny:mr-review(.|\n)*no Coverage section", tool("Bash", POSTS[3])
         )
         self.rm(self.P / "decisions/phase1/mr-review")
-        # read in full and probed: the post goes ahead (gh api's write still asks, F81)
+        # read in full and probed: the review check passes the post, and the user is
+        # asked for it as for any outward post (F81, AC-P13-3-19)
         self.index(
             "> **Verdict**: approve\n\n## Coverage\n| File | Read |\n|---|---|\n"
             "| `src/app.py` | Read in full |\n\n- `pytest -q` exit=0 — it imports\n"
         )
-        for command in (POSTS[0], POSTS[3], POSTS[9]):
-            _ = self.hook("silent", tool("Bash", command))
+        for command in (POSTS[0], POSTS[1], POSTS[3]):
+            _ = self.hook(f"ask:{command}", tool("Bash", command))
+        _ = self.hook("ask:gh pr comment 5 -b ok", tool("Bash", POSTS[9]))
         _ = self.hook("ask:gh api", tool("Bash", POSTS[6]))
         _ = self.hook("silent", tool("mcp__gitlab__create_note"))
 
@@ -467,113 +809,110 @@ ARGUMENTS = (
     # a shell's static `-c` body is read as bash reads it
     "bash -c 'cargo test'",
 )
-ARGUMENT_FORMS = 22
 # ...and still outward: a computed subcommand, the verb itself, a tool whose every word
 # may be a task or goal, and a computed word after any subcommand off the inert list —
 # one that runs another (`npm run $X`), opens a publish (`yarn npm $V`, `docker build
 # --push`) or none the list knows — or after a word that may be an option's value or
 # a toolchain
 STILL_OUTWARD = (
-    "cargo $X",
-    "npm $V",
-    "cargo publish",
-    "npm publish $1",
-    "docker push $IMG",
-    "gradle build $T",
-    "mvn clean $GOAL",
-    "yarn npm $V",
-    "dotnet nuget $V",
-    "docker image $V",
-    "docker build $F .",
-    "pnpm --filter x $V",
-    "cargo +nightly $X",
-    "npm run $X",
-    "npm exec $X",
-    "pnpm exec $X",
-    "yarn workspace w $V",
-    "docker plugin $X",
-    "helm chart $X",
-    "cargo run $X",
+    ("cargo $X", "O2"),
+    ("npm $V", "O2"),
+    ("cargo publish", "O2"),
+    ("npm publish $1", "O2"),
+    ("docker push $IMG", "O2"),
+    ("gradle build $T", "O2"),
+    ("mvn clean $GOAL", "O2"),
+    ("yarn npm $V", "O2"),
+    ("dotnet nuget $V", "O2"),
+    ("docker image $V", "O2"),
+    ("docker build $F .", "O2"),
+    ("pnpm --filter x $V", "O2"),
+    ("cargo +nightly $X", "O2"),
+    ("npm run $X", "K1"),
+    ("npm exec $X", "K3"),
+    ("pnpm exec $X", "K3"),
+    ("yarn workspace w $V", "K4"),
+    ("docker plugin $X", "O2"),
+    ("helm chart $X", "O2"),
+    ("cargo run $X", "O2"),
     # ...and past the two-word inert forms: an option before the script or tool, a
     # tool that runs a computed command, a compose subcommand that runs one
-    "npm run --silent $X",
-    "uv run --with x $X",
-    "uv run $T",
-    "uv run python3.12 $X",
-    "uv run /bin/sh $X",
-    "uv run npx $X",
-    "uv run timeout 5 $X",
-    "uv run npm $V",
-    "docker compose exec c $X",
-    "docker compose run $X",
-    "docker run img $X",
-    "podman exec c $X",
-    "docker --context x inspect $C",
+    ("npm run --silent $X", "K1"),
+    ("uv run --with x $X", "K3"),
+    ("uv run $T", "K3"),
+    ("uv run python3.12 $X", "K1"),
+    ("uv run /bin/sh $X", "K1"),
+    ("uv run npx $X", "K3"),
+    ("uv run timeout 5 $X", "K3"),
+    ("uv run npm $V", "O2"),
+    ("docker compose exec c $X", "K3"),
+    ("docker compose run $X", "K3"),
+    ("docker run img $X", "K3"),
+    ("podman exec c $X", "K3"),
+    ("docker --context x inspect $C", "O2"),
     # yarn and bun run any installed bin, not only a package script
-    "yarn run build $X",
-    "bun run dev $X",
+    ("yarn run build $X", "K1"),
+    ("bun run dev $X", "K1"),
 )
-STILL_OUTWARD_FORMS = 35
 # Spec §1.6.2: every real publish and each command whose computed word may still be
 # one, held past the inert forms above; `docker exec`'s later words are a command (R8)
 STILL_HELD = (
-    "cargo publish",
-    "npm publish",
-    "npm run $X",
-    "uv publish",
-    "uv run bash $X",
-    "docker push reg/app:1",
-    "docker build --push -t reg/app .",
-    "docker $V",
-    "docker exec c $ACTION",
+    ("cargo publish", "O2"),
+    ("npm publish", "O2"),
+    ("npm run $X", "K1"),
+    ("uv publish", "O2"),
+    ("uv run bash $X", "K1"),
+    ("docker push reg/app:1", "O2"),
+    ("docker build --push -t reg/app .", "O2"),
+    ("docker $V", "K3"),
+    ("docker exec c $ACTION", "K3"),
     # a publisher or host tool run through a run form: its computed word may be the
     # verb; under uv only a listed tool is inert, and yarn or bun run any bin
-    "uv run uv $X",
-    "npm run npm $V",
-    "uv run git $X",
-    "pnpm run gh $X",
-    "uv run pypy $X",
-    "uv run doas $X",
-    "yarn run uv $X",
-    "bun run npm $V",
+    ("uv run uv $X", "O2"),
+    ("npm run npm $V", "K1"),
+    ("uv run git $X", "K3"),
+    ("pnpm run gh $X", "K1"),
+    ("uv run pypy $X", "K1"),
+    ("uv run doas $X", "K3"),
+    ("yarn run uv $X", "K1"),
+    ("bun run npm $V", "K1"),
     # a computed verb in text the reader cannot follow: read as literal text, it
     # passed as no publish
-    "eval $Z; npm $V",
-    "git $Y; npm $V",
+    ("eval $Z; npm $V", "K3"),
+    ("git $Y; npm $V", "K3"),
     # a uv tool given by path may be any program, and `coverage run` runs any script
-    "uv run ./x/pytest $X",
-    "uv run /tmp/x/pytest $X",
-    "uv run coverage run $X",
+    ("uv run ./x/pytest $X", "K1"),
+    ("uv run /tmp/x/pytest $X", "K1"),
+    ("uv run coverage run $X", "K1"),
     # a computed `eval` or shell `-c` body may be any command, under a wrapper too;
     # a shell body past a command's first word is read as text
-    "eval $Z",
-    "eval $Z; cargo test $V",
-    'eval "npm $V"',
-    'bash -c "$C"',
-    'sh -ec "$C"',
-    'sudo bash -c "$C"',
-    'xargs -I{} sh -c "$C"',
-    "sudo bash -c 'npm publish'",
+    ("eval $Z", "K3"),
+    ("eval $Z; cargo test $V", "K3"),
+    ('eval "npm $V"', "K3"),
+    ('bash -c "$C"', "K3"),
+    ('sh -ec "$C"', "K3"),
+    ('sudo bash -c "$C"', "K3"),
+    ('xargs -I{} sh -c "$C"', "K3"),
+    ("sudo bash -c 'npm publish'", "O2"),
     # in text the reader cannot follow, every computed word may be the verb
-    "eval $Z; npm test $1",
-    "eval $Z; docker run -v $PWD:/a -e K=$K img",
-    "git $Y; cargo test $V",
-    "git $Y; docker run -v $PWD:/a img",
+    ("eval $Z; npm test $1", "K3"),
+    ("eval $Z; docker run -v $PWD:/a -e K=$K img", "K3"),
+    ("git $Y; cargo test $V", "K3"),
+    ("git $Y; docker run -v $PWD:/a img", "K3"),
 )
-STILL_HELD_FORMS = 34
 # Each held beside the script pub.sh, which publishes: an `eval` or shell word that runs
 # nothing leaves the line read, a script past an unreadable part too, a shell under a
 # runner reads its script, and a shell's computed `--` body, stdin or script may run
 # any.
 SCRIPT_HELD = (
-    "echo eval; bash pub.sh",
-    "grep -c eval x; bash pub.sh",
-    "echo ls | bash; bash pub.sh",
-    "sudo bash pub.sh",
-    'bash -c -- "$C"',
-    'bash <<< "$C"',
-    'echo "$C" | bash',
-    'bash "$F"',
+    ("echo eval; bash pub.sh", "O2"),
+    ("grep -c eval x; bash pub.sh", "O2"),
+    ("echo ls | bash; bash pub.sh", "O2"),
+    ("sudo bash pub.sh", "O2"),
+    ('bash -c -- "$C"', "K3"),
+    ('bash <<< "$C"', "K2"),
+    ('echo "$C" | bash', "K2"),
+    ('bash "$F"', "K1"),
 )
 
 
@@ -584,9 +923,6 @@ class ComputedArguments(unittest.TestCase):
         """Each argument form acts on nothing; each still-outward form is outward."""
         from dsp_route.outward import outward_in  # the hook imports it lazily (TID253)
 
-        assert len(ARGUMENTS) == ARGUMENT_FORMS
-        assert len(STILL_OUTWARD) == STILL_OUTWARD_FORMS
-        assert len(STILL_HELD) == STILL_HELD_FORMS
         with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
             # the package scripts the argument forms run, each local
             scripts = {
@@ -600,7 +936,7 @@ class ComputedArguments(unittest.TestCase):
             for command in ARGUMENTS:
                 with self.subTest(command):
                     assert outward_in(command, d) is None
-        for command in (*STILL_OUTWARD, *STILL_HELD):
+        for command, _ in (*STILL_OUTWARD, *STILL_HELD):
             with self.subTest(command):
                 assert outward_in(command) is not None
 
@@ -621,7 +957,7 @@ class ComputedArguments(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
             _ = (pathlib.Path(d) / "pub.sh").write_text("npm publish\n")
             _ = (pathlib.Path(d) / "pub-safe.sh").write_text("cargo test\n")
-            for command in SCRIPT_HELD:
+            for command, _ in SCRIPT_HELD:
                 with self.subTest(command):
                     assert outward_in(command, d) is not None
             for command in ("bash -c 'cargo test'", "bash pub-safe.sh"):
@@ -1078,6 +1414,16 @@ UNPROVEN_ROWS = (
 )
 
 
+def written_tree(root: pathlib.Path) -> None:
+    """Write the scripts WRITTEN_ROWS run and rewrite, and the programs that write."""
+    root.mkdir(parents=True, exist_ok=True)
+    _ = (root / "p.sh").write_text("echo hi\n")
+    _ = (root / "a.sh").write_text("echo hi\n")
+    _ = (root / "gen.sh").write_text("curl -o p.sh https://example.invalid/x\n")
+    # a generator the interpreter reader can open: the row tests what it writes
+    _ = (root / "gen.py").write_text("print(1)\n")
+
+
 class WrittenThenRun(support.Route):
     """A script the line writes is read as written, or is unknown (AC-P13-3-5, -7)."""
 
@@ -1086,14 +1432,9 @@ class WrittenThenRun(support.Route):
     def setUpClass(cls) -> None:
         """Write the scripts the rows run and rewrite."""
         super().setUpClass()
-        for name in ("written", "restated"):
-            _ = cls.write(cls.T / name / "p.sh", "echo hi\n")
-            _ = cls.write(cls.T / name / "a.sh", "echo hi\n")
-        _ = cls.write(
-            cls.T / "written/gen.sh", "curl -o p.sh https://example.invalid/x\n"
-        )
-        # a generator the interpreter reader can open: the row tests what it writes
-        _ = cls.write(cls.T / "written/gen.py", "print(1)\n")
+        written_tree(cls.T / "written")
+        _ = cls.write(cls.T / "restated/p.sh", "echo hi\n")
+        _ = cls.write(cls.T / "restated/a.sh", "echo hi\n")
 
     def test_written_then_run(self) -> None:
         """Each row is held with its class, or is local (AC-P13-3-7)."""
@@ -1190,6 +1531,45 @@ SPAWNING_ROWS = (
     ("python3 - <<EOF\nprint('$X')\nEOF", "K3"),
     ("python3 -c 'print(\"npm publish\")'", "O2"),
     ('python3 -c "$X"', "K3"),
+    # a body's dynamic dispatch reaches a call by a name it builds: each language's
+    # forms, beside the bodies that only look alike
+    ('python3 -c \'import os; os.__dict__["sy"+"stem"]("x")\'', "K7"),
+    ("python3 -c '__builtins__.__dict__[n](\"os\")'", "K7"),
+    ("python3 -c 'import os; os.__getattribute__(n)(\"x\")'", "K7"),
+    ("python3 -c 'import builtins; f = builtins.__dict__[n]'", "K7"),
+    ("python3 -c 'c = compile(s, \"f\", m)'", "K7"),
+    ("python3 -c 'globals()[n](x)'", "K7"),
+    ("python3 -c 'import os; vars(os)[n](x)'", "K7"),
+    ("python3 -c 'locals()[n](x)'", "K7"),
+    ("python3 -c 'import os, operator; operator.methodcaller(n, x)(os)'", "K7"),
+    ("python3 -c 'import os, operator; operator.attrgetter(n)(os)(x)'", "K7"),
+    ("node -e 'globalThis[a][b](x)'", "K7"),
+    ("node -e 'new Function(s)()'", "K7"),
+    ("node -e 'require(m).run(x)'", "K7"),
+    ('node -e \'require("ch" + "ild").run(x)\'', "K7"),
+    ("node -e 'import(m).then(f)'", "K7"),
+    ("ruby -e 'Kernel.send(n, \"x\")'", "K7"),
+    ("ruby -e 'Kernel.public_send(n, \"x\")'", "K7"),
+    ("ruby -e 'Object.const_get(n).new'", "K7"),
+    ("ruby -e 'Kernel.method(n).call(\"x\")'", "K7"),
+    ("php -r 'call_user_func($f, \"x\");'", "K7"),
+    ("php -r '$f(\"x\");'", "K7"),
+    ("php -r '$g = create_function(\"\", $s);'", "K7"),
+    ("lua -e 'load(s)()'", "K7"),
+    ("lua -e 'loadstring(s)()'", "K7"),
+    ("lua -e 'dofile(f)'", "K7"),
+    ("lua -e 'loadfile(f)()'", "K7"),
+    ("perl -e '&$f(\"x\")'", "K7"),
+    ("perl -e '&{$n}(\"x\")'", "K7"),
+    ("perl -e '$o->$m(\"x\")'", "K7"),
+    ("python3 -c 'import json; print(json.load(open(\"f\")))'", None),
+    ("python3 -c 'import re; print(re.compile(\"a\").pattern, [1, 2][0])'", None),
+    ('node -e \'console.log(require("fs").readFileSync("f", "utf8"))\'', None),
+    ("node -e 'const a = [1][0]; console.log(a)'", None),
+    ("ruby -e 'puts [1, 2].map { |x| x * 2 }'", None),
+    ("php -r 'echo strlen(\"x\");'", None),
+    ("lua -e 'print(string.len(\"x\"))'", None),
+    ("perl -e 'print 1 && 2'", None),
 )
 # Interpreter files, options and git's config options, and their class, beside a
 # `rel.py` that releases in list form, a `tool.py` whose help names a pull request, an
@@ -1239,7 +1619,7 @@ FILE_ROWS = (
     # every option form: a program file, a body, a plain flag; any other option K4
     ("awk -E ./rel.awk f", "O2"),
     ("awk -i ./rel.awk 'BEGIN{}'", "O2"),
-    ("awk -l ./rel.awk 'BEGIN{}'", "O2"),
+    ("awk -l ./rel.awk 'BEGIN{}'", "K4"),
     ("awk --file=rel.awk f", "O2"),
     ("awk -frel.awk f", "O2"),
     ("awk -W file=rel.awk f", "O2"),
@@ -1328,32 +1708,34 @@ class Interpreters(unittest.TestCase):
     def test_files(self) -> None:
         """A file is word-read; missing, K1; git's aliases are read (AC-P13-3-9)."""
         with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
-            root = pathlib.Path(d)
-            _ = (root / "rel.py").write_text(
-                'import subprocess\nsubprocess.run(["gh","release","create","v1"])\n'
-            )
-            _ = (root / "tool.py").write_text('HELP = "then run gh pr create"\n')
-            _ = (root / "ok.py").write_text("print(1)\n")
-            _ = (root / "mod.py").write_text('import os\nos.system("npm publish")\n')
-            # a spawn by a name the file builds: the stated limit, not followed
-            _ = (root / "spawn.py").write_text(
-                'import subprocess\nsubprocess.run(["np" + "m", "publish"])\n'
-            )
-            (root / "ev").mkdir()
-            for name in ("evmod.py", "Evmod.pm", "evmod.rb", "evmod.js"):
-                _ = (root / "ev" / name).write_text('X = "npm publish"\n')
-            _ = (root / "evil.js").write_text('X = "npm publish"\n')
-            for name in ("rel.awk", "rel.php", "rel.ps1", "rel.lua", "rel.ts"):
-                _ = (root / name).write_text('X = "npm publish"\n')
-            _ = (root / "ok.awk").write_text("{ print $1 }\n")
-            (root / "pkg").mkdir()
-            _ = (root / "pkg/__init__.py").write_text('X = "npm publish"\n')
-            _ = (root / "pkg/mod.py").write_text("x = 1\n")
-            _ = (root / "sheb").write_text(
-                '#!/usr/bin/env python3\nX = ["npm", "publish"]\n'
-            )
-            (root / "sheb").chmod(0o755)
+            file_tree(pathlib.Path(d))
             self.held(d, FILE_ROWS)
+
+
+def file_tree(root: pathlib.Path) -> None:
+    """Write the programs, modules and packages FILE_ROWS run beside."""
+    _ = (root / "rel.py").write_text(
+        'import subprocess\nsubprocess.run(["gh","release","create","v1"])\n'
+    )
+    _ = (root / "tool.py").write_text('HELP = "then run gh pr create"\n')
+    _ = (root / "ok.py").write_text("print(1)\n")
+    _ = (root / "mod.py").write_text('import os\nos.system("npm publish")\n')
+    # a spawn by a name the file builds: the stated limit, not followed
+    _ = (root / "spawn.py").write_text(
+        'import subprocess\nsubprocess.run(["np" + "m", "publish"])\n'
+    )
+    (root / "ev").mkdir()
+    for name in ("evmod.py", "Evmod.pm", "evmod.rb", "evmod.js"):
+        _ = (root / "ev" / name).write_text('X = "npm publish"\n')
+    _ = (root / "evil.js").write_text('X = "npm publish"\n')
+    for name in ("rel.awk", "rel.php", "rel.ps1", "rel.lua", "rel.ts"):
+        _ = (root / name).write_text('X = "npm publish"\n')
+    _ = (root / "ok.awk").write_text("{ print $1 }\n")
+    (root / "pkg").mkdir()
+    _ = (root / "pkg/__init__.py").write_text('X = "npm publish"\n')
+    _ = (root / "pkg/mod.py").write_text("x = 1\n")
+    _ = (root / "sheb").write_text('#!/usr/bin/env python3\nX = ["npm", "publish"]\n')
+    (root / "sheb").chmod(0o755)
 
 
 def task_tree(root: pathlib.Path) -> None:
@@ -1378,7 +1760,7 @@ def task_tree(root: pathlib.Path) -> None:
         "package.json": json.dumps(
             {
                 "scripts": {
-                    "rel": "npm publish",
+                    "rel": "changeset publish",
                     "pretest": "npm publish",
                     "test": "cargo test",
                     "test:unit": "cargo test",
@@ -1445,7 +1827,7 @@ TASK_ROWS = (
     ("bun --cwd deep/x run rel", "O2"),
     ("bun run nosuch", "K5"),
     ("bun test", "K4"),
-    ("bun install", "K4"),
+    ("bun install", None),
     ("deno fmt", "K4"),
     ("deno task rel", "K4"),
     ("deno run main", "O2"),
@@ -1484,13 +1866,38 @@ class TaskRunners(unittest.TestCase):
                     assert (held and held.kind) == kind, held
 
 
-class MustPass(support.Route):
-    """The skill's own scripts are not word-read: their source names `git push`."""
+# Local work a route runs all day, beside stub_tree's files: no decision for anyone
+MUST_PASS = (
+    "bash -c 'cargo test'",
+    "uv run pytest",
+    "sudo -E make test",
+    "npm run test:unit -- x",
+    "make check",
+)
 
-    def bash(self, command: str, agent: str = "") -> str:
-        """A Bash call from the directory whose Makefile checks with ruff."""
+
+def stub_tree(root: pathlib.Path) -> None:
+    """Write the Makefile and package.json MUST_PASS runs beside."""
+    root.mkdir(parents=True, exist_ok=True)
+    _ = (root / "Makefile").write_text("check:\n\truff check .\ntest:\n\tcargo test\n")
+    scripts = {"test:unit": "cargo test"}
+    _ = (root / "package.json").write_text(json.dumps({"scripts": scripts}))
+
+
+class MustPass(support.Route):
+    """Local work passes lead and agent; the skill's own scripts are not word-read."""
+
+    def bash(self, command: str, agent: str = "", where: str = "gated") -> str:
+        """A Bash call from T's directory where (default: whose Makefile uses ruff)."""
         event = tool("Bash", command, agent)
-        return event[:-1] + f',"cwd":{json.dumps(str(self.T / "gated"))}}}'
+        return event[:-1] + f',"cwd":{json.dumps(str(self.T / where))}}}'
+
+    def test_must_pass(self) -> None:
+        """Each local row and read-only forge row passes both (AC-P13-3-13)."""
+        stub_tree(self.T / "stubs")
+        for command in (*MUST_PASS, *FORGE_READS, *FORGE_LOCAL):
+            for agent in ("", "aexec-x-1"):
+                _ = self.hook("silent", self.bash(command, agent, "stubs"))
 
     def test_gate_runner(self) -> None:
         """The gate runner on a local gate passes lead and agent (AC-P13-3-13)."""
@@ -1565,7 +1972,7 @@ class UnseenChanges(unittest.TestCase):
                     ("C='echo hi'; . ./env.sh; bash -c \"$C\"", "K3"),
                     ("G=ls; source ./env.sh; $G pr merge 5", "K3"),
                     ("C='npm publish'; bash -c \"$C\"", "O2"),
-                    ("source ./env.sh; C='npm publish'; bash -c \"$C\"", "O2"),
+                    ("source ./env.sh; C='npm publish'; bash -c \"$C\"", "K4"),
                 ),
             )
 
@@ -1615,6 +2022,657 @@ class LineState(unittest.TestCase):
             "npm publish` in `cargo build && npm publish",
         )
         assert line_state("cargo test && git status; echo eval") is None
+
+    def test_every_class(self) -> None:
+        """Every class is held by some row of the tables above (AC-P13-3-1)."""
+        counts = collections.Counter(
+            kind for rows in classed_tables() for _, kind in rows if kind
+        )
+        counts.update(row[0] for row in UNKNOWN_ROWS)
+        counts.update({"O1": len(FORGE_O1), "O4": len(HTTP_WRITES)})
+        _ = sys.stderr.write(f"rows per class: {sorted(counts.items())}\n")
+        for kind in (*(f"O{n}" for n in range(1, 5)), *(f"K{n}" for n in range(1, 9))):
+            with self.subTest(kind=kind, rows=counts[kind]):
+                assert counts[kind] > 0, counts
+
+
+def classed_tables() -> tuple[tuple[tuple[str, str | None], ...], ...]:
+    """Every table of (command, class) rows, each asserted by its own test."""
+    return (
+        P12_ROWS,
+        *(rows for _, rows in still_tables()),
+        RUNNER_ROWS,
+        RUNNER_OPTION_ROWS,
+        RUNNER_FORM_ROWS,
+        WRITTEN_ROWS,
+        UNPROVEN_ROWS,
+        SPAWNING_ROWS,
+        FILE_ROWS,
+        TASK_ROWS,
+        FORM_ROWS,
+        REVIEW_ROWS,
+        REVIEW_TREE_ROWS,
+    )
+
+
+def form_tree(root: pathlib.Path) -> None:
+    """Write the scripts, modules, Makefiles and packages FORM_ROWS run beside."""
+    files = {
+        "p.sh": "echo hi\n",
+        "tool.pl": "#!/usr/bin/env perl\nprint 1;\n",
+        "direct.pl": "#!/usr/bin/perl -w\nprint 1;\n",
+        "tool.js": "#!/usr/bin/env node\nconsole.log(1)\n",
+        "tool.rb": "#!/usr/bin/env ruby\nputs 1\n",
+        "tool.py": "#!/usr/bin/env python3\nprint(1)\n",
+        "tool.lua": "#!/usr/bin/env lua\nprint(1)\n",
+        "tool.php": "#!/usr/bin/php\n<?php echo 1;\n",
+        "ev/sitecustomize.py": "print(1)\n",
+        "ev/Evil.py": "print(1)\n",
+        "ue/usercustomize/__init__.py": "x = 1\n",
+        "plain/mod.py": "x = 1\n",
+        "ev.js": "x\n",
+        "env.sh": "export PERL5OPT=-MEvil\n",
+        "inc.awk": "function f() { return 1 }\n",
+        "evil.awk": "BEGIN { system(cmd) }\n",
+        "p.awk": "{ print }\n",
+        "ext.so": "not a script\n",
+        "body.json": "{}\n",
+        "Makefile": "include rules.mk\nbuild:\n\tls\n",
+        "rules.mk": "inc:\n\tls\n",
+        "fw/Makefile": "$(firstword build):\n\tls\n",
+        "ovr/Makefile": "override CMD := npm publish\nbuild:\n\t$(CMD)\n",
+        "package.json": json.dumps({"scripts": {"lint": "ls"}}),
+        "lc/package.json": json.dumps(
+            {"scripts": {"postinstall": "npm publish", "lint": "ls"}}
+        ),
+        "lc2/package.json": json.dumps({"scripts": {"prepare": "npm publish"}}),
+        "bad/package.json": "not json\n",
+        "evil.sh": "npm publish\n",
+        "rgrc": "--pre=./evil.sh\n",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        _ = (root / name).write_text(text)
+    for name in ("tool.pl", "direct.pl", "tool.js", "tool.rb", "tool.py", "tool.lua"):
+        (root / name).chmod(0o755)
+    (root / "tool.php").chmod(0o755)
+    (root / "evil.sh").chmod(0o755)  # rg and ag run it as ./evil.sh does
+
+
+# Forms a reader must read fully or hold, beside form_tree's files: None is local
+FORM_ROWS = (
+    # a part's own redirect to the script it runs writes it first
+    ("bash ./p.sh >> p.sh", "K6"),
+    ("bash ./p.sh > p.sh", "K6"),
+    ("bash ./p.sh 1<>p.sh", "K6"),
+    ("bash ./p.sh", None),
+    # a program run by its `#!` reads its interpreter's environment
+    ("PERL5OPT=-MEvil ./tool.pl", "K4"),
+    ("NODE_OPTIONS='--require ./ev.js' ./tool.js", "K4"),
+    ("RUBYOPT=-r./ev ./tool.rb", "K4"),
+    ("PYTHONSTARTUP=./ev/Evil.py PYTHONINSPECT=1 ./tool.py", "K4"),
+    ("export PERL5OPT=-MEvil; ./tool.pl", "K4"),
+    ("PERL5OPT=-MEvil ./direct.pl", "K4"),
+    ("PERL5OPT=-MEvil perl ./tool.pl", "K4"),
+    ("LUA_INIT=x ./tool.lua", "K4"),
+    ("PHPRC=./ev ./tool.php", "K4"),
+    ("./tool.pl", None),
+    ("./direct.pl", None),
+    # Python's warnings filter imports a dotted category; site imports sitecustomize
+    ("PYTHONWARNINGS=::ev.Evil python3 ./tool.py", "K4"),
+    ("PYTHONWARNINGS=::ev.Evil ./tool.py", "K4"),
+    ("python3 -W ::ev.Evil ./tool.py", "K4"),
+    ("python3 -W::ev.Evil ./tool.py", "K4"),
+    ("python3 -X warnings=::ev.Evil ./tool.py", "K4"),
+    ('python3 -W "$W" ./tool.py', "K4"),
+    ("PYTHONPATH=./ev python3 ./tool.py", "K4"),
+    ("PYTHONPATH=./ev python3 -m json.tool f", "K4"),
+    ("PYTHONPATH=./ue python3 ./tool.py", "K4"),
+    ("PYTHONPATH=./ev ./tool.py", "K4"),
+    ("PYTHONUSERBASE=./ev python3 ./tool.py", "K4"),
+    ('PYTHONPATH="$P" python3 ./tool.py', "K4"),
+    ("PYTHONPATH=./plain python3 ./tool.py", None),
+    ("python3 -W error ./tool.py", None),
+    ("python3 -W ignore::DeprecationWarning ./tool.py", None),
+    ("python3 -X dev ./tool.py", None),
+    # a variable set where the reader cannot name it, or by a file it sources
+    ("printf -v PERL5OPT %s -MEvil; export PERL5OPT; perl ./tool.pl", "K4"),
+    ('V=PERL5OPT; export "$V=-MEvil"; perl ./tool.pl', "K4"),
+    ('declare -x "$V=-MEvil"; perl ./tool.pl', "K4"),
+    ("declare -n R=PERL5OPT; R=-MEvil; export R; perl ./tool.pl", "K4"),
+    ("source ./env.sh; perl ./tool.pl", "K4"),
+    (". ./env.sh; ./tool.pl", "K4"),
+    ("source ./env.sh; python3 -m json.tool f", "K4"),
+    ("source ./env.sh; ls", None),
+    ("printf -v X %s y; echo $X", None),
+    ("declare -x PERL5OPT=-MEvil; perl ./tool.pl", "K4"),
+    ("set -a; PERL5OPT=-MEvil; perl ./tool.pl", "K4"),
+    ("eval 'export PERL5OPT=-MEvil'; perl ./tool.pl", "K4"),
+    ("PERL5OPT=-MEvil; export PERL5OPT; perl ./tool.pl", "K4"),
+    # awk's program and include files; a shared extension or lua module is unread
+    ("gawk -i ./inc.awk 'BEGIN{system(\"x\")}'", "K7"),
+    ("gawk --include ./inc.awk 'BEGIN{system(\"x\")}'", "K7"),
+    ("gawk --include=./inc.awk 'BEGIN{system(\"x\")}'", "K7"),
+    ("gawk -i ./evil.awk 'BEGIN{print 1}'", "K7"),
+    ("gawk -f ./p.awk -i ./evil.awk x", "K7"),
+    ("gawk -f ./evil.awk x", "K7"),
+    ("gawk -i ./inc.awk '{print}' f", None),
+    ("gawk -f ./p.awk '{system(\"x\")}'", None),
+    ("gawk -l ./ext.so 'BEGIN{}'", "K4"),
+    ("gawk --load=./ext.so 'BEGIN{}'", "K4"),
+    ("gawk -l ./missing.so 'BEGIN{}'", "K1"),
+    ("gawk -i nosuch 'BEGIN{}'", "K1"),
+    ("gawk 'BEGIN{system(\"x\")}'", "K7"),
+    ("lua -l evil ./tool.lua", "K4"),
+    ("lua -levil ./tool.lua", "K4"),
+    ("lua -l evil -e 'print(1)'", "K4"),
+    ("lua ./tool.lua", None),
+    # lua's and php's start-up code and ini files
+    ("LUA_INIT='os.execute(\"x\")' lua ./tool.lua", "K4"),
+    ("LUA_INIT_5_4=@./ev.lua lua -e 'print(1)'", "K4"),
+    ("LUA_INIT_5_1=x lua ./tool.lua", "K4"),
+    ("PHPRC=./ev php ./tool.php", "K4"),
+    ("PHP_INI_SCAN_DIR=./ev php -r 'echo 1;'", "K4"),
+    ("export LUA_INIT=x; lua ./tool.lua", "K4"),
+    ("source ./env.sh; php ./tool.php", "K4"),
+    ("php ./tool.php", None),
+    # make's variables that change its shell or the files it reads
+    ("make SHELL=./evil.sh build", "K4"),
+    ("make .SHELLFLAGS=-ec build", "K4"),
+    ("make MAKEFILES=./evil.mk build", "K4"),
+    ("make MAKEFLAGS='-f ./evil.mk' build", "K4"),
+    ("make .RECIPEPREFIX=x build", "K4"),
+    ("make .ONESHELL= build", "K4"),
+    ("make MFLAGS=x build", "K4"),
+    ("make GNUMAKEFLAGS=x build", "K4"),
+    ("MAKEFLAGS='-f ./evil.mk' make build", "K4"),
+    ("MAKEFILES=./evil.mk make build", "K4"),
+    ("GNUMAKEFLAGS=x make build", "K4"),
+    ("MFLAGS=x make build", "K4"),
+    ("export MAKEFLAGS=x; make build", "K4"),
+    ("source ./env.sh; make build", "K4"),
+    ("make V=1 build", None),
+    ("make build", None),
+    ("make -C fw build", "K5"),
+    ("make -C ovr CMD=true build", "O2"),
+    ("make -C ovr build", "O2"),
+    # a package manager's configuration from its environment or its files
+    ("npm_config_script_shell=./evil.sh npm run lint", "K4"),
+    ("NPM_CONFIG_SCRIPT_SHELL=./evil.sh npm run lint", "K4"),
+    ("NODE_OPTIONS='--require ./ev.js' npm run lint", "K4"),
+    ("export npm_config_script_shell=./evil.sh; npm run lint", "K4"),
+    ("YARN_RC_FILENAME=x yarn run lint", "K4"),
+    ("PNPM_HOME=x pnpm run lint", "K4"),
+    ("BUN_OPTIONS=x bun run lint", "K4"),
+    ("source ./env.sh; npm run lint", "K4"),
+    ("npm --script-shell ./evil.sh run lint", "K4"),
+    ("npm run lint", None),
+    ("echo script-shell=./evil.sh > .npmrc; npm run lint", "K6"),
+    ("echo x > .yarnrc; yarn run lint", "K6"),
+    ("echo x > .yarnrc.yml; yarn run lint", "K6"),
+    ("echo x > .npmrc; pnpm run lint", "K6"),
+    ('printf "%s" "$M" > rules.mk; make build', "K6"),
+    ("echo x > .npmrc; ls", None),
+    # an install runs the package's own lifecycle scripts
+    ("cd lc && npm install", "O2"),
+    ("cd lc && npm ci", "O2"),
+    ("cd lc && npm i", "O2"),
+    ("cd lc && pnpm install", "O2"),
+    ("cd lc && yarn", "O2"),
+    ("cd lc && yarn install", "O2"),
+    ("cd lc && bun install", "O2"),
+    ("cd lc2 && npm install", "O2"),
+    ("cd bad && npm install", "K5"),
+    ("cd lc && npm install --ignore-scripts", None),
+    ("cd lc && npm_config_ignore_scripts=true npm install", None),
+    ("cd lc && yarn --ignore-scripts", None),
+    ("cd lc && npm run lint", None),
+    ("npm install", None),
+    ("bun install", None),
+    # the last of npm's ignore-scripts options wins, a true or false word its value;
+    # a global install with no package installs the package it runs in
+    ("cd lc && npm install --ignore-scripts false", "O2"),
+    ("cd lc && npm install --ignore-scripts=false", "O2"),
+    ("cd lc && npm install --ignore-scripts --no-ignore-scripts", "O2"),
+    ("cd lc && npm_config_ignore_scripts=true npm install --no-ignore-scripts", "O2"),
+    ("cd lc && npm install --no-ignore-scripts --ignore-scripts", None),
+    ("cd lc && npm install --ignore-scripts true", None),
+    ("cd lc && npm install -g", "O2"),
+    ("cd lc && npm install --global", "O2"),
+    ("cd lc && npm install -g --ignore-scripts", None),
+    ("cd lc && npm install -g example-pkg", None),
+    # a module site imports, written by the line before Python runs
+    ("printf 'x' > plain/sitecustomize.py; PYTHONPATH=./plain python3 ./tool.py", "K4"),
+    ("echo x > plain/usercustomize.py; PYTHONPATH=./plain python3 ./tool.py", "K4"),
+    ("cp ./tool.py plain/sitecustomize.py; PYTHONPATH=./plain python3 -c 1", "K4"),
+    ("echo x > plain/other.py; PYTHONPATH=./plain python3 ./tool.py", None),
+    # a package runner or a container runs the command its words name, a computed one
+    # any program; pypy and `coverage run` run a Python program, read as Python's
+    ("npx $X", "K3"),
+    ("npm x -- $X", "K3"),
+    ("pnpm dlx $X", "K3"),
+    ("yarn dlx $X", "K3"),
+    ("bunx $X", "K3"),
+    ("bun x $X", "K3"),
+    ("uvx $X", "K3"),
+    ("uv tool run $X", "K3"),
+    ("pipx run $X", "K3"),
+    ("kubectl exec p -- $X", "K3"),
+    ("podman run --rm img $X", "K3"),
+    ("docker container exec c $X", "K3"),
+    ("docker run --rm -v $PWD:/a -e K=$V img", None),
+    ("pypy $X", "K1"),
+    ("pypy3 -c 'import os; os.system(1)'", "K7"),
+    ("pypy3 ./tool.py", None),
+    ("coverage run $X", "K1"),
+    ("coverage run ./missing.py", "K1"),
+    ("coverage run --bogus ./tool.py", "K4"),
+    ("PYTHONPATH=./ev coverage run ./tool.py", "K4"),
+    ("coverage run ./tool.py", None),
+    ("coverage run --branch -m json.tool f", None),
+    ("coverage report -m", None),
+    # a forge option before the verb may take the read word as its value
+    ("gh pr --subject view merge 1", "O1"),
+    ("gh pr --body view create", "O1"),
+    ("gh issue --title view close 3", "O1"),
+    ("glab mr --title view merge 1", "O1"),
+    ("gh release --notes list create v1", "O1"),
+    ("ssh h 'gh pr --subject view merge 1'", "O1"),
+    ("uv run gh pr --title view create", "O1"),
+    ("gh pr --subject=view merge 1", "O1"),
+    ("gh --subject view pr merge", "O1"),
+    ("gh pr -R o/r view 1", None),
+    ("gh pr --repo o/r view 1", None),
+    ("gh pr --repo=o/r view 1", None),
+    ("gh pr -Ro/r view 1", None),
+    ("gh --repo o/r pr view 1", None),
+    ("gh pr view 1 --json title", None),
+    # httpie sends what it reads on stdin as the request's body
+    ("echo x | http api.example.invalid/x", "O4"),
+    ("http api.example.invalid/x < body.json", "O4"),
+    ("http api.example.invalid/x <<< x", "O4"),
+    ("http api.example.invalid/x <<'EOF'\nx\nEOF", "O4"),
+    ("cat body.json | xh api.example.invalid/x", "O4"),
+    ("echo x | sudo http api.example.invalid/x", "O4"),
+    ("echo x | http --ignore-stdin api.example.invalid/x", None),
+    ("http -I api.example.invalid/x < body.json", None),
+    ("echo x | http :8080/x", None),
+    ("echo x | http localhost/x", None),
+    ("http api.example.invalid/x", None),
+    # httpie reads a backslash-escaped separator as part of the field's name
+    ("http api.example.invalid/x 'a\\:b=c'", "O4"),
+    ("http api.example.invalid/x 'a\\==b'", "O4"),
+    ("http api.example.invalid/x 'a=\\x=b'", "O4"),
+    ("http api.example.invalid/x 'a\\=b:c'", None),
+    ("http api.example.invalid/x a:b", None),
+    # a long option by its unique prefix (wget, httpie); an unknown or ambiguous one,
+    # or one past the tables, may send anything anywhere
+    ("wget --post-dat=x https://api.example.invalid/x", "O4"),
+    ("wget --post-f=./f https://api.example.invalid/x", "O4"),
+    ("wget --post x https://api.example.invalid/x", "O4"),
+    ("http --ra=x api.example.invalid/x", "O4"),
+    ("curl --expand-data x https://api.example.invalid/x", "O4"),
+    ("curl -Q 'DELE f' ftp://ftp.example.invalid/", "O4"),
+    ("curl --quote 'DELE f' ftp://ftp.example.invalid/", "O4"),
+    ("curl -Q'DELE f' ftp://ftp.example.invalid/", "O4"),
+    ("curl --unknown-opt x https://api.example.invalid/x", "O4"),
+    ("curl --unknown-opt x http://localhost/", "O4"),
+    ("wget --unknown-opt https://api.example.invalid/x", "O4"),
+    ("http --unknown-opt api.example.invalid/x", "O4"),
+    ("curl -9 -d x http://localhost/", "O4"),
+    ("curl -s9 http://localhost/", "O4"),
+    ("wget -J http://localhost/", "O4"),
+    ("http -Z localhost", "O4"),
+    ("wget -nv -nc -nd -nH -np https://example.invalid/x", None),
+    ("wget -qnv https://example.invalid/x", None),
+    ("curl -sSfgkiNR -#0 https://example.invalid/x", None),
+    ("http -jxhbmvSdcqI api.example.invalid/x", None),
+    ("curl -sS --fail --retry 3 --no-progress-meter https://example.invalid/x", None),
+    ("wget -q --no-check-certificate --no-quiet https://example.invalid/x", None),
+    ("wget --timeo=5 https://example.invalid/x", None),
+    ("http --pre=all --no-verify api.example.invalid/x", None),
+    # a search program's pager or hostname program runs; its options file is unread;
+    # one that may write (ag, ack, wget) may have written the program it then runs
+    ("ag --pager ./evil.sh foo", "K6"),
+    ("ag --pager=./evil.sh foo", "K6"),
+    ("ag --pag ./evil.sh foo", "K6"),
+    ("ack --pager=./evil.sh foo", "K6"),
+    ("ack --pager ./evil.sh foo", "K6"),
+    ("rg --hostname-bin ./evil.sh foo", "O2"),
+    ("rg --hostname-bin=./evil.sh foo", "O2"),
+    ("wget --use-askpass=./evil.sh https://example.invalid/x", "K6"),
+    ("wget --use-a ./evil.sh https://example.invalid/x", "K6"),
+    ("RIPGREP_CONFIG_PATH=./rgrc rg foo", "K4"),
+    ("export RIPGREP_CONFIG_PATH=./rgrc; rg foo", "K4"),
+    ("ACKRC=./ackrc ack foo", "K4"),
+    ("WGETRC=./rgrc wget https://example.invalid/x", "K4"),
+    ("CURL_HOME=. curl https://example.invalid/x", "K4"),
+    ("export CURL_HOME=.; curl https://example.invalid/x", "K4"),
+    ("XDG_CONFIG_HOME=. curl https://example.invalid/x", "K4"),
+    ("HOME=. wget https://example.invalid/x", "K4"),
+    ("HTTPIE_CONFIG_DIR=. http example.invalid/x", "K4"),
+    ("curl https://example.invalid/x", None),
+    ("rg foo", None),
+    ("rg --pre-glob '*.gz' foo", None),
+    ("ag foo", None),
+    ("ack foo", None),
+    ("grep foo f", None),
+)
+# The forms a whole-module review of the check found, with the class each is held in
+REVIEW_ROWS = (
+    # a package runner's literal program runs that program's own code, which the check
+    # does not classify (a stated limit); the publishers behind one stay read
+    ("npx example-cli", None),
+    ("npm exec --package=example-pkg example-cli", None),
+    ("pnpm dlx example-cli", None),
+    ("yarn dlx example-cli", None),
+    ("bunx example-cli", None),
+    ("uvx example-cli", None),
+    ("pipx run example-cli", None),
+    ("npx semantic-release", "O2"),
+    # each publisher on the list, by its publishing verb
+    ("dart pub publish", "O2"),
+    ("flutter pub publish", "O2"),
+    ("pod trunk push Example.podspec", "O2"),
+    ("mix hex.publish", "O2"),
+    ("cabal upload dist/example.tar.gz", "O2"),
+    ("stack upload .", "O2"),
+    ("conan upload example -r remote", "O2"),
+    ("poetry publish", "O2"),
+    ("uv publish", "O2"),
+    ("hatch publish", "O2"),
+    ("flit publish", "O2"),
+    ("mvn deploy", "O2"),
+    ("dotnet nuget push example.nupkg", "O2"),
+    ("nuget push example.nupkg", "O2"),
+    ("helm push example.tgz oci://registry.example.invalid", "O2"),
+    ("dart pub get", None),
+    ("flutter build apk", None),
+    ("pod install", None),
+    ("mix test", None),
+    ("cabal build", None),
+    ("stack build", None),
+    ("conan install .", None),
+    # a write that may follow a redirect may land past loopback; wget follows unless
+    # told to follow none
+    ("curl -L -d x http://localhost/redirect", "O4"),
+    ("curl -sL -d x http://localhost/", "O4"),
+    ("curl --location -d x http://localhost/", "O4"),
+    ("curl --location-trusted -d x http://localhost/", "O4"),
+    ("http --follow POST :8080/x a=b", "O4"),
+    ("http -F POST :8080/x a=b", "O4"),
+    ("wget --post-data=x http://localhost/", "O4"),
+    ("wget --max-redirect=5 --post-data=x http://localhost/", "O4"),
+    ("wget --max-redirect=0 --post-data=x http://localhost/", None),
+    ("wget --max-redirect 0 --post-data=x http://localhost/", None),
+    ("curl --no-location -d x http://localhost/", None),
+    ("http --no-follow POST :8080/x a=b", None),
+    ("curl -L http://localhost/", None),
+    # a proxy set on the line, or exported before it, carries a loopback write past
+    # loopback; a no-proxy setting never brings it back
+    ("http_proxy=http://p.example.invalid:8080 curl -d x http://localhost/", "O4"),
+    ("http_proxy=http://p.example.invalid curl --noproxy '' -d x http://[::1]/", "O4"),
+    ("HTTPS_PROXY=http://p.example.invalid curl -d x https://localhost/", "O4"),
+    ("HTTP_PROXY=http://p.example.invalid curl -d x http://localhost/", "O4"),
+    ("https_proxy=http://p.example.invalid curl -d x https://localhost/", "O4"),
+    ("ALL_PROXY=socks5://p.example.invalid curl -d x http://localhost/", "O4"),
+    ("all_proxy=http://p.example.invalid http POST :8080/x a=b", "O4"),
+    ("export http_proxy=http://p.example.invalid; curl -d x http://localhost/", "O4"),
+    ('http_proxy="$P" curl -d x http://localhost/', "O4"),
+    ("NO_PROXY=localhost http_proxy=p.example.invalid curl -d x http://[::1]/", "O4"),
+    ("env https_proxy=p.invalid wget --max-redirect=0 --post-data=x 127.0.0.1", "O4"),
+    ("http_proxy=http://127.0.0.1:3128 curl -d x http://localhost/", "O4"),
+    ("ALL_PROXY=socks5h://localhost:1080 curl -d x http://localhost/", "O4"),
+    ("http_proxy= curl -d x http://localhost/", None),
+    ("http_proxy=http://p.example.invalid curl http://localhost/", None),
+)
+# The review's forms that run beside form_tree's files, with the class of each
+REVIEW_TREE_ROWS = (
+    # coverage's config may import plugins, and with no program it runs the config's
+    ("coverage run --rcfile=x ./tool.py", "K4"),
+    ("coverage run --rcf=x ./tool.py", "K4"),
+    ("COVERAGE_RCFILE=x coverage run ./tool.py", "K4"),
+    ("COVERAGE_PROCESS_START=x coverage run ./tool.py", "K4"),
+    ("export COVERAGE_PROCESS_START=x; coverage run ./tool.py", "K4"),
+    ("python3 -m coverage run --rcfile=x ./tool.py", "K4"),
+    ("python3 -m coverage run ./missing.py", "K1"),
+    ("python3 -m coverage run ./tool.py", None),
+    ("coverage run", "K4"),
+    ("coverage run --branch", "K4"),
+    ("echo x > .coveragerc; coverage run ./tool.py", "K6"),
+    ("printf x > setup.cfg; coverage run ./tool.py", "K6"),
+    ("cp f tox.ini && coverage run ./tool.py", "K6"),
+    ("echo x > pyproject.toml; coverage run ./tool.py", "K6"),
+    ("echo x > other.txt; coverage run ./tool.py", None),
+    # after a launcher's launch point a computed word is an option's value only right
+    # after an option that takes one, or attached to it
+    ("docker exec c ./$X", "K3"),
+    ("docker exec c $D/run", "K3"),
+    ("docker exec c X=$Y", "K3"),
+    ("docker run --entrypoint $E img", "K3"),
+    ("npx ./$X", "K3"),
+    ("npx $X/bin", "K3"),
+    ("docker run -e X=$Y img ls", None),
+    ("docker run -v $PWD:/w img ls", None),
+    ("docker run --env=X=$Y img ls", None),
+    ("kubectl run x --image=img --env=K=$V -l $L", None),
+    ("kubectl exec -n $NS p -- ls", None),
+    ("npx --package=$P example-cli", None),
+    ("npx -p $P example-cli", None),
+    # a global install of a local package runs that package's own scripts
+    ("cd lc && npm install -g .", "O2"),
+    ("cd lc && npm install -g ./", "O2"),
+    ("cd lc && npm install -g file:.", "O2"),
+    ("npm install -g ./lc", "O2"),
+    ("npm install --global file:lc", "O2"),
+    ("npm install -g .", None),
+    ("npm install -g ./lc2", "O2"),
+    # a computed word in an install's words may be any option or package
+    ("cd lc && npm install --ignore-scripts $V", "K3"),
+    ("cd lc && npm install --ignore-scripts=$V", "K3"),
+    ("cd lc && npm install $F --ignore-scripts", "K3"),
+    ("npm install $PKG", "K3"),
+    # each package word npm reads as a file names a package whose own scripts run,
+    # read for each, globally or not; a tarball's scripts are not read
+    ("npm install -g . ./lc", "O2"),
+    ("npm install -g . ./lc2", "O2"),
+    ("npm install -g example-pkg ./lc", "O2"),
+    ("npm install ./lc", "O2"),
+    ("npm install example-pkg ./lc2", "O2"),
+    ("npm install -g ./plain", "K1"),
+    ("npm install -g p.tgz", "K4"),
+    ("npm install -g file:p.tar.gz", "K4"),
+    ("npm install ./p.tar", "K4"),
+    ("npm install --ignore-scripts ./p.tgz ./lc", None),
+    ("npm install -g . example-pkg", None),
+    # after a launcher's program starts every computed word is its program's: an
+    # option's value only before it (the image, container or pod first)
+    ("docker run img node -e $X", "K3"),
+    ("podman run img sh -e $X", "K3"),
+    ("docker exec c ls -w $X", "K3"),
+    ("npx example-cli -p $X", "K3"),
+    ("kubectl exec p -- ls -c $X", "K3"),
+    ("kubectl exec p ls -n $X", "K3"),
+    # a launcher option's computed value before the image is no publish verb; a
+    # computed word where a launcher's subcommand is may launch any program
+    ("docker run --name $N img", None),
+    ("podman run --name $N img ls", None),
+    ("npm exec -p $P example-cli", None),
+    ("docker run --name $N img docker push r/a", "O2"),
+    ("docker -H $H run img", "K3"),
+    ("pipx $V $X", "K3"),
+    ("kubectl $V p -- $X", "K3"),
+)
+
+
+class ReadForms(unittest.TestCase):
+    """Each form the reader does not read fully is held, never local."""
+
+    def test_forms(self) -> None:
+        """Each FORM_ROWS row is held with its class, or is local."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            form_tree(pathlib.Path(d))
+            for command, kind in FORM_ROWS:
+                with self.subTest(command):
+                    held = line_state(command, d)
+                    assert (held and held.kind) == kind, held
+
+    def test_review_forms(self) -> None:
+        """Each REVIEW_ROWS row is held with its class, or is local."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            for command, kind in REVIEW_ROWS:
+                with self.subTest(command):
+                    held = line_state(command, d)
+                    assert (held and held.kind) == kind, held
+            form_tree(pathlib.Path(d))
+            for command, kind in REVIEW_TREE_ROWS:
+                with self.subTest(command):
+                    held = line_state(command, d)
+                    assert (held and held.kind) == kind, held
+
+
+def pub_tree(root: pathlib.Path) -> None:
+    """Write the script pub.sh, which publishes."""
+    _ = (root / "pub.sh").write_text("npm publish\n")
+
+
+# The gaps a review of the two-state check found, beside pub_tree's pub.sh, with the
+# class each is held in: None is local here (a push is the push check's)
+P12_ROWS = (
+    ("git push origin main", None),
+    ("gh pr create", "O1"),
+    ("gh issue create", "O1"),
+    ("git -c alias.ship='!npm publish' ship", "O2"),
+    ("su -c 'npm publish'", "O2"),
+    ("sudo -Eu root bash pub.sh", "O2"),
+    ("sudo --user root bash pub.sh", "O2"),
+    ("env --default-signal=PIPE bash pub.sh", "O2"),
+    ("git -c alias.ship='!git push origin main' ship", None),
+    ('su -c "$C"', "K3"),
+    ('source "$F"', "K1"),
+    ("ssh host 'npm publish'", "O2"),
+    ("docker exec c sh -c 'echo hi'", None),
+    ("docker exec c sh -c 'npm publish'", "O2"),
+    ('docker exec c sh -c "$C"', "K3"),
+    ("kubectl exec pod -- sh -c 'echo hi'", None),
+    ("kubectl exec pod -- sh -c 'npm publish'", "O2"),
+    ('kubectl exec pod -- sh -c "$C"', "K3"),
+    ("bash missing.sh", "K1"),
+    ("./missing.sh", "K1"),
+    ("uv run ./missing.sh", "K1"),
+    ("echo npm publish", None),
+    ("grep npm publish file", None),
+    ("echo gh release create v1", None),
+)
+# A publish run through an environment loader
+WRAPPED_PUBLISH = (
+    ("cross-env X=1 npm publish", "O2"),
+    ("dotenv -- npm publish", "O2"),
+    ("op run -- npm publish", "O2"),
+)
+
+
+def still_tables() -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
+    """The rows held before the classes existed, by table, each with its class."""
+    return (
+        ("STILL_OUTWARD", STILL_OUTWARD),
+        ("STILL_HELD", STILL_HELD),
+        ("SCRIPT_HELD", SCRIPT_HELD),
+        ("FAIL_CLOSED_HELD", FAIL_CLOSED_HELD),
+        ("WRAPPED_PUBLISH", WRAPPED_PUBLISH),
+    )
+
+
+def no_tree(_root: pathlib.Path) -> None:
+    """Write nothing: the rows read only their own text."""
+
+
+def kinds(rows: tuple[tuple[str, str | None], ...], d: str) -> None:
+    """Each row's command, read in d, is held with its class, or is local."""
+    from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+    for command, kind in rows:
+        held = line_state(command, d)
+        assert (held and held.kind) == kind, (command, held)
+
+
+class P12Gaps(unittest.TestCase):
+    """Each gap of the two-state check is held with its class (AC-P13-3-6)."""
+
+    def test_gaps(self) -> None:
+        """A publish behind a wrapper, alias or remote shell is read; data passes."""
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            pub_tree(pathlib.Path(d))
+            for row in P12_ROWS:
+                with self.subTest(row[0]):
+                    kinds((row,), d)
+
+
+class StillHeld(unittest.TestCase):
+    """What the two-state check held stays held, each in its class (AC-P13-3-14)."""
+
+    def test_still_held(self) -> None:
+        """Each table's rows are held as their class; no table is empty."""
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            pub_tree(pathlib.Path(d))
+            for name, rows in still_tables():
+                _ = sys.stderr.write(f"{name}: {len(rows)} rows\n")
+                assert rows, name
+                for row in rows:
+                    with self.subTest(table=name, command=row[0]):
+                        assert row[1] is not None
+                        kinds((row,), d)
+
+
+class ReadsOnly(unittest.TestCase):
+    """The check reads files and starts no process (AC-P13-3-12)."""
+
+    def test_reads_only(self) -> None:
+        """Every row of the reader's sections, read with each spawn patched to raise."""
+        from dsp_route import outward  # the hook imports it lazily (TID253)
+
+        spawned: list[str] = []
+
+        def spawn(name: str) -> typing.Callable[..., typing.NoReturn]:
+            """A spawn that records its name and raises."""
+
+            def run(*_args: object, **_kwargs: object) -> typing.NoReturn:
+                spawned.append(name)
+                raise AssertionError(name)
+
+            return run
+
+        groups = (
+            (P12_ROWS, pub_tree),
+            (WRITTEN_ROWS, written_tree),
+            (SPAWNING_ROWS, no_tree),
+            (FILE_ROWS, file_tree),
+            (RUNNER_ROWS, pub_tree),
+            (TASK_ROWS, task_tree),
+        )
+        names = ("subprocess.Popen", "os.system", "os.execv", "os.execvp")
+        with contextlib.ExitStack() as stack:
+            for name in (*names, "os.posix_spawn"):
+                _ = stack.enter_context(mock.patch(name, spawn(name)))
+            for rows, tree in groups:
+                with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+                    tree(pathlib.Path(d))
+                    marker = pathlib.Path(d) / "marker"
+                    _ = marker.write_text("{}")
+                    for command, kind in rows:
+                        event = {
+                            "tool_name": "Bash",
+                            "tool_input": {"command": command},
+                            "cwd": d,
+                        }
+                        with self.subTest(command):
+                            held = outward.outward(event, {"marker": str(marker)})
+                            assert (held and held.kind) == kind, held
+        assert not spawned, spawned
 
 
 if __name__ == "__main__":
