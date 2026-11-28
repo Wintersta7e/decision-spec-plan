@@ -12,7 +12,8 @@ model keeps its own configuration.
 |---|---|---|
 | Framing, seam, S and docs reviews as an agent; the seven-sins reviewers | the session's model | never: a Sonnet docs review passed a commit message that a deep review rated Major (F88) |
 | Decision agents | the session's model | only a narrow docs or convention decision that cites no code fact and places no other decision's output: a Sonnet placement ruling (which commit holds what) drew a seam blocker and was rewritten (F88) |
-| Spec and design harvesters; supersede markers; the register folder | the session's model | allowed with a reason, and you check the output against its inputs: live runs did as well as deep peers (F88), one replay dropped items (F45) |
+| Spec and design harvesters; supersede markers | the cheaper pair: replayed at high, each `sonnet` run carried at least the weaker control run's units (below) | it is the default; you still check the output against its inputs (F45) |
+| The register folder | the session's model | allowed with a reason, and you check the output against its inputs: live runs did as well as deep peers (F88), one replay dropped items (F45) |
 | Code harvester, spec authors, reconcilers, plan authors, Stage 5 task groups, integrators | the session's model | never measured on Sonnet |
 | A bug hunt's `hunt-` seats: hunters (§8), the fix-regression check (§8b), the suspects check (§8c) | the session's model | never: unmeasured |
 
@@ -31,7 +32,7 @@ at 29.5k tokens against 15.1k for `dsp-deep` (same headless session, same prompt
 40.8k for `general-purpose` from an interactive session; another machine: 55.9k against 40.9k), and every later turn re-sends the difference. A role that needs a
 tool outside the list (a browser MCP) is dispatched as `general-purpose`.
 
-**Why the default is the session's model.** Every measured route run used it, and a written model alias can resolve to another version or a smaller context window than the session's.
+**Why the default is the session's model** for every role the replay below did not settle. Every measured route run used it, and a written model alias can resolve to another version or a smaller context window than the session's.
 **Three roles were replayed on `sonnet` against a session-model control over one finished phase
 (2026-09-29) at the effort of the time (medium by a later reading); none held.** Markers: 66 of the original's 77 (file, ruling) pairs to the control's
 73, and one sequencing ruling missing from all five files that carried it. Design harvester: 14 of
@@ -52,6 +53,13 @@ A replay runs three arms — `sonnet`, `haiku` and the session's model as the co
 control run's units, misses no unit both control runs carry, and reports a tally equal to its file.
 Two runs per arm detect only a loss larger than the controls' spread; print that spread with every
 result.
+**This repository's own round (2026-11-28), units carried per run, control / `sonnet` / `haiku`:**
+markers 20, 21 / 20, 21 / 20, 18 of 22 (spread 1); design harvester 9, 9 / 15, 14 / 8, 10 of 20
+(spread 6); spec harvester 10, 9 / 10, 15 / 11, 8 of 18 (spread 5). `sonnet` held for all three;
+`haiku` failed (a) for all three, and (b) for the markers too, so it stays off. A `sonnet` run
+used 9–31% more tokens than the control and cost about 38% less. Register fold: not scored — its
+unit does not occur in a fold's output; on cited criterion ids Sonnet-high 33/30 and Haiku-high
+2/12 against the controls' 29/30.
 
 Before dispatching on a copied brief, compare its unmarked text with the template's and print two
 counts: lines rewritten because false for this project (each named), and unmarked paragraphs
