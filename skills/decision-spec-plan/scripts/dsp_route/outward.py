@@ -25,10 +25,11 @@ import functools
 import pathlib
 import re
 from collections.abc import Mapping, Sequence
+from typing import Literal, NamedTuple
 
 import shell_cmd
 
-from .commands import HOSTS, PUBLISHERS, Body, bash_commands, text_commands
+from .commands import HOSTS, PUBLISHERS, Body, bash_commands, read_line, text_commands
 from .common import as_dict
 
 # Outward actions on the hosted repository: the lead asks the user each time and a route
@@ -44,6 +45,19 @@ GH_ACTIONS = {
 GLAB_ACTIONS = {"mr": {"merge"}, "release": {"create"}}
 # How much of an action and of its command a hold quotes.
 EXCERPT = 120
+# Why each class of part the check cannot read (commands.Unknown) may act outward: the
+# reason its refusal gives (hook.py).
+REASONS = {
+    "K1": "a script it cannot open now",
+    "K1-deep": "a script nested deeper than it follows",
+    "K2": "a shell fed another program's output",
+    "K3": "a computed command name or body",
+    "K4": "a runner option it does not know",
+    "K5": "a task-runner entry it cannot read",
+    "K6": "a script this command writes before it runs it",
+    "K7": "an interpreter body that starts a process",
+    "K8": "a command line it fails to parse",
+}
 # The commands that post a review comment or note: each tool's noun and verbs, and the
 # REST paths a POST to which posts one (F104).
 REVIEW_VERBS = {
@@ -236,18 +250,18 @@ def _gh_outward(cmd: shell_cmd.Cmd) -> bool:
     return (cmd.loose or verb[:1] == ["api"]) and "api" in rest and _gh_api(rest, verb)
 
 
-def outward_cmd(cmd: shell_cmd.Cmd) -> bool:
-    """Return whether cmd, a `gh`, `glab`, `git` or publisher's command, acts outward.
+def outward_kind(cmd: shell_cmd.Cmd) -> str | None:
+    """Return the outward class of cmd, a `gh`, `glab`, `git` or publisher's command.
 
-    A computed body (Body) may be any command. Loose, a publisher's words have no inert
-    subcommand: every computed word may be the verb.
+    O1 a forge action, O2 a publish, O3 a remote ref deleted; None when it acts on
+    nothing hosted. Loose, a publisher's words have no inert subcommand: every computed
+    word may be the verb. A computed body (Body) is no class here: line_state reads it
+    as unknown.
     """
-    if isinstance(cmd, Body):
-        return True
     if cmd.name in PUBLISHERS:
         rest = cmd.words[1:]
         start = None if cmd.loose else _argued(cmd.name, rest)
-        return any(
+        published = any(
             publish_word(
                 cmd.name,
                 w,
@@ -256,14 +270,15 @@ def outward_cmd(cmd: shell_cmd.Cmd) -> bool:
             )
             for i, w in enumerate(rest)
         )
+        return "O2" if published else None
     if cmd.name == "gh":
-        return _gh_outward(cmd)
+        return "O1" if _gh_outward(cmd) else None
     if cmd.name == "glab":
-        return _forge_action(cmd, GLAB_ACTIONS)
+        return "O1" if _forge_action(cmd, GLAB_ACTIONS) else None
     # remote refs deleted by `git push`: --delete, -d (alone or grouped), --prune,
     # --mirror, or a refspec with no source (`:<ref>`, `+:<ref>`)
     g = shell_cmd.git_args(cmd)
-    return (
+    deletes = (
         bool(g)
         and g[1] == "push"
         and any(
@@ -272,6 +287,7 @@ def outward_cmd(cmd: shell_cmd.Cmd) -> bool:
             for w in (a.text for a in g[2])
         )
     )
+    return "O3" if deletes else None
 
 
 def _api_posts(
@@ -327,10 +343,64 @@ def _commands(command: str, cwd: str | None) -> list[shell_cmd.Cmd]:
     return text_commands(command) if cmds is None else cmds
 
 
+class Held(NamedTuple):
+    """A Bash line's state, held: the class of the part held, its excerpt, and why.
+
+    state is "unknown" when a part cannot be read, else "outward"; kind, the part's
+    class (O1–O3, K1–K8); part, the excerpt a hold quotes (_excerpt); reason, REASONS'
+    text for an unknown part, empty for an outward one.
+    """
+
+    state: Literal["outward", "unknown"]
+    kind: str
+    part: str
+    reason: str
+
+
+def _held(command: str, cwd: str | None) -> tuple[Held, str] | None:
+    """Return the line's Held and the held part's own words, None when it is local.
+
+    The first part the reader cannot read (or a computed body, K3), else the first
+    outward action: unknown beats outward, as an ask can only name what was read.
+    """
+    reading = read_line(command, cwd)
+    if reading.unknown:
+        u = reading.unknown[0]
+        reason = REASONS[f"{u.kind}-deep" if u.deep else u.kind]
+        return Held("unknown", u.kind, _excerpt(u.part, command), reason), u.part
+    if body := next((c for c in reading.cmds if isinstance(c, Body)), None):
+        found = " ".join(body.argv)
+        return Held("unknown", "K3", _excerpt(found, command), REASONS["K3"]), found
+    for c in reading.cmds:
+        if kind := outward_kind(c):
+            found = " ".join(c.argv)
+            return Held("outward", kind, _excerpt(found, command), ""), found
+    return None
+
+
+def line_state(command: str, cwd: str | None = None) -> Held | None:
+    """Return the Bash line's state when it is held: outward or unknown; None local."""
+    held = _held(command, cwd)
+    return held[0] if held else None
+
+
 def outward_in(command: str, cwd: str | None = None) -> str | None:
-    """Return the first outward action the command runs, as its words, or None."""
-    return next(
-        (" ".join(c.argv) for c in _commands(command, cwd) if outward_cmd(c)), None
+    """Return the words of the part the command is held for, or None when local."""
+    held = _held(command, cwd)
+    return held[1] if held else None
+
+
+def _excerpt(found: str, command: str) -> str:
+    """Return found as a hold quotes it: then the command it is in, where they differ.
+
+    An excerpt alone once showed no gh at all.
+    """
+    line = " ".join(command.split())
+    excerpt = found[:EXCERPT]
+    return (
+        excerpt
+        if found in (line, line[:EXCERPT])
+        else f"{excerpt}` in `{line[:EXCERPT]}"
     )
 
 
@@ -347,18 +417,11 @@ def _active(entry: Mapping[str, object]) -> bool:
     return bool(marker and pathlib.Path(str(marker)).exists())
 
 
-def outward(event: Mapping[str, object], entry: Mapping[str, object]) -> str | None:
-    """Return the outward action an active route's Bash command takes, if any."""
+def outward(event: Mapping[str, object], entry: Mapping[str, object]) -> Held | None:
+    """Return the state an active route's Bash command is held in (line_state)."""
     if event.get("tool_name") != "Bash" or not _active(entry):
         return None
-    command, cwd = _bash(event)
-    if not (found := outward_in(command, cwd)):
-        return None
-    # the action matched, then the command it is in: an excerpt alone once showed no gh
-    # at all
-    whole = " ".join(command.split())[:EXCERPT]
-    excerpt = found[:EXCERPT]
-    return excerpt if found == whole else f"{excerpt}` in `{whole}"
+    return line_state(*_bash(event))
 
 
 def review_post(

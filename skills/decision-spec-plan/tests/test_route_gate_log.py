@@ -37,6 +37,11 @@ def leadcmd(command: str) -> str:
 
 
 DENY = "deny:a gate log holds only what the gate printed"
+# The outward check's refusal of a computed command name or body, to the lead.
+UNKNOWN_K3 = (
+    r"deny:runs what this check cannot read \(a computed command name or body\), so it "
+    r"may act on the hosted repository or a registry: it is refused, not asked"
+)
 
 
 class GateLogWrites(support.Route):
@@ -74,6 +79,15 @@ class GateLogWrites(support.Route):
             + "\n",
         )
         cls.touch(cls.HOME / ".claude/dsp-routes/s1.x1.stop")
+        # the make targets the gate rows run, each local: the outward check reads them
+        _ = cls.write(
+            cls.T / "Makefile",
+            "test:\n\tcargo test\ncheck:\n\truff check .\ngate:\n\tls\n",
+        )
+
+    def in_t(self, event: str) -> str:
+        """The Bash call event run from T, where the Makefile is."""
+        return event.replace('"cwd":"/tmp"', f'"cwd":"{self.T}"')
 
     def sub(self, s: str) -> str:
         """S with {GL}, {P} and {T} filled in."""
@@ -176,10 +190,15 @@ class GateLogWrites(support.Route):
         """Text quoting a log, a status the shell computed, and claims still held."""
         p, sub = self.P, self.sub
         # code that writes a handoff whose text quotes a gate log and its claims (live,
-        # 50 times)
+        # 50 times); the summarizer is a file the outward check can read
+        _ = self.write(self.T / "tools/summarize.py", "print(open(0).read())\n")
+        _ = self.hook(
+            "deny:a script it cannot open now",
+            leadbash("s1", sub("python3 tools/summarize.py {GL}")),
+        )
         for c in (
             r"printf 'exit=%s\\n' $? >> {GL}",
-            "python3 tools/summarize.py {GL}",
+            "python3 {T}/tools/summarize.py {GL}",
             "make gate 2>&1 | tee {GL}",
             (
                 r"python3 - <<EOF\np='HANDOFF.md'\n"
@@ -187,7 +206,12 @@ class GateLogWrites(support.Route):
                 r"sha=abc1234 dirty=0 exit=0'\nopen(p,'w').write(s)\nEOF"
             ),
         ):
-            _ = self.hook("silent", leadbash("s1", sub(c)))
+            _ = self.hook("silent", self.in_t(leadbash("s1", sub(c))))
+        # a make target where no Makefile is may run anything: refused (K1)
+        _ = self.hook(
+            r"deny:`make gate` in .*\(a script it cannot open now\)",
+            leadbash("s1", sub("make gate 2>&1 | tee {GL}")),
+        )
         # a function the command names `ex` that reads two logs (live)
         _ = self.hook(
             "silent",
@@ -199,7 +223,9 @@ class GateLogWrites(support.Route):
             ),
         )
         # a status the shell computed is the gate's; so is a marker for a step that
-        # failed before it
+        # failed before it (the gate script the outward check reads, as it must)
+        _ = self.write(self.T / "tools/full-gate.sh", "#!/bin/bash\nmake test\n")
+        self.chmod_x(self.T / "tools/full-gate.sh")
         for c in (
             (
                 r"{ echo \"sha=$(git rev-parse HEAD) "
@@ -212,13 +238,18 @@ class GateLogWrites(support.Route):
                 r"rg -q 'exit=0' {GL}"
             ),
             (
-                r"tools/full-gate.sh /tmp/s > {P}/lanes/deps-1-gate.log 2>&1; "
+                r"{T}/tools/full-gate.sh /tmp/s > {P}/lanes/deps-1-gate.log 2>&1; "
                 r"echo \"gate exit=$?\""
             ),
             "cp /tmp/gate-final.txt {P}/lanes/p1-01-gate-neutral.log",
             "tail -3 {GL}; rg exit= {GL}; sed -n 1p {GL}",
         ):
-            _ = self.hook("silent", leadbash("s1", sub(c)))
+            _ = self.hook("silent", self.in_t(leadbash("s1", sub(c))))
+        # ...but a gate script the check cannot open may run anything: refused (K1)
+        _ = self.hook(
+            r"deny:`tools/full-gate.sh /tmp/s` in .*\(a script it cannot open now\)",
+            leadbash("s1", sub(r"tools/full-gate.sh /tmp/s > {P}/lanes/d-gate.log")),
+        )
         # a claim spelled into another file in the same command, or a perl flag with an
         # `i` in it, writes no log; Python that names the log in the text it writes to
         # the handoff writes none either
@@ -248,7 +279,7 @@ class GateLogWrites(support.Route):
                 "h.write_text(h.read_text() + '- gate: ' + '{GL}' + ' exit=0')\""
             ),
         ):
-            _ = self.hook("silent", leadcmd(c))
+            _ = self.hook("silent", self.in_t(leadcmd(c)))
         # ...while a claim a loop or an `if` prints into the log is still held, and a
         # log a Python write opens through a pathlib receiver
         for c in (
@@ -289,9 +320,12 @@ class GateLogWrites(support.Route):
         _ = self.write(t / "msg/scripts/check.sh", "#!/bin/bash\nexit 0\n")
         self.chmod_x(t / "msg/scripts/check.sh")
         for c in (
-            '$PY -m pytest -q && git commit -qm "docs: gh release create needs a tag"',
             (
-                '"$(git rev-parse --show-toplevel)"/scripts/test.sh '
+                "python3 -m pytest -q && "
+                'git commit -qm "docs: gh release create needs a tag"'
+            ),
+            (
+                f"cd {t}/msg && ./scripts/check.sh "
                 "&& git commit -qF - <<'EOF'\n"
                 "fix(release): stop gh pr merge before checks\nEOF"
             ),
@@ -302,6 +336,17 @@ class GateLogWrites(support.Route):
             ),
         ):
             _ = self.hook("silent", leadcmd(c))
+        # ...and the same with a computed command name no assignment fills: it may name
+        # any program, so it is refused (K3)
+        for c in (
+            '$PY -m pytest -q && git commit -qm "docs: gh release create needs a tag"',
+            (
+                '"$(git rev-parse --show-toplevel)"/scripts/test.sh '
+                "&& git commit -qF - <<'EOF'\n"
+                "fix(release): stop gh pr merge before checks\nEOF"
+            ),
+        ):
+            _ = self.hook(UNKNOWN_K3, leadcmd(c))
         _ = self.hook("ask:gh pr merge", leadcmd("G=gh; $G pr merge 5"))
         # the value is split into words as bash splits it: a name holding the
         # subcommand, or none at all
@@ -316,15 +361,18 @@ class GateLogWrites(support.Route):
             "IFS=x; G=ghxprxmerge; $G 5",
         ):
             _ = self.hook("ask:gh pr merge", leadcmd(c))
-        # ...but a name set more than once, in a loop or from a command's output is read
-        # from the whole text, and a computed graphql query may be a mutation
+        # ...but a name set more than once, in a loop or from a command's output may
+        # name any program: refused (K3); a computed graphql query may be a mutation
         for c in (
             "X=$(echo gh); $X pr merge 5",
             "if true; then G=gh; else G=echo; fi; $G pr merge 5",
             "for G in gh; do $G pr merge 5; done",
-            'gh api graphql -f query="$Q"',
         ):
-            _ = self.hook("ask:acts on the hosted repository", leadcmd(c))
+            _ = self.hook(UNKNOWN_K3, leadcmd(c))
+        _ = self.hook(
+            "ask:acts on the hosted repository",
+            leadcmd('gh api graphql -f query="$Q"'),
+        )
         # a write helper's file argument is read whole, nested calls and all; PHP's
         # fopen and an os.open with write flags are opens too
         for c in (

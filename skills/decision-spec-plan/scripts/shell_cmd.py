@@ -289,6 +289,21 @@ def literal(text: str) -> Word:
     return w
 
 
+class Pipeline:
+    """A pipeline of a command list: its commands run at once.
+
+    background, whether it runs beside the commands after it (`&`, `coproc`).
+    """
+
+    background: bool = False
+
+
+# Where a command runs: for each list holding it, outermost first, its pipeline and its
+# place in that pipeline. A compound command (`( )`, `{ }`, a loop) holding a pipe or
+# `&` gives each of its commands a place of its own in one background pipeline.
+At = tuple[tuple[Pipeline, int], ...]
+
+
 class Cmd:
     """A simple command: its NAME=value assignments and its words, wrappers removed.
 
@@ -297,13 +312,17 @@ class Cmd:
     via, the wrappers it runs through (`timeout`, `coproc`, `eval`), outermost first;
     fed, the file its stdin reads (fed_script), which a program that runs its input as
     commands (`sudo bash < f`, `at now < f`) runs; fed_text, the static text its stdin
-    reads instead (`echo ls | sudo bash`).
+    reads instead (`echo ls | sudo bash`); redirects, each (operator, target word) of
+    the simple command it was parsed from and of each one whose body holds it
+    (`bash -c 'a' > f`); at, where it runs among the commands of its text (At).
     """
 
     loose: bool = False
     via: tuple[str, ...] = ()
     fed: "Word | None" = None
     fed_text: str | None = None
+    redirects: "tuple[tuple[Redirect, Word], ...]" = ()
+    at: "At" = ()
 
     def __init__(
         self, assigns: list[Assign], words: list[Word], after: str | None = None
@@ -335,7 +354,7 @@ class Opaque(str):
     may push whatever its words say; fed_to, the shell that reads script on its stdin
     (`bash < x`), else empty; fed_text, the static text a shell reads on stdin instead
     (`echo ls | bash`, `bash <<'EOF'`), else None; option, the wrapper option word the
-    reader does not know (`env --frobnicate`), else None.
+    reader does not know (`env --frobnicate`), else None; redirects and at, as Cmd's.
     """
 
     __slots__: tuple[str, ...] = ("__dict__",)
@@ -347,6 +366,8 @@ class Opaque(str):
     fed_to: str
     fed_text: str | None
     option: str | None
+    redirects: tuple[tuple["Redirect", Word], ...]
+    at: At
 
     def __new__(  # noqa: PLR0913 - one keyword per field
         cls,
@@ -368,6 +389,8 @@ class Opaque(str):
         self.fed_to = fed_to
         self.fed_text = None
         self.option = None
+        self.redirects = ()
+        self.at = ()
         return self
 
 
@@ -1271,6 +1294,41 @@ def _element(element: list[Event], before: str | None, op: str | None) -> list[E
     return element
 
 
+class _Joints:
+    """The pipelines of one token list's elements, as _parse reads them (At).
+
+    inner, whether the element being read holds a pipe or `&` inside a compound
+    command; background, whether it starts a `coproc`.
+    """
+
+    def __init__(self) -> None:
+        """Start before the list's first element."""
+        self.pipe: Pipeline = Pipeline()
+        self.k: int = -1
+        self.piped: bool = False
+        self.inner: bool = False
+        self.background: bool = False
+
+    def mark(self, element: list[Event], op: str | None) -> None:
+        """Give each command of an element its place (Cmd.at); op, the one after it."""
+        found = [e for _, e in element if e is not None]
+        if not found:  # `a |` before a newline: the pipeline goes on
+            return
+        if not self.piped:
+            self.pipe, self.k = Pipeline(), -1
+        self.k += 1
+        inner = Pipeline() if self.inner else None
+        if inner is not None:
+            inner.background = True
+        for j, e in enumerate(found):
+            own = ((inner, j),) if inner is not None else ()
+            e.at = ((self.pipe, self.k), *own, *e.at)
+        self.piped = op in ("|", "|&")
+        if op == "&" or self.background:
+            self.pipe.background = True
+        self.inner = self.background = False
+
+
 def _parse(tokens: list[Token]) -> list[Event]:
     """Return the events of a token list.
 
@@ -1278,6 +1336,7 @@ def _parse(tokens: list[Token]) -> list[Event]:
     so a `cd` in it leaves the next command where it was. A simple command's stdin
     redirects and the words of the one piped into it say what a shell in it reads
     (fed_script); an `alias` defines a name for the commands after it in these tokens.
+    Each command knows where it runs (Cmd.at).
     """
     out: list[Event] = []
     element: list[Event] = []
@@ -1287,24 +1346,31 @@ def _parse(tokens: list[Token]) -> list[Event]:
     before: str | None = None
     last: str | None = None
     stdin: list[tuple[Redirect, Word]] = []
+    redirs: list[tuple[Redirect, Word]] = []
     piped: list[Word] | None = None
     aliases: dict[str, Word] = {}
+    joints = _Joints()
     for t in tokens:
         if isinstance(t, str):
             if isinstance(t, Redirect):
                 redirect = t
                 continue
             nest += _nesting(words)
-            element += _fed_events(words, last, stdin, piped, aliases)
+            joints.background |= bool(words) and words[0].text == "coproc"
+            found = _fed_events(words, last, stdin, piped, aliases)
+            element = _redirected(element, found, redirs)
             piped = words if t == "|" else None
-            words, stdin = [], []
+            words, stdin, redirs = [], [], []
             if t in ("(", ")"):
                 nest += 1 if t == "(" else -1
                 element.append(("open", None) if t == "(" else ("close", None))
                 continue
             if nest <= 0:
+                joints.mark(element, t)
                 out += _element(element, before, t)
                 element, before = [], t
+            else:
+                joints.inner |= t in ASYNC
             last = t
             continue
         for sub in t.subs:
@@ -1312,14 +1378,33 @@ def _parse(tokens: list[Token]) -> list[Event]:
             element += _parse(sub)
             element.append(("close", None))
         if redirect:
+            redirs.append((redirect, t))
             if redirect.stdin:
                 stdin.append((redirect, t))
             redirect = None
         else:
             words.append(t)
-    element += _fed_events(words, last, stdin, piped, aliases)
+    joints.background |= bool(words) and words[0].text == "coproc"
+    found = _fed_events(words, last, stdin, piped, aliases)
+    element = _redirected(element, found, redirs)
+    joints.mark(element, None)
     out += _element(element, before, None)
     return out
+
+
+def _redirected(
+    element: list[Event], found: list[Event], redirs: list[tuple[Redirect, Word]]
+) -> list[Event]:
+    """Return element with the events found after it, each command holding redirs.
+
+    A simple command that runs nothing (`}`, `done`, the redirects after a `)`)
+    redirects the commands of the element it closes.
+    """
+    to = found if any(e is not None for _, e in found) else element
+    for _, e in to if redirs else ():
+        if e is not None:
+            e.redirects = (*e.redirects, *redirs)
+    return [*element, *found]
 
 
 def events(text: str, *, pipes: bool = True) -> list[Event]:
@@ -1345,7 +1430,8 @@ def events(text: str, *, pipes: bool = True) -> list[Event]:
         c = event[1]
         if isinstance(c, Opaque) and c.fed_to:
             stdin = Opaque(f"`{c.fed_to}` running a computed string or stdin")
-            stdin.assigns, stdin.held = c.assigns, True
+            stdin.assigns, stdin.held, stdin.redirects = c.assigns, True, c.redirects
+            stdin.at = c.at
             out.append(("opaque", stdin))
         else:
             out.append(event)
@@ -1501,6 +1587,53 @@ def heredocs(text: str) -> list[Heredoc]:
     return out
 
 
+class Simple(NamedTuple):
+    """A simple command as scanned: its words, its redirects, and where it was found.
+
+    redirects, each (operator, target word), a heredoc's delimiter word holding its
+    body; quoted, whether it was read out of a static word (`bash -c '…'`, a commit
+    message) that may never run as a command.
+    """
+
+    words: list[Word]
+    redirects: list[tuple[Redirect, Word]]
+    quoted: bool
+
+
+def simple_commands(text: str) -> list[Simple]:
+    """Return each simple command of text, wrappers kept, with its redirects.
+
+    `$( )` and static strings that hold shell syntax read as redirects() reads them.
+    """
+    out: list[Simple] = []
+
+    def collect(tokens: list[Token], text: str, *, quoted: bool) -> None:
+        words: list[Word] = []
+        redirs: list[tuple[Redirect, Word]] = []
+        op: Redirect | None = None
+        for t in [*tokens, ";"]:
+            if isinstance(t, Redirect):
+                op = t
+                continue
+            if isinstance(t, str):
+                if words or redirs:
+                    out.append(Simple(words, redirs, quoted))
+                words, redirs = [], []
+                continue
+            if op is not None:
+                redirs.append((op, t))
+                op = None
+            else:
+                words.append(t)
+            for sub in t.subs:
+                collect(sub, text, quoted=quoted)
+            if t.static and t.text != text and SYNTAX.search(t.text):
+                collect(scan(t.text)[0], t.text, quoted=True)
+
+    collect(scan(text)[0], text, quoted=False)
+    return out
+
+
 def _options(*names: str) -> frozenset[str]:
     """Return the option names given, as one frozenset."""
     return frozenset(names)
@@ -1572,6 +1705,16 @@ RUN_AS_OPTIONS: Mapping[str, tuple[frozenset[str], frozenset[str]]] = {
         ),
     ),
 }
+# The options that make a runner given no command start a shell, and sudo's that make
+# it run nothing (list, validate, reset or remove the timestamp, version).
+RUN_SHELL = {
+    "sudo": frozenset({"-s", "--shell", "-i", "--login"}),
+    "doas": frozenset({"-s"}),
+}
+SUDO_IDLE = frozenset(
+    {"-l", "--list", "-v", "--validate", "-k", "--reset-timestamp", "-K"}
+    | {"--remove-timestamp", "-V", "--version"}
+)
 
 
 class Runs(NamedTuple):
@@ -1580,13 +1723,23 @@ class Runs(NamedTuple):
     program, the runner's name; words, the command it runs (empty: none); line, the
     word whose text it runs as a shell line (`su -c`, ssh's remote command), computed
     where any word it joins is; unknown, the option word its table does not know, after
-    which nothing it runs can be read.
+    which nothing it runs can be read; local, the shell lines it runs on this host
+    besides (ssh's ProxyCommand); chdir, the directory it runs them in (`sudo -D d`);
+    away, whether they start where the reader cannot name the directory: a login's
+    home, a chroot, a remote host; starts, whether it starts a shell with no command,
+    which runs what it is fed on stdin (`sudo -s`, `su - root`, `ssh host`); idle,
+    whether it is one of the few forms that run nothing (`sudo -l`, `ssh -V`).
     """
 
     program: str
     words: list[Word]
     line: Word | None
     unknown: str | None
+    local: tuple[Word, ...] = ()
+    chdir: Word | None = None
+    away: bool = False
+    starts: bool = False
+    idle: bool = False
 
 
 Options = list[tuple[str, Word | None]]
@@ -1705,21 +1858,34 @@ def _su(
 
     `-c` (or `--command`, `--session-command`) is the shell line; the first operand
     is the user, any after it the shell's arguments, among which su reads its options
-    too (`su - root -c x`); runuser `-u` runs its operands as the command.
+    too (`su - root -c x`); runuser `-u` runs its operands as the command. A login
+    (`-`, `-l`) starts in the user's home; with no line and no arguments it starts the
+    shell, which runs its stdin. A `-s` that is no shell of SHELLS is unknown whatever
+    follows: that program reads its `-c` line, arguments or stdin in its own language.
     """
     opts, operands, unknown = _getopt(rest, known)
     if unknown is None and program == "runuser" and _value(opts, "-u", "--user"):
-        return Runs(program, operands, None, None)
+        return Runs(program, operands, None, None, away=_login(opts))
     if unknown is None and operands:
         more, operands, unknown = _getopt(operands[1:], known, permute=True)
         opts += more
     if unknown is not None:
         return Runs(program, [], None, unknown)
     line = _value(opts, "-c", "--command", "--session-command")
+    shell = _value(opts, "-s", "--shell")
+    if shell is not None and (
+        not shell.static or shell.text.rpartition("/")[2] not in SHELLS
+    ):
+        return Runs(program, [], None, shell.text)
     if line is not None:
-        return Runs(program, [], line, None)
-    shell = _value(opts, "-s", "--shell") or literal("sh")
-    return Runs(program, [shell, *operands] if operands else [], None, None)
+        return Runs(program, [], line, None, away=_login(opts))
+    words = [shell or literal("sh"), *operands] if operands else []
+    return Runs(program, words, None, None, away=_login(opts), starts=not words)
+
+
+def _login(opts: Options) -> bool:
+    """Return whether su's or runuser's options start a login, in the user's home."""
+    return any(o in ("-", "-l", "--login") for o, _ in opts)
 
 
 def runs(words: list[Word]) -> Runs | None:
@@ -1727,35 +1893,109 @@ def runs(words: list[Word]) -> Runs | None:
 
     `sudo`, `doas` and `uv run` run their operands; `su`/`runuser` a `-c` line or a
     shell (_su); ssh the words after its host and any options there, joined as one
-    line, as ssh sends them. `uv run -m M` and `--script F` run python. An option the
-    runner's table does not hold sets unknown: the reader once guessed sudo's options
-    and passed `sudo -Eu root bash pub.sh` unread.
+    line, as ssh sends them (_ssh). `uv run -m M` and `--script F` run python; uv's
+    options before `run` are read too. An option the runner's table does not hold sets
+    unknown: the reader once guessed sudo's options and passed `sudo -Eu root bash
+    pub.sh` unread. A directory option (`sudo -D`, `uv --directory`) is chdir; a login
+    or a chroot (`sudo -i`, `sudo -R`) runs away.
     """
-    if not words:
-        return None
-    program = words[0].text.rpartition("/")[2]
-    rest = words[1:]
-    if program == "uv":
-        if not rest or rest[0].text != "run":
-            return None
-        rest = rest[1:]
+    program = words[0].text.rpartition("/")[2] if words else ""
     if program not in RUN_AS_OPTIONS:
         return None
     known = RUN_AS_OPTIONS[program]
+    if program == "uv":
+        return _uv(words[1:], known)
     if program in ("su", "runuser"):
-        return _su(program, rest, known)
+        return _su(program, words[1:], known)
+    if program == "ssh":
+        return _ssh(words[1:], known)
+    return _run_as(program, words[1:], known, [])
+
+
+def _uv(rest: list[Word], known: tuple[frozenset[str], frozenset[str]]) -> Runs | None:
+    """Read uv after its name: its options, then `run` (_run_as); None for no `run`."""
+    head, rest, unknown = _getopt(rest, known)
+    if unknown is not None and any(w.text == "run" for w in rest):
+        return Runs("uv", [], None, unknown)
+    if unknown is not None or not rest or rest[0].text != "run":
+        return None
+    return _run_as("uv", rest[1:], known, head)
+
+
+def _run_as(
+    program: str,
+    rest: list[Word],
+    known: tuple[frozenset[str], frozenset[str]],
+    head: Options,
+) -> Runs:
+    """Read sudo, doas or `uv run` after its name: options, then the command it runs.
+
+    head, the options already read before (uv's before `run`). With no command, a
+    shell option (`sudo -s`, `sudo -i`, `doas -s`) starts the shell, which runs its
+    stdin; only sudo's -l, -v, -k, -K and -V run nothing.
+    """
     opts, operands, unknown = _getopt(rest, known)
-    if unknown is None and program == "ssh" and operands:
-        # ssh reads its options after the host too
-        _, operands, unknown = _getopt(operands[1:], known)
-        line = _joined(operands)
-    else:
-        line = None
-    if unknown is not None or program == "ssh":
-        return Runs(program, [], None if unknown else line, unknown)
+    if unknown is not None:
+        return Runs(program, [], None, unknown)
+    opts = head + opts
     given = {o for o, _ in opts}
     if program == "uv" and operands and given & {"-m", "--module"}:
         operands = [literal("python"), literal("-m"), *operands]
     elif program == "uv" and operands and given & {"-s", "--script"}:
         operands = [literal("python"), *operands]
-    return Runs(program, operands, None, None)
+    chdir = _value(opts, "-D", "--chdir", "--directory")
+    away = bool(given & {"-i", "--login", "-R", "--chroot"}) and program == "sudo"
+    shells = RUN_SHELL.get(program, frozenset())
+    starts = not operands and bool(given & shells)
+    idle = not (operands or starts) and bool(given & SUDO_IDLE) and program == "sudo"
+    return Runs(
+        program, operands, None, None, chdir=chdir, away=away, starts=starts, idle=idle
+    )
+
+
+# ssh_config(5) keywords whose value is a command ssh runs on this host; RemoteCommand
+# runs on the remote one, and a config file (`-F`, Include, Match) may set any of them.
+SSH_LOCAL = frozenset({"proxycommand", "localcommand", "knownhostscommand"})
+SSH_UNREAD = frozenset({"include", "match"})
+# an `-o` value's keyword and the separator after it: `K=v`, `K v`, `K = v`
+SSH_KEYWORD = re.compile(r"\s*([A-Za-z]+)(?:\s*=\s*|\s+|$)")
+
+
+def _ssh(rest: list[Word], known: tuple[frozenset[str], frozenset[str]]) -> Runs:
+    """Read ssh after its name: options, the host, options after it, the remote words.
+
+    The remote command (the words after the host, and any RemoteCommand) is the line,
+    run away; a ProxyCommand, LocalCommand or KnownHostsCommand is a local line. A
+    config file it is given, or an `-o` keyword ssh may take one from, is unknown. A
+    host and no remote command starts the remote shell, which runs ssh's stdin; `-V`
+    runs nothing.
+    """
+    opts, operands, unknown = _getopt(rest, known)
+    host = bool(operands)
+    if unknown is None and operands:
+        more, operands, unknown = _getopt(operands[1:], known)
+        opts += more
+    if unknown is None and any(o == "-F" for o, _ in opts):
+        unknown = "-F"
+    remote: list[Word] = []
+    local: list[Word] = []
+    for o, v in opts if unknown is None else []:
+        m = SSH_KEYWORD.match(v.text) if o == "-o" and v and v.static else None
+        key = m[1].lower() if m else ""
+        value = _tail(v, m.end()) if m and v else None
+        if o == "-o" and (m is None or key in SSH_UNREAD):
+            unknown = f"-o {v.text if v else ''}"
+        elif key in SSH_LOCAL | {"remotecommand"} and value is None:
+            unknown = f"-o {key}"
+        elif value is not None and key in SSH_LOCAL:
+            local.append(value)
+        elif value is not None and key == "remotecommand":
+            remote += [value, literal(";")]
+    if unknown is not None:
+        return Runs("ssh", [], None, unknown)
+    line = _joined([*remote, *operands])
+    idle = line is None and any(o == "-V" for o, _ in opts)
+    starts = line is None and host and not idle
+    return Runs(
+        "ssh", [], line, None, local=tuple(local), away=True, starts=starts, idle=idle
+    )
