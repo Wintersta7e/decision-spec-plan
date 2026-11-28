@@ -112,8 +112,9 @@ def _kept_fields(
         marker["ci_harness"] = harness
     elif a.ci_harness == "none" or (not a.ci_harness and old.get("ci_none")):
         marker["ci_none"] = True  # the answer: the local gate covers what CI runs
-    if (a.sins or old.get("sins")) == "on":
-        marker["sins"] = "on"
+    # only --sins off and --review off drop these (_sins, _review)
+    keep = ("sins", "sins_prior", "review") if old.get("sins") == "on" else ("review",)
+    marker.update({k: old[k] for k in keep if k in old})
     # the user's rulings on checks last until --end (execution.md)
     if isinstance(kept := old.get("gate_rulings"), list):
         marker["gate_rulings"] = list(cast("list[object]", kept))
@@ -178,12 +179,14 @@ def _rule(a: RouteArgs, marker: dict[str, object], main: str, repo: StrPath) -> 
         )
         return 2
     if kind == "ungated" and arg:
-        for branch in (main, default_branch(repo)):
-            if fnmatch.fnmatchcase(branch, arg):
+        # in any case: a remote that stores refs case-insensitively updates main
+        # from MAIN
+        for branch in (main, default_branch(repo), "main", "master"):
+            if fnmatch.fnmatchcase(branch.casefold(), arg.casefold()):
                 print(
                     f"{flag} ungated:{arg}: it matches {branch}, the route's main or "
                     "the default branch, and `ungated` never covers either "
-                    "(failure-modes F56)."
+                    "(failure-modes F56); a bare `ungated` covers every other branch."
                 )
                 return 2
     for r in push_guard.rulings(marker) or ():
@@ -219,22 +222,127 @@ def _unrule(a: RouteArgs, marker: dict[str, object]) -> int:
     return 0
 
 
+REVIEW_ON = (
+    "review on: push_guard.py holds each push until a verdict covers it (the pre-push "
+    "pair, execution.md); `--review off` once that push is out"
+)
+
+
+def _push_out(planning: str, prior: object, repo: StrPath) -> bool:
+    """Return whether a verdict not in prior has `blocking=0` and its head on a remote.
+
+    A verdict on a head no remote holds, a rebased one's included, is no review whose
+    push is out. A git past the deadline counts as not run.
+    """
+    import push_guard  # only a review writer needs it: the hook runs on every call
+
+    seen = set(as_list(prior) or ())
+    for v in sorted(pathlib.Path(planning, "reviews").glob("*-verdict.md")):
+        if v.name in seen or not v.is_file():
+            continue
+        if (stamp := push_guard.verdict_stamp(v)) is None:
+            continue
+        try:
+            rc, out = common.git(
+                repo, "rev-list", "-n1", stamp[0], "--not", "--remotes"
+            )
+        except GitDeadlineError:
+            return False
+        if rc == 0 and not out:
+            return True
+    return False
+
+
+def _off(flag: str, a: RouteArgs, *, out: bool) -> str | None:
+    """Return how flag ends an asked review, or None, printing why it may not.
+
+    The review's push is out, or the user waived it in their own words (`--quote`).
+    """
+    if out:
+        return "its push is out"
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if a.quote and not session:
+        print(
+            f"{flag}: CLAUDE_CODE_SESSION_ID is unset, so the user's words cannot be "
+            "read; nothing was recorded."
+        )
+        return None
+    if a.quote and session and _said(a.quote, session):
+        return f'waived: "{a.quote}"'
+    print(QUOTE_MISSING.format(flag=flag))
+    return None
+
+
+def _review(
+    a: RouteArgs, marker: dict[str, object], planning: str, repo: StrPath
+) -> int:
+    """Turn the asked review on or off as `--review` says; 2 when off is refused.
+
+    on needs no proof, it only adds a hold; a marker that has one keeps its own.
+    """
+    if a.review == "on":
+        reviews = pathlib.Path(planning, "reviews").glob("*-verdict.md")
+        prior = sorted(p.name for p in reviews)
+        _ = marker.setdefault("review", {"at": now(), "prior": prior})
+        return 0
+    if a.review != "off" or "review" not in marker:
+        return 0
+    prior = (as_dict(marker["review"]) or {}).get("prior")
+    how = _off("--review off", a, out=_push_out(planning, prior, repo))
+    if how is None:
+        return 2
+    del marker["review"]
+    print(f"review off: {how}")
+    return 0
+
+
+def _sins(a: RouteArgs, marker: dict[str, object], planning: str, repo: StrPath) -> int:
+    """Turn the seven-sins review on or off as `--sins` says; 2 when off is refused.
+
+    on records the verdicts already there as sins_prior; a marker that has the sins
+    keeps its own. off is _review's rule with sins_prior (absent: none) as prior.
+    """
+    if a.sins == "on":
+        if "sins" not in marker:
+            reviews = pathlib.Path(planning, "reviews").glob("*-verdict.md")
+            marker["sins_prior"] = sorted(p.name for p in reviews)
+            marker["sins"] = "on"
+        return 0
+    if a.sins != "off" or "sins" not in marker:
+        return 0
+    prior = marker.get("sins_prior")
+    how = _off("--sins off", a, out=_push_out(planning, prior, repo))
+    if how is None:
+        return 2
+    del marker["sins"]
+    _ = marker.pop("sins_prior", None)
+    print(f"sins off: {how}")
+    return 0
+
+
 def _gate_ruling(
     a: RouteArgs, marker: dict[str, object], main: str, repo: StrPath
 ) -> int:
-    """Record or drop the gate ruling the arguments name; the exit code, 2 refused.
+    """Record the gate ruling or review switch the arguments name; 2 when refused.
 
     It runs before the marker is written, so a refusal leaves the old one as it was,
     and its git runs under the hooks' deadline: a hung git refuses, never records.
     """
-    if not (a.gate_rule or a.gate_unrule):
+    if not (a.gate_rule or a.gate_unrule or a.review or a.sins):
         return 0
     flag = "--gate-rule" if a.gate_rule else "--gate-unrule"
+    flag = flag if a.gate_rule or a.gate_unrule else f"--review {a.review}"
+    flag = flag if a.gate_rule or a.gate_unrule or a.review else f"--sins {a.sins}"
     try:
         with git_deadline(common.HOOK_GIT_SECONDS):
+            planning = str(marker["planning_dir"])
+            if a.review and (code := _review(a, marker, planning, repo)):
+                return code
+            if a.sins and (code := _sins(a, marker, planning, repo)):
+                return code
             if a.gate_rule:
                 return _rule(a, marker, main, repo)
-            return _unrule(a, marker)
+            return _unrule(a, marker) if a.gate_unrule else 0
     except GitDeadlineError:
         print(f"{flag}: {timed_out()}; nothing was recorded.")
         return 2
@@ -290,6 +398,8 @@ def _print_guards(marker: Mapping[str, object], repo_arg: str | None) -> list[st
             "sins on: push_guard.py also holds every push until a seven-sins verdict "
             "covers it (references/sins/lead.md; `--sins off` clears it)"
         )
+    if "review" in marker:
+        print(REVIEW_ON)
     import push_guard  # only --activate needs it: the hook runs on every tool call
 
     for r in push_guard.rulings(marker) or ():

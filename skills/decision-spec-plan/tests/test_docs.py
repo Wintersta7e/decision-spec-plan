@@ -937,10 +937,22 @@ class PluginFiles(support.Sandbox):
         )
 
     def test_published_interface(self) -> None:
-        """AC-P13-4-23: --help names the flags that record the user's gate rulings."""
+        """AC-P13-4-23: --help names the flags that record the user's gate rulings.
+
+        And the asked review's flag; push_guard.py's names the rulings and the review
+        it reads.
+        """
         helped = self.py("route_state.py", "--help").out
-        for flag in ("--gate-rule", "--quote", "--gate-unrule"):
+        for flag in ("--gate-rule", "--quote", "--gate-unrule", "--review"):
             self.ok(f"route_state.py --help names {flag}", f"{flag} " in helped)
+        guard = flat(self.py("push_guard.py", "--help").out)
+        for said in (
+            "`ungated`",
+            "`final:<check>`",
+            "`git range-diff ",
+            "`--review on`",
+        ):
+            self.ok(f"push_guard.py --help names {said}", said in guard)
 
 
 if __name__ == "__main__":
