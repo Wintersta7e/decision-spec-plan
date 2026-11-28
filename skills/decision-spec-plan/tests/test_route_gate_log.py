@@ -409,7 +409,9 @@ class GateLogWrites(support.Route):
             took < CALLS_SECONDS,
             out,
         )
-        for long in ("gh pr x " * 1000, "git x push y " * 1000):
+        # (a read-only `gh` pair: one off the forge's read-only list is asked, below)
+        _ = self.hook("ask:gh pr x", leadbash("s1", "gh pr x"))
+        for long in ("gh pr view " * 1000, "git x push y " * 1000):
             start = time.monotonic()
             try:
                 r = self.py(

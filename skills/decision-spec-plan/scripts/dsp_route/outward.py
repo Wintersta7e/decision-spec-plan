@@ -1,48 +1,258 @@
 # SPDX-License-Identifier: MIT
 """Outward actions on the hosted repository or a registry, and review comments.
 
-The lead asks the user before each outward action, and a route agent never runs one
-(F81). A review comment or note posted to GitHub or GitLab is held while the review's
-decision document fails its check (F104).
+While a route is active each Bash line is local, outward or unknown (F81). The lead
+asks the user before an outward action and a route agent never runs one; a line with
+an unknown part is refused to both until restated, and a check that raises denies an
+agent and asks the lead (hook.py). A review comment or note posted to GitHub or GitLab
+is held while the review's decision document fails its check (F104).
 
-Shapes held past the inert forms (F81):
-- a `uv run` tool given by path (`./x/pytest`) may be any program: only a bare name;
-- `coverage run` runs any script, so coverage is off the uv list;
-- a computed `eval` or shell `-c` body (`eval $Z`, `sudo bash -c "$C"`) may run any;
-- in text the reader cannot follow, every computed word may be a publisher's verb;
-- a shell's computed `--` body, script path or stdin may run any command, and an `eval`
-  or shell word counts only where it runs one (`echo eval` is data);
-- fail closed: a shell's `-c` body and a computed `eval` body are read wherever they are
-  in the words, a walk that raises leaves the line to the word reader, and a check that
-  raises denies an agent and asks the lead (hook.py).
-Not held, known gaps (a backstop, not a sandbox): a computed command name (`$S`, `$PY -m
-  pytest`); wrapper options the runner tables do not parse (`sudo -Eu`, `sudo --user`,
-  `env --default-signal=`); `su -c` and `ssh` bodies; a `git -c alias.*=!…`; a script
-  the reader cannot open (a missing path) and `source "$F"`; `gh issue create`.
+Outward (outward_kind):
+- O1 a `gh`/`glab` subcommand off its read-only list (FORGE_READS);
+- O2 a package, image or release publish;
+- O3 a remote ref delete by `git push`;
+- O4 an HTTP write to a host that is not loopback.
+Unknown (commands.Unknown; the reason each gives is REASONS'):
+- K1 a script it cannot open now, or one nested deeper than it follows;
+- K2 a shell fed another program's output;
+- K3 a computed command name or body;
+- K4 a runner option it does not know;
+- K5 a task-runner entry it cannot read;
+- K6 a script this command writes before it runs it;
+- K7 an interpreter body that starts a process;
+- K8 a command line it fails to parse.
+Stated limits (references/gates.md), read as local; it reads files, never runs one:
+- deploy tools (`vercel`, `firebase deploy`, `terraform apply`, `kubectl apply`, ...);
+- a publish by a tool off its publisher list (commands.PUBLISHERS, RELEASERS);
+- a program a package runner runs by its literal name (`npx`, `npm exec`, `pnpm dlx`,
+  `yarn dlx`, `bunx`, `uvx`, `pipx run`): its own code, as any installed tool's (a
+  publisher run so is read);
+- a tool's own plugin and config loading where the reader does not model the tool
+  (`pytest -p mod`, `conftest.py`, a config file the tool finds by itself);
+- task runners other than `make` and the npm family;
+- a computed name inside a non-shell file (`"pu"+"sh"`);
+- a process an interpreter's program file starts: the file is read for the commands it
+  names (awk's files are scanned);
+- a file written by a program other than those listed (`sed -i`, `base64 -d >`);
+- a container's or remote host's own files;
+- config a tool finds itself: a repo's or the user's git config, `~/.ssh/config`,
+  `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `bunfig.toml`, rg's and ack's config files;
+- dependencies' own install scripts in `node_modules`, and `npm pack`'s prepack,
+  prepare and postpack scripts;
+- interpreter module resolution past the options and variables read (site-packages,
+  `.pth`, `node_modules`, gems);
+- curl, wget and httpie options are curl 8.5's, wget 1.21's and a fixed httpie list: a
+  newer option, long or short, is read as an HTTP write (it asks).
 """
 
 import functools
+import ipaddress
+import os
 import pathlib
 import re
+import types
 from collections.abc import Mapping, Sequence
 from typing import Literal, NamedTuple
 
 import shell_cmd
 
-from .commands import HOSTS, PUBLISHERS, Body, bash_commands, read_line, text_commands
+from .commands import (
+    HOSTS,
+    HTTP_TOOLS,
+    PROXY_VARS,
+    PUBLISHERS,
+    RELEASERS,
+    Body,
+    bash_commands,
+    launch_words,
+    program_name,
+    read_line,
+    text_commands,
+)
 from .common import as_dict
 
-# Outward actions on the hosted repository: the lead asks the user each time and a route
-# agent never runs one (F81). Each noun and verb may have any options between them, as
-# gh and glab accept. A false match only asks.
-GH_ACTIONS = {
-    "pr": {"close", "create", "merge"},
-    "issue": {"close", "comment", "delete"},
-    "release": {"create", "delete", "edit", "upload"},
-    "repo": {"archive", "create", "delete", "rename"},
-    "workflow": {"run"},
-}
-GLAB_ACTIONS = {"mr": {"merge"}, "release": {"create"}}
+# The subcommands of each forge CLI that change nothing on the host: each noun and the
+# verbs it reads with, `*` any verb, `` none. Any other subcommand, an alias or an
+# extension included, is an outward action on the hosted repository: the lead asks the
+# user each time and a route agent never runs one (F81). A deny-list of writes missed
+# `gh pr create` and `gh issue create`. Each member has a test row.
+FORGE_READS: Mapping[str, Mapping[str, frozenset[str]]] = types.MappingProxyType(
+    {
+        "gh": types.MappingProxyType(
+            {
+                "run": frozenset({"watch", "view", "list", "download"}),
+                "pr": frozenset(
+                    {"view", "list", "diff", "checks", "status", "checkout"}
+                ),
+                "issue": frozenset({"view", "list", "status"}),
+                "repo": frozenset({"view", "clone"}),
+                "release": frozenset({"view", "list", "download"}),
+                "workflow": frozenset({"view", "list"}),
+                "auth": frozenset({"status"}),
+                "search": frozenset({"*", ""}),
+                "help": frozenset({"*", ""}),
+                "browse": frozenset(),
+            }
+        ),
+        "glab": types.MappingProxyType(
+            {
+                "mr": frozenset({"view", "list", "diff", "checkout"}),
+                "issue": frozenset({"view", "list"}),
+                "ci": frozenset({"view", "list", "status", "trace"}),
+                "release": frozenset({"view", "list", "download"}),
+                "repo": frozenset({"view", "clone"}),
+                "auth": frozenset({"status"}),
+                "help": frozenset({"*", ""}),
+            }
+        ),
+    }
+)
+
+
+def _options(**roles: str) -> dict[str, str]:
+    """Return an option table: each blank-separated option of a role mapped to it."""
+    return {o: role for role, names in roles.items() for o in names.split()}
+
+
+# Each HTTP client's options (_http_parts): `write` sends its value as a body, `body`
+# (no value) sends one, `method` names the method, `far` may send the request past the
+# hosts named, `follow` (no value) follows a redirect, which may lead past them (wget
+# follows one unless its `redirects` value is 0), `config` reads options from its
+# value (both), `url` names a host, `value` takes a value that is none of these,
+# `flag` takes none. An option missing here may do any of these (_long_role, _option).
+# curl's are its 8.5 `--help all`, wget's its 1.21 `--help` (its `-n` takes the
+# letters after it: `-nv`, `-nc`, `-np`).
+HTTP_OPTIONS = types.MappingProxyType(
+    {
+        "curl": _options(
+            write="-d --data --data-raw --data-binary --data-urlencode --data-ascii "
+            "--json -F --form --form-string -T --upload-file -Q --quote",
+            method="-X --request",
+            far="-x --proxy --preproxy --proxy1.0 --resolve --connect-to --socks4 "
+            "--socks4a --socks5 --socks5-hostname",
+            follow="-L --location --location-trusted",
+            config="-K --config",
+            url="--url",
+            value="--abstract-unix-socket --alt-svc --aws-sigv4 --cacert --capath -E "
+            "--cert --cert-type --ciphers --connect-timeout -C --continue-at -b "
+            "--cookie -c --cookie-jar --create-file-mode --crlfile --curves "
+            "--delegation --dns-interface --dns-ipv4-addr --dns-ipv6-addr "
+            "--dns-servers --doh-url -D --dump-header --egd-file --engine "
+            "--etag-compare --etag-save --expect100-timeout --ftp-account "
+            "--ftp-alternative-to-user --ftp-method -P --ftp-port "
+            "--ftp-ssl-ccc-mode --happy-eyeballs-timeout-ms --haproxy-clientip "
+            "-H --header -h --help --hostpubmd5 --hostpubsha256 --hsts "
+            "--interface --ipfs-gateway --keepalive-time --key --key-type --krb "
+            "--libcurl --limit-rate --local-port --login-options --mail-auth "
+            "--mail-from --mail-rcpt --max-filesize --max-redirs -m --max-time "
+            "--netrc-file --noproxy --oauth2-bearer -o --output --output-dir "
+            "--parallel-max --pass --pinnedpubkey --proto --proto-default "
+            "--proto-redir --proxy-cacert --proxy-capath --proxy-cert "
+            "--proxy-cert-type --proxy-ciphers --proxy-crlfile --proxy-header "
+            "--proxy-key --proxy-key-type --proxy-pass --proxy-pinnedpubkey "
+            "--proxy-service-name --proxy-tls13-ciphers --proxy-tlsauthtype "
+            "--proxy-tlspassword --proxy-tlsuser -U --proxy-user --pubkey "
+            "--random-file -r --range --rate -e --referer --request-target "
+            "--retry --retry-delay --retry-max-time --sasl-authzid "
+            "--service-name --socks5-gssapi-service -Y --speed-limit -y "
+            "--speed-time --stderr -t --telnet-option --tftp-blksize -z "
+            "--time-cond --tls-max --tls13-ciphers --tlsauthtype --tlspassword "
+            "--tlsuser --trace --trace-ascii --trace-config --unix-socket "
+            "--url-query -u --user -A --user-agent --variable -w --write-out",
+            flag="--anyauth -a --append --basic --ca-native --cert-status "
+            "--compressed --compressed-ssh --create-dirs --crlf --digest -q "
+            "--disable --disable-eprt --disable-epsv --disallow-username-in-url "
+            "--doh-cert-status --doh-insecure -f --fail --fail-early "
+            "--fail-with-body --false-start --form-escape --ftp-create-dirs "
+            "--ftp-pasv --ftp-pret --ftp-skip-pasv-ip --ftp-ssl-ccc "
+            "--ftp-ssl-control -G --get -g --globoff --haproxy-protocol -I "
+            "--head --http0.9 -0 --http1.0 --http1.1 --http2 "
+            "--http2-prior-knowledge --http3 --http3-only "
+            "--ignore-content-length -i --include -k --insecure -4 --ipv4 -6 "
+            "--ipv6 -j --junk-session-cookies -l --list-only "
+            "--mail-rcpt-allowfails -M --manual --metalink "
+            "--negotiate -n --netrc --netrc-optional -: --next --no-alpn -N "
+            "--no-buffer --no-clobber --no-keepalive --no-npn "
+            "--no-progress-meter --no-sessionid --ntlm --ntlm-wb -Z --parallel "
+            "--parallel-immediate --path-as-is --post301 --post302 --post303 -# "
+            "--progress-bar --proxy-anyauth --proxy-basic --proxy-ca-native "
+            "--proxy-digest --proxy-http2 --proxy-insecure --proxy-negotiate "
+            "--proxy-ntlm --proxy-ssl-allow-beast --proxy-ssl-auto-client-cert "
+            "--proxy-tlsv1 -p --proxytunnel --raw -J --remote-header-name -O "
+            "--remote-name --remote-name-all -R --remote-time --remove-on-error "
+            "--retry-all-errors --retry-connrefused --sasl-ir -S --show-error -s "
+            "--silent --socks5-basic --socks5-gssapi --socks5-gssapi-nec --ssl "
+            "--ssl-allow-beast --ssl-auto-client-cert --ssl-no-revoke --ssl-reqd "
+            "--ssl-revoke-best-effort -2 --sslv2 -3 --sslv3 --styled-output "
+            "--suppress-connect-headers --tcp-fastopen --tcp-nodelay "
+            "--tftp-no-options -1 --tlsv1 --tlsv1.0 --tlsv1.1 --tlsv1.2 "
+            "--tlsv1.3 --tr-encoding --trace-ids --trace-time -B --use-ascii -v "
+            "--verbose -V --version --xattr",
+        ),
+        "wget": _options(
+            write="--post-data --post-file --body-data --body-file",
+            method="--method",
+            far="-i --input-file -B --base",
+            redirects="--max-redirect",
+            config="-e --execute --config",
+            value="-n -o --output-file -a --append-output --report-speed "
+            "--rejected-log -t --tries --retry-on-http-error -O --output-document "
+            "--start-pos --progress -T --timeout --dns-timeout --connect-timeout "
+            "--read-timeout -w --wait --waitretry -Q --quota --bind-address "
+            "--limit-rate --restrict-file-names --prefer-family --user "
+            "--password --use-askpass --local-encoding --remote-encoding -P "
+            "--directory-prefix --cut-dirs --http-user --http-password "
+            "--default-page --header --compression --proxy-user "
+            "--proxy-password --referer -U --user-agent --load-cookies "
+            "--save-cookies --secure-protocol --certificate --certificate-type "
+            "--private-key --private-key-type --ca-certificate --ca-directory "
+            "--crl-file --pinnedpubkey --random-file --ciphers --hsts-file "
+            "--ftp-user --ftp-password --warc-file --warc-header "
+            "--warc-max-size --warc-dedup --warc-tempdir -l --level --backups "
+            "-A --accept -R --reject --accept-regex --reject-regex --regex-type "
+            "-D --domains --exclude-domains --follow-tags --ignore-tags -I "
+            "--include-directories -X --exclude-directories",
+            flag="-V --version -h --help -b --background -d --debug -q --quiet -v "
+            "--verbose --no-verbose -F --force-html --no-config "
+            "--retry-connrefused --retry-on-host-error --no-clobber --no-netrc "
+            "-c --continue --show-progress -N --timestamping "
+            "--no-if-modified-since --no-use-server-timestamps -S "
+            "--server-response --spider --random-wait --no-proxy --no-dns-cache "
+            "--ignore-case -4 --inet4-only -6 --inet6-only --ask-password "
+            "--no-iri --unlink --xattr --no-directories -x --force-directories "
+            "--no-host-directories --protocol-directories --no-cache -E "
+            "--adjust-extension --ignore-length --save-headers "
+            "--no-http-keep-alive --no-cookies --keep-session-cookies "
+            "--content-disposition --content-on-error --auth-no-challenge "
+            "--https-only --no-check-certificate --no-hsts --no-remove-listing "
+            "--no-glob --no-passive-ftp --preserve-permissions --retr-symlinks "
+            "--ftps-implicit --ftps-resume-ssl --ftps-clear-data-connection "
+            "--ftps-fallback-to-ftp --warc-cdx --no-warc-compression "
+            "--no-warc-digests --no-warc-keep-log -r --recursive --delete-after "
+            "-k --convert-links --convert-file-only -K --backup-converted -m "
+            "--mirror -p --page-requisites --strict-comments --follow-ftp -H "
+            "--span-hosts -L --relative --trust-server-names --no-parent",
+        ),
+        # httpie (`http`, `https`, `httpie`) and xh (`xh`, `xhs`)
+        "http": _options(
+            write="--raw",
+            body="-f --form --multipart",
+            far="--proxy --resolve",
+            follow="-F --follow",
+            value="-a --auth -A --auth-type -o --output --session --session-read-only "
+            "--verify --cert --cert-key --cert-key-pass --timeout --max-redirects "
+            "--max-headers -p --print -P --history-print --pretty -s --style "
+            "--boundary --default-scheme --response-charset --response-mime "
+            "--format-options --ssl --ciphers --bearer --http-version --interface "
+            "--unix-socket",
+            flag="-j --json -x --compress --unsorted --sorted -h --headers -m --meta "
+            "-b --body -v --verbose --all -S --stream -d --download -c --continue -q "
+            "--quiet --ignore-netrc --offline --check-status --path-as-is "
+            "--chunked -I --ignore-stdin --help --manual --version --traceback "
+            "--debug --https --native-tls --curl --curl-long",
+        ),
+    }
+)
 # How much of an action and of its command a hold quotes.
 EXCERPT = 120
 # Why each class of part the check cannot read (commands.Unknown) may act outward: the
@@ -197,14 +407,15 @@ def _api_call(rest: Sequence[str]) -> tuple[str | None, list[str]]:
 
 
 def _gh_api(rest: Sequence[str], verb: Sequence[str]) -> bool:
-    """Return whether `gh api` writes.
+    """Return whether a `gh api` or `glab api` call writes.
 
-    A method other than GET writes, else a field (which makes it a POST), but a graphql
-    query only when it is a mutation or read from a file.
+    A method other than GET or HEAD writes (`-X FOO` and a computed one too), else a
+    field (which makes it a POST), but a graphql query only when it is a mutation or
+    read from a file.
     """
     method, fields = _api_call(rest)
     if method:
-        return method in ("POST", "PATCH", "PUT", "DELETE")
+        return method not in ("GET", "HEAD")
     if verb[1:2] == ["graphql"]:
         # a computed query (`query="$Q"`) may be a mutation too
         return any(re.search(r"\bmutation\b|=@|^--input|[$`]", f) for f in fields)
@@ -226,55 +437,312 @@ def _positional(rest: Sequence[str]) -> list[str]:
     return verb
 
 
-def _forge_action(cmd: shell_cmd.Cmd, actions: Mapping[str, set[str]]) -> bool:
-    """Return whether cmd, a `gh` or `glab` command, runs a noun and verb of actions."""
-    rest = cmd.argv[1:]
-    if cmd.loose:
-        # words read from text the reader could not follow: a noun with its verb
-        # anywhere after
-        last = {w: i for i, w in enumerate(rest)}
-        return any(
-            w in actions and any(last.get(v, -1) > i for v in actions[w])
-            for i, w in enumerate(rest)
-        )
+def _help(rest: Sequence[str]) -> bool:
+    """Return whether a forge command's words ask for its help or version only.
+
+    A `--help`, `-h` or `--version` before any `--`, unless the word before it is an
+    option that may take it as its value (`--title --help`).
+    """
+    for i, w in enumerate(rest):
+        if w == "--":
+            return False
+        before = rest[i - 1] if i else ""
+        if w in ("--help", "-h", "--version") and not (
+            before.startswith("-") and "=" not in before
+        ):
+            return True
+    return False
+
+
+def _opted(rest: Sequence[str]) -> bool:
+    """Return whether an option but `-R`/`--repo` and its value comes before the verb.
+
+    The CLI's own parser may take the next word as that option's value (`gh pr
+    --subject view merge` merges), so the first two positional words are not its noun
+    and verb.
+    """
+    skip = noun = False
+    for w in rest:
+        if skip:
+            skip = False
+        elif w in ("-R", "--repo"):
+            skip = True
+        elif w.startswith("-"):
+            if not (w.startswith("--repo=") or re.fullmatch(r"-R[^-].*", w)):
+                return True
+        elif noun:
+            return False
+        else:
+            noun = True
+    return False
+
+
+def _forge_writes(tool: str, rest: Sequence[str], *, loose: bool = False) -> bool:
+    """Return whether a `gh` or `glab` command's words may act on the hosted repository.
+
+    Each does unless its first two positional words are a pair of FORGE_READS (a noun
+    that reads with every verb or with none too) with no option before the verb but
+    the repository's (_opted), or it calls `api` with no write (_gh_api). Words read
+    from text the reader could not follow (loose) are in no known order: a
+    subcommand-shaped word anywhere after the noun that is not one of its reads may be
+    the verb. Only a built-in noun (one of FORGE_READS) reads with a help flag or
+    `browse -n`: an alias or extension may run anything it is given.
+    """
     verb = _positional(rest)
-    return len(verb) > 1 and verb[1] in actions.get(verb[0], ())
-
-
-def _gh_outward(cmd: shell_cmd.Cmd) -> bool:
-    """Return whether cmd, a `gh` command, acts on the hosted repository."""
-    rest = cmd.argv[1:]
-    if "--delete-branch" in rest or _forge_action(cmd, GH_ACTIONS):
+    if "--delete-branch" in rest:
         return True
-    verb = _positional(rest)
-    return (cmd.loose or verb[:1] == ["api"]) and "api" in rest and _gh_api(rest, verb)
+    if not verb:
+        return False
+    if verb[0] == "api":
+        return _gh_api(rest, verb)
+    reads = FORGE_READS[tool].get(verb[0])
+    if reads is None:
+        return True
+    after = rest[rest.index(verb[0]) + 1 :]
+    unlisted = loose and any(
+        "*" not in reads and w not in reads
+        for w in after
+        if re.fullmatch(r"[A-Za-z][\w-]*", w)
+    )
+    if not unlisted and (
+        _help(rest)
+        or (verb[0] == "browse" and any(w in ("-n", "--no-browser") for w in rest))
+    ):
+        return False
+    return (
+        unlisted
+        or _opted(rest)
+        or not ("*" in reads or (verb[1] if len(verb) > 1 else "") in reads)
+    )
+
+
+def _loopback(url: tuple[str, bool]) -> bool:
+    """Return whether a URL word names a loopback host: localhost, 127.0.0.0/8, ::1.
+
+    url is the word's text and whether it is static: a computed word may name any
+    host. `:8080/x` is httpie's localhost.
+    """
+    text, static = url
+    m = re.fullmatch(
+        r"(?:[A-Za-z][\w+.-]*://)?(?:[^/?#@]*@)?(\[[^\]]*\]|[^/?#:\[\]]*)(?::\d*)?"
+        r"(?:[/?#].*)?",
+        text,
+        re.DOTALL,
+    )
+    if not (static and m):
+        return False
+    host = m[1].strip("[]").lower()
+    if host == "localhost" or (not host and text.startswith(":")):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@functools.cache
+def _long_names(tool: str) -> Mapping[str, str]:
+    """Return the long options of tool's HTTP_OPTIONS with their `--no-` forms.
+
+    A flag's or a `follow` option's `--no-X` is a flag, and so is the `--X` of a
+    `--no-X` flag; httpie resets any option by its `--no-` form.
+    """
+    names = {o: r for o, r in HTTP_OPTIONS[tool].items() if o.startswith("--")}
+    turned: dict[str, str] = {}
+    for o, r in names.items():
+        if r in ("flag", "follow") or tool == "http":
+            turned["--no-" + o[2:]] = "flag"
+        if r == "flag" and o.startswith("--no-"):
+            turned["--" + o[5:]] = "flag"
+    return types.MappingProxyType({**turned, **names})
+
+
+def _long_role(tool: str, name: str) -> str:
+    """Return the role of a long option name of tool, `unknown` off its table.
+
+    wget and httpie take a unique prefix of a name as that option (getopt_long,
+    argparse), an ambiguous one is unknown; curl takes whole names only, and reads
+    `--expand-<opt>` as `<opt>`.
+    """
+    names = _long_names(tool)
+    if tool == "curl":
+        return names.get(re.sub(r"^--expand-", "--", name), "unknown")
+    if name in names:
+        return names[name]
+    hits = [r for o, r in names.items() if o.startswith(name)]
+    return hits[0] if len(hits) == 1 else "unknown"
+
+
+# The HTTP_OPTIONS roles whose options take no value.
+NO_VALUE = frozenset({"body", "flag", "follow"})
+
+
+def _option(tool: str, t: str) -> tuple[str | None, str | None, set[str]]:
+    """Return an option word's role that takes a value, its value in the word, and set.
+
+    The role is None for a flag, `unknown` for an option off tool's table (_long_role
+    for a long one); the value None when it is the next word; set, the roles of the
+    options in the word that take none (NO_VALUE: `body`, `follow`). A short cluster
+    is read as flags up to the first option that takes a value, the rest of the word
+    its value: the short options are each tool's whole list, so one off it may be one
+    a newer version added.
+    """
+    if t.startswith("--"):
+        name, eq, attached = t.partition("=")
+        role = _long_role(tool, name)
+        if role in NO_VALUE:
+            return None, None, {role}
+        return role, attached if eq else None, set()
+    found: set[str] = set()
+    for k in range(1, len(t)):
+        role = HTTP_OPTIONS[tool].get(f"-{t[k]}", "unknown")
+        if role not in NO_VALUE:
+            return role, t[k + 1 :] or None, found
+        found.add(role)
+    return None, None, found
+
+
+def _http_parts(
+    tool: str, words: Sequence[shell_cmd.Word]
+) -> tuple[bool, bool, list[tuple[str, bool]]]:
+    """Return an HTTP client's words read by its options (HTTP_OPTIONS[tool]).
+
+    Whether they send a write (a body, or a method other than GET or HEAD), whether
+    the request may go past the hosts they name (a proxy, a name resolved elsewhere, a
+    file of options or URLs, a redirect it may follow, an option the table does not
+    know), and each word that may name a host, with whether it is static. Option
+    clusters and `--opt=value` are read as their parts.
+    """
+    write = far = False
+    follows = tool == "wget"
+    targets: list[tuple[str, bool]] = []
+    i = 0
+    while i < len(words):
+        w, i = words[i], i + 1
+        t = w.text
+        if t == "--":
+            targets += [(x.text, x.static) for x in words[i:]]
+            break
+        if not t.startswith("-") or t == "-":
+            targets.append((t, w.static))
+            continue
+        role, value, found = _option(tool, t)
+        write |= "body" in found
+        follows |= "follow" in found
+        if role == "unknown":
+            write = far = True
+        if role in (None, "unknown"):
+            continue
+        static = w.static
+        if value is None:
+            last = i >= len(words)
+            value, static = ("", True) if last else (words[i].text, words[i].static)
+            i += 1
+        if role == "method":
+            write |= not static or value.upper() not in ("GET", "HEAD")
+        elif role == "url":
+            targets.append((value, static))
+        elif role == "redirects":
+            follows = not (static and value.strip() == "0")
+        write |= role in ("write", "config")
+        far |= role in ("far", "config")
+    return write, far or follows, targets
+
+
+def _http_writes(cmd: shell_cmd.Cmd) -> bool:
+    """Return whether cmd, an HTTP client's command, sends a write past loopback.
+
+    curl and wget send to each word that is no option; httpie and xh take a method
+    word first (with a URL after it), then the URL and request items, each `k=v`,
+    `k:=v` or `@file` one a body (`k==v` a query, `k:v` a header), and so is what it
+    reads on stdin (a pipe, a file, a here-string) unless told to ignore it. Loose,
+    from text, only an upper-case method word or a URL-shaped word opens an httpie
+    request: `from http import client` names none. A backslash keeps the character
+    after it from being an item's separator: an escaped `:` leaves a body field.
+    """
+    if cmd.name in ("curl", "wget"):
+        write, far, urls = _http_parts(cmd.name, cmd.words[1:])
+    else:
+        write, far, pos = _http_parts("http", cmd.words[1:])
+        args = cmd.argv[1:]
+        ignored = {"-I", "--ignore-stdin"} & set(args) and not any(
+            w.startswith("--no-ignore-s") for w in args
+        )
+        write |= not ignored and (
+            cmd.after in ("|", "|&")
+            or cmd.fed is not None
+            or cmd.fed_text is not None
+            or any(op in shell_cmd.INPUTS and w.text != "-" for op, w in cmd.redirects)
+        )
+        word = r"[A-Z]+" if cmd.loose else r"[A-Za-z]+"
+        method = None
+        if len(pos) > 1 and (not pos[0][1] or re.fullmatch(word, pos[0][0])):
+            method, pos = pos[0], pos[1:]
+        elif cmd.loose and not (
+            pos and (not pos[0][1] or re.search(r"[.:/]", pos[0][0]))
+        ):
+            return False
+        write |= method is not None and (
+            not method[1] or method[0].upper() not in ("GET", "HEAD")
+        )
+        urls, items = pos[:1], pos[1:]
+        for text, static in items:
+            unescaped = re.sub(r"\\.", "_", text, flags=re.DOTALL)
+            sep = re.search(r":=@?|==|=@?|@|:", unescaped)
+            write |= not static or (sep is not None and sep[0] not in ("==", ":"))
+    far |= _proxied(cmd)
+    return write and (far or not urls or not all(map(_loopback, urls)))
+
+
+def _proxied(cmd: shell_cmd.Cmd) -> bool:
+    """Return whether an HTTP client's cmd may send through a proxy past loopback.
+
+    A PROXY_VARS variable the line sets for it (commands._proxies: its assigns), or the
+    hook's own environment holds, that is computed or not empty: a proxy on loopback
+    may forward anywhere (a SOCKS tunnel). A no-proxy setting brings no request back.
+    """
+    values = [(w.text, w.static) for n, w in cmd.assigns if n in PROXY_VARS]
+    values += [(os.environ.get(n, ""), True) for n in PROXY_VARS]
+    return any(text or not static for text, static in values)
 
 
 def outward_kind(cmd: shell_cmd.Cmd) -> str | None:
-    """Return the outward class of cmd, a `gh`, `glab`, `git` or publisher's command.
+    """Return the outward class of cmd: a forge, git, publisher, release or HTTP tool's.
 
-    O1 a forge action, O2 a publish, O3 a remote ref deleted; None when it acts on
-    nothing hosted. Loose, a publisher's words have no inert subcommand: every computed
-    word may be the verb. A computed body (Body) is no class here: line_state reads it
-    as unknown.
+    O1 a forge action, O2 a publish (a release tool's every run), O3 a remote ref
+    deleted, O4 an HTTP write past loopback; None when it acts on nothing hosted. Its
+    program is read by name (program_name: `gh.exe` is `gh`).
+    Loose, a publisher's words have no inert subcommand: every computed word may be
+    the verb. A computed body (Body) is no class here: line_state reads it as unknown.
     """
+    # the first word alone: argv reads every word, and a line may hold a thousand parts
+    name = program_name(cmd.words[0].text) if cmd.words else ""
+    if name != cmd.name:
+        named = shell_cmd.Cmd(cmd.assigns, [shell_cmd.literal(name), *cmd.words[1:]])
+        named.loose = cmd.loose
+        cmd = named
     if cmd.name in PUBLISHERS:
         rest = cmd.words[1:]
         start = None if cmd.loose else _argued(cmd.name, rest)
+        # a launcher option's value before the program it runs (`docker run --name $N`)
+        values = frozenset[int]() if cmd.loose else launch_words(cmd)[1]
         published = any(
             publish_word(
                 cmd.name,
                 w,
-                argument=start is not None and i >= start,
+                argument=(start is not None and i >= start) or i + 1 in values,
                 loose=cmd.loose,
             )
             for i, w in enumerate(rest)
         )
         return "O2" if published else None
-    if cmd.name == "gh":
-        return "O1" if _gh_outward(cmd) else None
-    if cmd.name == "glab":
-        return "O1" if _forge_action(cmd, GLAB_ACTIONS) else None
+    if cmd.name in FORGE_READS:
+        writes = _forge_writes(cmd.name, cmd.argv[1:], loose=cmd.loose)
+        return "O1" if writes else None
+    if cmd.name in RELEASERS:
+        return "O2"
+    if cmd.name in HTTP_TOOLS:
+        return "O4" if _http_writes(cmd) else None
     # remote refs deleted by `git push`: --delete, -d (alone or grouped), --prune,
     # --mirror, or a refspec with no source (`:<ref>`, `+:<ref>`)
     g = shell_cmd.git_args(cmd)
