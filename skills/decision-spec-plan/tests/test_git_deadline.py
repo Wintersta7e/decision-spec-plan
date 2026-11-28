@@ -439,6 +439,7 @@ SAFETY: dict[str, str] = {
 DISCIPLINE: dict[str, str] = {
     "agent_pre": "its hunt- branch refuses inside hunter_pre; exec- is discipline",
     "dead_recipient": "a message to an ended agent is only named",
+    "stale_seat": "a resumed review seat costs tokens, never publishes",
     "s_harvester": "rung S's own harvest is the route's discipline",
     "ledger_hold": "the budget hold is the route's discipline",
     "asks_hold": "the ask list is the route's discipline",
