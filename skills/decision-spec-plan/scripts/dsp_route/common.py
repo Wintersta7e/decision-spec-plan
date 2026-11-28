@@ -45,6 +45,8 @@ HUNT = "hunt-"
 # The tools that edit a file.
 EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 SLACK = 1.25
+# a task group past this context finishes its task and returns (F75)
+CONTEXT_STOP = 200_000
 # the decision_check version a phase is bound under; 2 added the decisions table's
 # Serves column
 LEDGER_CHECKS = 2

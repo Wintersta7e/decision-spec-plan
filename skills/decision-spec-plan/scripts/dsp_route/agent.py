@@ -15,6 +15,7 @@ from collections.abc import Mapping
 
 from .commands import makes_commit, writes_git_config
 from .common import (
+    CONTEXT_STOP,
     EDITS,
     EXEC,
     HUNT,
@@ -30,7 +31,6 @@ from .common import (
 )
 from .transcript import agent_name, agent_transcript, context, dispatch_text, last_reads
 
-CONTEXT_STOP = 200_000
 # The tools whose input naming a rulings file counts as the agent reading it.
 READS = ("Read", "Bash", "Grep")
 # How long bubblewrap's probe may take before the hook counts it as unable to run.
