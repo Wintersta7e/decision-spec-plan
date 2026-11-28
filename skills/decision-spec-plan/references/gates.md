@@ -18,8 +18,19 @@ the exact refs git sends, and `gate.py` writes the log itself.
 records which command ran; nothing compares it with the CI's); that the log came from `gate.py` (a
 log written another way with the same lines passes); that CI on another OS or database agrees,
 unless the route named that suite with `--ci-harness`. A push from outside Claude Code (a
-terminal) is never checked, and a repository with `core.hooksPath` set gets no hook: there the
-Bash hook reads each push command instead, and holds the forms it cannot read.
+terminal) is never checked. Git's pre-push hook checks every push where git runs it — the
+repository's own hooks directory (`--activate`) or a user-level `core.hooksPath` directory
+(`--install-pre-push`, on the user's answer). Where git runs no such hook (a project's hooks
+directory, `system`-scope hooks, an install the user declined) the Bash hook is the only check: it
+reads each push command and holds the forms it cannot read, and a push a non-shell program makes
+(`python3 rel.py`) is not seen. Everywhere, a push is checked only as a command of its own —
+`git push …` with static words, perhaps after `cd <path> &&`, no assignment, wrapper or git option
+before `push`, no `--receive-pack` or `--exec`, no file written — by git's hook where it runs, else
+by the Bash hook against the gate logs; any other push (beside `git status`, in a script, a fed
+shell, an alias, `eval`, a loop, or run as another user, session, host or container) is held,
+since what runs first may change what it sends. A hook planted, or a hooks directory changed, by an
+earlier command is not seen: the guard checks pushes made in error, it is no sandbox against the
+agent.
 
 ## Hand-written gate logs
 

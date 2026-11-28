@@ -33,6 +33,8 @@ OPS = sorted(
     reverse=True,
 )  # fmt: skip
 REDIRECTS = {"<", ">", ">>", ">&", "<&", "<>", ">|", "&>", "&>>", "<<<", "<<", "<<-"}
+# the redirects aimed at stdin when no descriptor is written before them
+INPUTS = {"<", "<&", "<>", "<<<", "<<", "<<-"}
 # Words that open or close a compound command; the command after them is still a
 # command.
 KEYWORDS = {
@@ -241,6 +243,26 @@ class Word:
         return "".join(out)
 
 
+class Redirect(str):
+    """A redirect operator, with the descriptor written before it (`2>`, `{fd}<`)."""
+
+    __slots__: tuple[str, ...] = ("__dict__",)
+    fd: str | None
+
+    def __new__(cls, op: str, fd: str | None = None) -> Self:
+        """Make the operator op on descriptor fd, None when none is written."""
+        self = super().__new__(cls, op)
+        self.fd = fd
+        return self
+
+    @property
+    def stdin(self) -> bool:
+        """Whether it changes what descriptor 0 reads."""
+        if self.fd is None:
+            return self in INPUTS
+        return self.fd.isdigit() and int(self.fd) == 0
+
+
 Token = Word | str
 Assign = tuple[str, Word]
 
@@ -256,10 +278,15 @@ class Cmd:
     """A simple command: its NAME=value assignments and its words, wrappers removed.
 
     after is the operator before it (`&&`, `;`, `|`, …), None first in its list; loose,
-    whether its words come in no known order (cut from text the reader cannot follow).
+    whether its words come in no known order (cut from text the reader cannot follow);
+    via, the wrappers it runs through (`timeout`, `coproc`, `eval`), outermost first;
+    fed, the file its stdin reads (fed_script), which a program that runs its input as
+    commands (`sudo bash < f`, `at now < f`) runs.
     """
 
     loose: bool = False
+    via: tuple[str, ...] = ()
+    fed: "Word | None" = None
 
     def __init__(
         self, assigns: list[Assign], words: list[Word], after: str | None = None
@@ -283,11 +310,13 @@ class Cmd:
 class Opaque(str):
     """What an ("opaque", …) event runs, as text.
 
-    script is the word naming the script file (`source x`, `bash x`), None for a
-    computed string or stdin; sourced, whether it runs in the command's own shell
-    (`source`, `.`), so its `cd` and variables hold after it; words, those of a computed
-    `eval` or `bash -c` string; assigns, the (name, Word) prefixes it runs with
-    (`GIT_DIR=x bash deploy.sh`); held, whether it may push whatever its words say.
+    script is the word naming the script file (`source x`, `bash x`, `bash < x`), None
+    for a computed string or a stdin not read from a static file; sourced, whether it
+    runs in the command's own shell (`source`, `.`), so its `cd` and variables hold
+    after it; words, those of a computed `eval` or `bash -c` string; assigns, the
+    (name, Word) prefixes it runs with (`GIT_DIR=x bash deploy.sh`); held, whether it
+    may push whatever its words say; fed_to, the shell that reads script on its stdin
+    (`bash < x`), else empty.
     """
 
     __slots__: tuple[str, ...] = ("__dict__",)
@@ -296,8 +325,9 @@ class Opaque(str):
     words: list[Word]
     assigns: list[Assign]
     held: bool
+    fed_to: str
 
-    def __new__(
+    def __new__(  # noqa: PLR0913 - one keyword per field
         cls,
         what: str,
         script: Word | None = None,
@@ -305,6 +335,7 @@ class Opaque(str):
         sourced: bool = False,
         words: Iterable[Word] = (),
         assigns: Iterable[Assign] = (),
+        fed_to: str = "",
     ) -> Self:
         """Make the text what with its script, words and prefixes; held is False."""
         self = super().__new__(cls, what)
@@ -313,6 +344,7 @@ class Opaque(str):
         self.words = list(words)
         self.assigns = list(assigns)
         self.held = False
+        self.fed_to = fed_to
         return self
 
 
@@ -362,6 +394,63 @@ def read_script(
     except OSError:
         return None
     return None if b"\0" in data[:4096] else data.decode(errors="replace")
+
+
+def lone_fed(tokens: list[Token]) -> bool:
+    """Whether tokens are one shell fed a file and nothing else.
+
+    `cat FILE | <sh> [-s] [-]` or `<sh> [-s] [-] < FILE`, perhaps after `cd <path> &&`,
+    in static words. Anything beside it (a sourced file, a trap, a prompt command, an
+    assignment, a shell option) may change what the shell or `cat` runs before the file
+    is read, so events() reads the file only here.
+    """
+    if not all(isinstance(t, str) or (t.static and not t.subs) for t in tokens):
+        return False
+    match tokens:
+        case [Word() as cd, Word() as to, "&&", *rest] if cd.text == "cd" and not (
+            to.text.startswith("-")
+        ):
+            tokens = rest
+        case _:
+            pass
+    match tokens:
+        case [Word() as cat, Word(), "|", Word() as sh, *opts] if cat.text == "cat":
+            pass
+        case [Word() as sh, *opts, Redirect() as r, Word()] if r == "<" and r.stdin:
+            pass
+        case _:
+            return False
+    texts = [o.text if isinstance(o, Word) else None for o in opts]
+    return sh.text.rpartition("/")[2] in SHELLS and texts in (
+        [],
+        ["-s"],
+        ["-"],
+        ["-s", "-"],
+    )
+
+
+def fed_script(
+    stdin: list[tuple[Redirect, Word]], piped: list[Word] | None
+) -> Word | None:
+    """Return the static file a shell reads its program from on stdin, or None.
+
+    stdin, the shell's redirects of descriptor 0 and their targets: its one `<`, else
+    with none the operand of exactly `cat FILE` piped into it (piped None where the
+    `cat` may be another). Never `-` or a device. Both readers of a command take it from
+    events(): the push guard walks the file as the script it is, and the outward check
+    reads the same file, so the two agree on it.
+    """
+    if len(stdin) == 1 and stdin[0][0] == "<":
+        file = stdin[0][1]
+    elif not stdin and piped and len(piped) == 2:  # noqa: PLR2004 - `cat FILE`
+        cat, file = piped
+        if not (cat.static and cat.text == "cat") or file.text.startswith("-"):
+            return None
+    else:
+        return None
+    if not file.static or file.text == "-" or file.text.startswith(("/dev/", "/proc/")):
+        return None
+    return file
 
 
 def run_script(word: Word | None, cwd: str | os.PathLike[str] | None) -> str | None:
@@ -563,12 +652,15 @@ class _Scanner:
             word.subs.append(sub)
             word.add("exp", "<(…)")
             return i
+        fd = None
         if (
             self.word is not None
             and op[0] in "<>"
-            and re.fullmatch(r"\d+", self.word.text)
+            and all(k == "lit" for k, _ in self.word.parts)
+            and re.fullmatch(r"\d+|\{[A-Za-z_]\w*\}", self.word.text)
         ):
-            self.word = None  # the descriptor of `2>&1`, no argument
+            # the descriptor of `2>&1` or `{fd}<f`, no argument
+            fd, self.word = self.word.text, None
         self.end_word()
         i += len(op)
         if op == "(":
@@ -578,7 +670,7 @@ class _Scanner:
                 self.closed = True
                 return i
             self.depth -= 1
-        self.tokens.append(op)
+        self.tokens.append(Redirect(op, fd) if op in REDIRECTS else op)
         if op not in REDIRECTS:
             self.first = True
         if op in ("<<", "<<-"):
@@ -736,6 +828,10 @@ def _skip_options(
             break
         if t == "--":
             return rest[1:], None
+        if name == "env" and t == "-":
+            # `env -` is `env -i`
+            rest = rest[1:]
+            continue
         if t.startswith("-") and t != "-":
             rest, stop = _one_option(name, rest)
             if stop is not None:
@@ -763,7 +859,9 @@ def _split_string(
     text = " ".join(w.text for w in line)
     static = value is not None and all(w.static for w in line)
     if static and not re.search(r"[\\$]", text):
-        yield from _prefixed(assigns, _parse(scan(text)[0]))
+        # env reads the split words as its own options and command: `env -S '-i git'
+        # push` runs git with a cleared environment
+        yield from _prefixed(assigns, _parse(scan(f"env {text}")[0]))
         return
     what = "`env -S` of a string it rewrites"
     # every escape read as a separator (`\_`, `\t`; `\c` ends it), so `git\_push` names
@@ -818,13 +916,19 @@ def _wrapped(
     return rest
 
 
-def _shell(name: str, words: list[Word], assigns: list[Assign]) -> Iterator[Event]:
-    """Return the events of a shell run on a `-c` string, a script or stdin."""
+def _shell(
+    name: str, words: list[Word], assigns: list[Assign], fed: Word | None
+) -> Iterator[Event]:
+    """Return the events of a shell run on a `-c` string, a script or stdin.
+
+    fed is the file its stdin reads (fed_script), which it runs as its script.
+    """
     i = 1
-    shell_c = False
+    shell_c = shell_s = False
     while i < len(words) and words[i].text[:1] in "-+" and words[i].text != "--":
         t = words[i].text
         shell_c |= not t.startswith("--") and "c" in t
+        shell_s |= t.startswith("-") and not t.startswith("--") and "s" in t
         i += 2 if t in SHELL_VALUED else 1
     # `--` ends the options: the next word is the `-c` string or the script
     if i < len(words) and words[i].text == "--":
@@ -833,7 +937,10 @@ def _shell(name: str, words: list[Word], assigns: list[Assign]) -> Iterator[Even
         yield "open", None
         yield from _prefixed(assigns, _parse(scan(words[i].text)[0]))
         yield "close", None
-    elif shell_c or i >= len(words) or words[i].text == "-":
+    elif not shell_c and fed and (shell_s or i >= len(words) or words[i].text == "-"):
+        what = f"`{name}` running {fed.text} fed on stdin"
+        yield "opaque", Opaque(what, fed, assigns=assigns, fed_to=name)
+    elif shell_c or shell_s or i >= len(words) or words[i].text == "-":
         what = f"`{name}` running a computed string or stdin"
         yield "opaque", Opaque(what, words=words[i:], assigns=assigns)
     else:
@@ -864,8 +971,72 @@ def _skip_keywords(words: list[Word]) -> list[Word]:
     return words
 
 
-def _command(words: list[Word]) -> Iterator[Event]:
-    """Return the events of the words of one simple command."""
+def _define(words: list[Word], aliases: dict[str, Word]) -> None:
+    """Record each `NAME=VALUE` of an `alias` command; a computed VALUE as it is."""
+    for w in words:
+        if m := re.match(r"([^=/$`'\"\\\s]+)=", w.text):
+            value = literal(w.text[m.end() :]) if w.static else _tail(w, m.end())
+            aliases[m[1]] = value or w
+
+
+def _aliased(
+    words: list[Word], assigns: list[Assign], aliases: dict[str, Word] | None
+) -> list[Word] | Opaque:
+    """Return words with an alias the text defined run in place of the first.
+
+    Bash reads an alias only for a bare, unquoted first word. An alias of a command
+    list or a computed value, and one bash reads on as an alias (its body ends in a
+    blank, or starts with another alias), is an Opaque of its words. Without aliases (a
+    command another runs), words as they are.
+    """
+    if aliases is None or not words:
+        return words
+    head = words[0]
+    if head.static and head.text == "alias":
+        _define(words[1:], aliases)
+    if not all(k == "lit" for k, _ in head.parts) or head.text not in aliases:
+        return words
+    value = aliases[head.text]
+    body = scan(value.text)[0] if value.static else [value]
+    found = [t for t in body if isinstance(t, Word)]
+    chained = value.text.endswith((" ", "\t")) or (
+        bool(found) and found[0].text != head.text and found[0].text in aliases
+    )
+    if value.static and len(found) == len(body) and not chained:
+        return [*found, *words[1:]]
+    what = f"alias `{head.text}` of a command list, another alias or a computed value"
+    return Opaque(what, words=[*found, *words[1:]], assigns=assigns)
+
+
+def _command(
+    words: list[Word],
+    fed: Word | None = None,
+    aliases: dict[str, Word] | None = None,
+) -> Iterator[Event]:
+    """Return the events of the words of one simple command.
+
+    fed is the file a shell it runs reads on stdin (fed_script); aliases, those the
+    text defined before it, which an `alias` command adds to. Each command run through
+    a wrapper or `eval` has it in its via.
+    """
+    via: list[str] = []
+    for event in _unwrapped(words, fed, aliases, via):
+        c = event[1]
+        if isinstance(c, Cmd) and via:
+            c.via = (*via, *c.via)
+        yield event
+
+
+def _unwrapped(
+    words: list[Word],
+    fed: Word | None,
+    aliases: dict[str, Word] | None,
+    via: list[str],
+) -> Iterator[Event]:
+    """Return the events of one simple command, as _command reads them.
+
+    Each wrapper it passes is appended to via before the events it runs.
+    """
     words = _skip_keywords(words)
     if not words or (words[0].static and words[0].text in NOT_COMMANDS):
         return
@@ -873,18 +1044,25 @@ def _command(words: list[Word]) -> Iterator[Event]:
     while words and (a := _split_assign(words[0])):
         assigns.append(a)
         words = words[1:]
+    aliased = _aliased(words, assigns, aliases)
+    if isinstance(aliased, Opaque):
+        yield "opaque", aliased
+        return
+    words = aliased
     while words:
         name = words[0].text.rpartition("/")[2]
         if name in WRAPPERS:
+            via.append(name)
             rest = yield from _wrapped(name, words, assigns)
             if rest is None:
                 return
             words = rest
             continue
         if name in SHELLS:
-            yield from _shell(name, words, assigns)
+            yield from _shell(name, words, assigns, fed)
             return
         if name == "eval":
+            via.append(name)
             yield from _eval(words, assigns)
             return
         if name in ("source", "."):
@@ -893,7 +1071,9 @@ def _command(words: list[Word]) -> Iterator[Event]:
             yield "opaque", Opaque(what, script, sourced=True, assigns=assigns)
             return
         break
-    yield "cmd", Cmd(assigns, words)
+    cmd = Cmd(assigns, words)
+    cmd.fed = fed
+    yield "cmd", cmd
 
 
 def command_events(words: list[Word]) -> list[Event]:
@@ -925,10 +1105,15 @@ def _nesting(words: list[Word]) -> int:
     return nest
 
 
-def _command_events(words: list[Word], last: str | None) -> list[Event]:
-    """Return the events of a simple command's words, after the operator last."""
+def _command_events(
+    words: list[Word], last: str | None, fed: Word | None, aliases: dict[str, Word]
+) -> list[Event]:
+    """Return the events of a simple command's words, after the operator last.
+
+    fed and aliases as _command reads them.
+    """
     out: list[Event] = []
-    for event in _command(words):
+    for event in _command(words, fed, aliases):
         c = event[1]
         if isinstance(c, Cmd) and c.after is None:
             # the "cmd" events; a `bash -c` or `eval` body keeps its own operators
@@ -936,6 +1121,24 @@ def _command_events(words: list[Word], last: str | None) -> list[Event]:
             c.after = last
         out.append(event)
     return out
+
+
+def _fed_events(
+    words: list[Word],
+    last: str | None,
+    stdin: list[tuple[Redirect, Word]],
+    piped: list[Word] | None,
+    aliases: dict[str, Word],
+) -> list[Event]:
+    """Return the events of a simple command's words, with the file its shell reads.
+
+    stdin and piped as fed_script reads them; last and aliases as _command_events
+    reads them.
+    """
+    # a group's or loop's stdin is set after its body: `cat f | { bash; } <<< x`
+    whole = words and words[0].text not in KEYWORDS
+    fed = fed_script(stdin, piped if whole else None)
+    return _command_events(words, last, fed, aliases)
 
 
 def _element(element: list[Event], before: str | None, op: str | None) -> list[Event]:
@@ -949,22 +1152,29 @@ def _parse(tokens: list[Token]) -> list[Event]:
     """Return the events of a token list.
 
     Each command of a pipeline, and a list run with `&`, runs in a subshell of its own,
-    so a `cd` in it leaves the next command where it was.
+    so a `cd` in it leaves the next command where it was. A simple command's stdin
+    redirects and the words of the one piped into it say what a shell in it reads
+    (fed_script); an `alias` defines a name for the commands after it in these tokens.
     """
     out: list[Event] = []
     element: list[Event] = []
     words: list[Word] = []
-    redirect, nest = False, 0
+    redirect: Redirect | None = None
+    nest = 0
     before: str | None = None
     last: str | None = None
+    stdin: list[tuple[Redirect, Word]] = []
+    piped: list[Word] | None = None
+    aliases: dict[str, Word] = {}
     for t in tokens:
         if isinstance(t, str):
-            if t in REDIRECTS:
-                redirect = True
+            if isinstance(t, Redirect):
+                redirect = t
                 continue
             nest += _nesting(words)
-            element += _command_events(words, last)
-            words = []
+            element += _fed_events(words, last, stdin, piped, aliases)
+            piped = words if t == "|" else None
+            words, stdin = [], []
             if t in ("(", ")"):
                 nest += 1 if t == "(" else -1
                 element.append(("open", None) if t == "(" else ("close", None))
@@ -979,21 +1189,39 @@ def _parse(tokens: list[Token]) -> list[Event]:
             element += _parse(sub)
             element.append(("close", None))
         if redirect:
-            redirect = False
+            if redirect.stdin:
+                stdin.append((redirect, t))
+            redirect = None
         else:
             words.append(t)
-    element += _command_events(words, last)
+    element += _fed_events(words, last, stdin, piped, aliases)
     out += _element(element, before, None)
     return out
 
 
-def events(text: str) -> list[Event]:
+def events(text: str, *, pipes: bool = True) -> list[Event]:
     """Return the events of the command text.
 
     ("open" | "close", None) around each subshell, ("cmd", Cmd) for each simple command
-    and ("opaque", what) for text run that cannot be read.
+    and ("opaque", what) for text run that cannot be read. A shell is fed FILE (`bash <
+    FILE`, `cat FILE | bash`) only with pipes (nothing ran before this text) where the
+    text is that shell alone (lone_fed): else each shell a file would feed is held as
+    one running stdin.
     """
-    return _parse(scan(text)[0])
+    tokens = scan(text)[0]
+    found = _parse(tokens)
+    if pipes and lone_fed(tokens):
+        return found
+    out: list[Event] = []
+    for event in found:
+        c = event[1]
+        if isinstance(c, Opaque) and c.fed_to:
+            stdin = Opaque(f"`{c.fed_to}` running a computed string or stdin")
+            stdin.assigns, stdin.held = c.assigns, True
+            out.append(("opaque", stdin))
+        else:
+            out.append(event)
+    return out
 
 
 def words(text: str) -> list[Word]:
@@ -1057,7 +1285,12 @@ def redirects(text: str) -> list[tuple[Word, list[Word]]]:
                     before = []
                 continue
             if op:
-                if op in OUTPUTS:
+                # `<>` opens its file to write, `>&` one that names no descriptor
+                if (
+                    op in OUTPUTS
+                    or op == "<>"
+                    or (op == ">&" and not re.fullmatch(r"\d+-?|-", t.text))
+                ):
                     out.append((t, list(before)))
                 op = None
             else:

@@ -6,11 +6,14 @@ forms it reads as bash reads them (shell_cmd.py).
 """
 
 import json
+import os
+import re
 import shutil
 import tempfile
 import time
 import unittest
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
+from unittest import mock
 
 from typing_extensions import override
 
@@ -31,6 +34,10 @@ SLOWED = 10  # how many times slower the scaling test's shim makes the guard
 # a startup shim that sleeps the seconds in SHIM_SLEEP, loaded through PYTHONPATH
 SHIM = "import os, time\ntime.sleep(float(os.environ.get('SHIM_SLEEP', '0')))\n"
 OUTSIDE = tempfile.gettempdir()  # a cwd in no repository
+DETECTION_ROWS = 5  # the hooks directories hook_installed is asked about
+REPRODUCED_ROWS = 7  # the forms the reader once passed unread, per host shape
+RUNNER_ROWS = 13  # the runner pushes held as a form
+RUNNER_PASS = 9  # the same programs on no push
 
 
 class GuardNoGateLog(support.Route):
@@ -87,7 +94,7 @@ class GuardNoGateLog(support.Route):
         _ = g(
             2, repo, f"cd $X && git push origin main; cd {repo} && git push origin main"
         )
-        _ = g(0, repo, "git push --dry-run origin main && git push origin --delete old")
+        _ = g(2, repo, "git push --dry-run origin main && git push origin --delete old")
 
     def test_wrapped_and_escaped_pushes(self) -> None:
         """A push in a `bash -c` or `eval` body, or spelled with escapes, is held."""
@@ -204,7 +211,7 @@ class GuardGateLogs(support.Route):
         _ = g(2, repo, "git push origin main feature")
         _ = g(2, wt, "git push origin feature")
         _ = g(2, repo, f"git push origin main && git -C {root}/wt push origin feature")
-        _ = g(0, repo, "git push origin main; git push origin HEAD:main")
+        _ = g(2, repo, "git push origin main; git push origin HEAD:main")
         # a sha= line with more fields after dirty=0 passes; a hold names each log and
         # why
         tree = self.git("-C", repo, "rev-parse", "main^{tree}")
@@ -269,34 +276,6 @@ class GuardGateLogs(support.Route):
             r.out,
         )
 
-    def test_tags_and_moved_refs(self) -> None:
-        """A tag or ref the command moves before its push is read as moved."""
-        repo, main, g = self.r, self.MAIN, self.guard
-        # a tag the same command creates before pushing it: its target is what goes out
-        _ = g(0, repo, f"git tag v9 {main} && git push origin v9 2>&1 | tail -2")
-        _ = g(0, repo, 'git tag -a v9 -m "Release 9" main && git push origin v9')
-        _ = g(0, repo, "git tag v9; git push origin v9")
-        _ = g(2, repo, "git tag v9 feature && git push origin v9")
-        _ = g(2, repo, "git tag -d v9 && git push origin v9")
-        _ = g(2, repo, "git tag v8 main && git push origin v9")
-        _ = g(2, repo, "git tag --merged=main v9 main && git push origin v9")
-        _ = g(2, repo, "git tag v9 feature && git tag v9 main; git push origin v9")
-        _ = g(2, repo, "git tag feature main && git push origin feature")
-        _ = g(0, repo, "git tag -l 'v*' && git push origin main")
-        # any other `git tag` holds: moving, deleting or re-making a tag, clustered
-        # flags
-        _ = self.git("-C", repo, "tag", "v7", main)
-        _ = g(2, repo, "git tag -f v7 feature && git push origin v7")
-        _ = g(2, repo, "git tag -af v7 -m x feature && git push origin v7")
-        _ = g(2, repo, "git tag -d v7 && git tag v7 feature && git push origin v7")
-        _ = g(2, repo, f"git -C {repo} tag -f v7 feature && git push origin v7")
-        _ = g(2, repo, "git tag v7 main; git push origin refs/tags/v7")
-        _ = self.git("-C", repo, "tag", "-d", "v7")
-        # a ref moved earlier in the command is not the one read now
-        _ = g(2, repo, "git commit -qam x && git push origin main")
-        _ = g(2, repo, "git checkout -q main; git push origin HEAD:main")
-        _ = g(2, repo, f"git -C {repo} merge -q feature && git push origin main")
-
     def test_unreadable_pushes(self) -> None:
         """A push whose refs the command does not show is held."""
         repo, wt, g = self.r, self.wt, self.guard
@@ -313,9 +292,9 @@ class GuardGateLogs(support.Route):
             "true && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default "
             "GIT_CONFIG_VALUE_0=matching git push origin main",
         )
-        _ = g(0, repo, "DSP_X=1 git push origin main")
-        _ = g(0, repo, "MY_GIT_X=1 true; git push origin main")
-        _ = g(0, OUTSIDE, f"git -C {repo} push origin main")
+        _ = g(2, repo, "DSP_X=1 git push origin main")
+        _ = g(2, repo, "MY_GIT_X=1 true; git push origin main")
+        _ = g(2, OUTSIDE, f"git -C {repo} push origin main")
         # from outside the route's repository, a held form may still push it
         _ = g(2, OUTSIDE, f"git --git-dir={repo}/.git push origin main")
         _ = g(2, OUTSIDE, "git -c core.x=1 push origin main")
@@ -341,13 +320,106 @@ class GuardGateLogs(support.Route):
         _ = g(2, wt, "sudo git push origin feature")
         _ = g(2, wt, "echo feature | xargs git push origin")
         _ = g(2, wt, "if true; then git push origin feature; fi")
-        _ = g(0, repo, "if true; then git push origin main; fi")
+        _ = g(2, repo, "if true; then git push origin main; fi")
         _ = g(0, repo, 'git push origin "main"')
         _ = g(0, repo, 'echo "now run git push"')
         _ = g(0, wt, "echo 'git push origin feature'; git log -1 --oneline")
         _ = g(0, wt, "cat <<EOF\ngit push origin feature\nEOF")
         _ = g(0, repo, "git --no-pager log --grep push")
         _ = g(0, OUTSIDE, "git --no-pager log --grep push")
+
+    def test_refs_git_adds(self) -> None:
+        """Tags `--follow-tags` adds and abbreviated options are read as git reads them.
+
+        An ungated annotated tag reachable from a gated main goes out beside it.
+        """
+        repo, g = self.r, self.guard
+        _ = self.git("-C", repo, "tag", "-a", "v5", "-m", "x", "feature")
+        self.addCleanup(self.git, "-C", repo, "tag", "-d", "v5")
+        _ = g(0, repo, "git push origin main")
+        for cmd in (
+            "git push --follow-tags origin main",
+            "git push origin main --follow-t",
+        ):
+            r = g(2, repo, cmd)
+            self.ok(f"{cmd}: named as follow-tags", grep(r.out, "--follow-tags"), r.out)
+        _ = self.git("-C", repo, "config", "push.followTags", "true")
+        self.addCleanup(self.git, "-C", repo, "config", "--unset", "push.followTags")
+        _ = g(2, repo, "git push origin main")
+        _ = g(0, repo, "git push --no-follow-tags origin main")
+        _ = g(0, repo, "git push origin main --no-follow-t")
+        for cmd in (
+            "git push --al origin",
+            "git push --mir origin",
+            "git push --ta origin",
+        ):
+            r = g(2, repo, cmd)
+            self.ok(f"{cmd}: held as every ref", grep(r.out, "every ref"), r.out)
+
+    def test_push_alone(self) -> None:
+        """A push is checked only as a command of its own; beside anything it is held.
+
+        What runs before it may change what it sends (config, refs, tags, remotes,
+        hooks) in ways no list of commands closes: main is gated, and each held row
+        would send what the guard never read.
+        """
+        repo, g = self.r, self.guard
+        f = self.write(self.R / "f", "git push origin main\n")
+        self.addCleanup(self.rm, f)
+        held = [
+            "git config push.followTags true; git push origin main",
+            (
+                'printf "[push]\\n\\tfollowTags = true\\n" >> .git/config; '
+                "git push origin main"
+            ),
+            (
+                "python3 -c \"open('.git/config','a').write('[push]\\n\\t"
+                "followTags = true\\n')\"; git push origin main"
+            ),
+            "git tag -a v9 -m x && git push origin v9",
+            "git commit -qam x && git push origin main",
+            "git status && git push origin main",
+            "cat f | bash",
+            # a filter that writes, runs a program or a shell, a computed target, input
+            "git push origin main | tee f",
+            "git push origin main | sh",
+            "git push origin main 2>$f",
+            "git push origin main | rg --pre x .",
+            "git push origin main <<<x",
+        ]
+        for cmd in held:
+            r = g(HELD, repo, cmd)
+            self.ok(f"{cmd}: named as beside", grep(r.out, "beside other"), r.out)
+        _ = g(0, repo, "git push origin main")
+        _ = g(0, OUTSIDE, f"cd {repo} && git push origin main")
+        # git's `-C` is an option before push: the hold names the `cd` that is checked
+        r = g(HELD, OUTSIDE, f"git -C {repo} push origin main")
+        self.ok("-C: the fix named", "`cd <repo> && git push <remote>" in r.out, r.out)
+        # its output to a file or through read-only filters changes nothing it sends
+        _ = g(0, repo, "git push origin main 2>&1 | tail -2")
+        _ = g(0, repo, "git push origin main 2>err")
+        _ = g(
+            0, OUTSIDE, f"cd {repo} && git push origin main 2>&1 | grep -v '^remote:'"
+        )
+        _ = g(0, repo, f"git push origin main >{OUTSIDE}/push.log 2>&1")
+        _ = g(0, OUTSIDE, f"cd {repo} && git push origin main 2>&1 | tail -2")
+        # a redirect on the `cd` opens its file before the `cd`: here, git's hook
+        sub = self.R / "sub"
+        sub.mkdir(exist_ok=True)
+        self.addCleanup(sub.rmdir)
+        cmd = "cd .. 2>../.git/hooks/pre-push && git push origin main"
+        r = g(HELD, sub, cmd)
+        self.ok(f"{cmd}: named as beside", grep(r.out, "beside other"), r.out)
+        # but not to a file that decides how git checks it: truncated before git runs
+        for cmd in (
+            "git push origin main 2>.git/hooks/pre-push",
+            "git push origin main >>.git/config",
+            f"git push origin main >{support.GUARD} 2>&1",
+        ):
+            r = g(HELD, repo, cmd)
+            self.ok(f"{cmd}: named", grep(r.out, "a file git or this guard"), r.out)
+        r = g(HELD, repo, "git push origin feature")
+        self.ok("a lone ungated push: not gated", grep(r.out, "not gated:"), r.out)
 
     def test_where_it_runs(self) -> None:
         """A push is checked in the directory it runs in, as bash reaches it."""
@@ -365,18 +437,18 @@ class GuardGateLogs(support.Route):
         _ = g(2, OUTSIDE, f"D={root}/wt; cd $D && git push origin feature")
         _ = g(2, wt, 'cd "$(git rev-parse --show-toplevel)" && git push origin feature')
         _ = g(0, wt, 'W=$(mktemp -d) && cd "$W" && git push origin feature')
-        # refs moved earlier in the command, read-only uses of the same git commands
+        # any git command before the push holds it, read-only or not
         _ = g(2, repo, "git fetch . feature:main && git push origin main")
         _ = g(
             2,
             repo,
             "git symbolic-ref HEAD refs/heads/feature && git push origin HEAD:main",
         )
-        _ = g(0, repo, "git fetch origin && git push origin main")
-        _ = g(0, repo, "git branch --show-current && git push origin main")
-        _ = g(0, repo, "git branch -a; git push origin main")
+        _ = g(2, repo, "git fetch origin && git push origin main")
+        _ = g(2, repo, "git branch --show-current && git push origin main")
+        _ = g(2, repo, "git branch -a; git push origin main")
         _ = g(2, repo, "git branch tmp && git push origin main")
-        _ = g(0, repo, "git checkout -- x.txt && git push origin main")
+        _ = g(2, repo, "git checkout -- x.txt && git push origin main")
         # the matching refspec sends every branch both sides have
         _ = g(2, repo, "git push origin :")
         _ = g(2, repo, "git push origin +:")
@@ -405,7 +477,7 @@ class GuardGateLogs(support.Route):
         _ = self.git("-C", repo, "config", "alias.pu", "push")
         _ = self.git("-C", repo, "config", "alias.sp", "!git push")
         _ = g(2, wt, "git pu origin feature")
-        _ = g(0, repo, "git pu origin main")
+        _ = g(2, repo, "git pu origin main")
         _ = g(2, wt, "git -c alias.x=push x origin feature")
         _ = g(2, repo, "git sp origin main")
         _ = g(0, repo, "git log -1 --oneline && git status --short")
@@ -461,7 +533,7 @@ class GuardGateLogs(support.Route):
         # a command name or git subcommand from a variable is read as its value
         _ = g(2, wt, "G=git; $G push origin feature")
         _ = g(2, wt, "P=push; git $P origin feature")
-        _ = g(0, repo, "P=push; git $P origin main")
+        _ = g(2, repo, "P=push; git $P origin main")
         _ = g(2, wt, "git $UNSET_DSP_X origin feature")
         _ = g(2, wt, "git $'push' origin feature")
         _ = g(2, wt, r"git $'\x70ush' origin feature")
@@ -533,7 +605,7 @@ class GuardGateLogs(support.Route):
         # the command's own state reaches the script it runs; a sourced script's comes
         # back
         _ = self.write(scripts / "main.sh", "git push origin main\n")
-        _ = g(0, repo, f"bash {root}/scripts/main.sh")
+        _ = g(2, repo, f"bash {root}/scripts/main.sh")
         _ = g(2, repo, f"export GIT_DIR={repo}/.git; bash {root}/scripts/main.sh")
         _ = self.write(scripts / "moves.sh", "git branch -f main feature\n")
         _ = g(2, repo, f"bash {root}/scripts/moves.sh; git push origin main")
@@ -550,8 +622,8 @@ class GuardGateLogs(support.Route):
         # a child shell gets only exported variables: an unexported ref is empty there
         _ = self.write(scripts / "ref.sh", "git push origin $DSP_REF\n")
         _ = g(2, repo, f"DSP_REF=main; bash {root}/scripts/ref.sh")
-        _ = g(0, repo, f"export DSP_REF=main; bash {root}/scripts/ref.sh")
-        _ = g(0, repo, f"DSP_REF=main; source {root}/scripts/ref.sh")
+        _ = g(2, repo, f"export DSP_REF=main; bash {root}/scripts/ref.sh")
+        _ = g(2, repo, f"DSP_REF=main; source {root}/scripts/ref.sh")
         # a probe shown then run from a review directory named for the push
         _ = self.write(scripts / "p1-push7/probe.sh", "ls\n")
         _ = g(
@@ -585,7 +657,7 @@ class GuardGateLogs(support.Route):
         )
         _ = g(2, wt, "mkdir -p build && cd build; cd .. && git push origin feature")
         _ = g(
-            0, repo, "mkdir -p out && cd out && make && cd .. && git push origin main"
+            2, repo, "mkdir -p out && cd out && make && cd .. && git push origin main"
         )
 
     def test_wrappers(self) -> None:
@@ -624,7 +696,7 @@ class GuardGateLogs(support.Route):
         # a GIT_* prefix holds in the script, shell string or sourced file it runs
         _ = self.write(scripts / "pm.sh", "git push origin main\n")
         self.chmod_x(scripts / "pm.sh")
-        _ = g(0, repo, f"bash {root}/scripts/pm.sh")
+        _ = g(2, repo, f"bash {root}/scripts/pm.sh")
         for c in (
             f"GIT_DIR={repo}/.git bash {root}/scripts/pm.sh",
             f"GIT_DIR={repo}/.git {root}/scripts/pm.sh",
@@ -641,9 +713,9 @@ class GuardGateLogs(support.Route):
             "strace --bogus git push origin main",
         ):
             _ = g(2, repo, c)
-        _ = g(0, repo, "strace --str 64 git push origin main")
+        _ = g(2, repo, "strace --str 64 git push origin main")
         _ = g(2, repo, "strace --out /tmp/t git push origin main")
-        _ = g(0, repo, "timeout --preserve-status 5 git push origin main")
+        _ = g(2, repo, "timeout --preserve-status 5 git push origin main")
         _ = g(2, wt, "strace --str 64 git push origin feature")
         _ = self.write(scripts / "noop.sh", "true\n")
         _ = g(
@@ -654,7 +726,7 @@ class GuardGateLogs(support.Route):
         )
         # a `cd` that fails leaves OLDPWD where the last one that worked set it
         _ = g(2, wt, f"cd /tmp; cd {root}/no-such-dir; cd - && git push origin feature")
-        _ = g(0, repo, "command -v git && git push origin main")
+        _ = g(2, repo, "command -v git && git push origin main")
         # a script only read, shown or made executable before it runs is not written by
         # it
         _ = self.write(scripts / "build.sh", "echo hi\n")
@@ -672,12 +744,14 @@ class GuardGateLogs(support.Route):
                 f"test -f {root}/scripts/build.sh && source {root}/scripts/build.sh "
                 "&& git push origin main"
             ),
-            (
-                f"git stash push && cat {root}/scripts/build.sh && "
-                f"bash {root}/scripts/build.sh"
-            ),
         ):
-            _ = g(0, repo, c)
+            _ = g(2, repo, c)
+        _ = g(
+            0,
+            repo,
+            f"git stash push && cat {root}/scripts/build.sh && "
+            f"bash {root}/scripts/build.sh",
+        )
         # a shell string read from a file runs that file's push
         _ = g(2, repo, f'sh -c "$(cat {root}/scripts/pm.sh)"')
         _ = g(2, repo, f'bash -c "$(<{root}/scripts/pm.sh)"')
@@ -694,8 +768,7 @@ class GuardGateLogs(support.Route):
     def test_prefixes_refspecs_and_logs(self) -> None:
         """Prefixes, refspecs and odd gate logs, each read as git and gate.py mean."""
         repo, wt, lanes, g = self.r, self.wt, self.lanes, self.guard
-        # a GIT_* prefix sets the variable for its own command only; deleting a branch
-        # moves no ref the push sends; `cd -` goes back where the last `cd` left
+        # whatever runs before the push holds it, however harmless
         for c in (
             "GIT_PAGER=cat git log --oneline -3 && git push origin main",
             "GIT_EDITOR=true git stash list; git push origin main",
@@ -703,19 +776,19 @@ class GuardGateLogs(support.Route):
             "git branch -D old-lane; git push origin main",
             "cd /tmp && ls && cd - && git push origin main",
         ):
-            _ = g(0, repo, c)
+            _ = g(2, repo, c)
         _ = g(2, repo, "GIT_PAGER=cat git push origin main")
         _ = g(2, repo, "cd - && git push origin main")
         _ = g(2, wt, "cd /tmp && cd - && git push origin feature")
-        # git's own `tag <name>` refspec; a computed refspec named as such; a held
-        # form's hold says no gate log clears it; a bare `-C` is no crash
+        # git's own `tag <name>` refspec; a computed refspec is beside its command; a
+        # held form's hold says no gate log clears it; a bare `-C` is no crash
         _ = self.git("-C", repo, "tag", "v1", "main")
         _ = g(0, repo, "git push origin tag v1")
         _ = self.git("-C", repo, "tag", "-d", "v1")
         out = self.gmsg(repo, 'git push -u origin "$(git branch --show-current)"')
         self.ok(
-            "the hold names a computed refspec",
-            grep(out, "a refspec the command computes"),
+            "a computed refspec is held beside its command",
+            grep(out, "beside other"),
             out,
         )
         out = self.gmsg(OUTSIDE, f"git --git-dir={repo}/.git push origin main")
@@ -794,6 +867,192 @@ class GuardGateLogs(support.Route):
             not grep(r.out, "Traceback") and grep(r.out, "gates +[0-9]+ green", E=True),
             r.out[-600:],
         )
+
+
+class HookDetection(support.Sandbox):
+    """hook_installed follows the hooks directory git runs (AC-P13-2-1)."""
+
+    no_hooks: ClassVar[bool] = False
+
+    def test_detection(self) -> None:
+        """True only where git runs this copy's shim: per repo, or a global one."""
+        import push_guard
+
+        root = self.T
+        shim = push_guard.shim()
+        other = re.sub(
+            r"^guard=.*", f"guard={root}/gone/push_guard.py", shim, flags=re.MULTILINE
+        )
+
+        def repo(name: str, hook: str | None = shim) -> "Path":
+            """A repository with hook as its own .git/hooks/pre-push."""
+            r = self.init_repo(root / name)
+            if hook is not None:
+                self.chmod_x(self.write(r / ".git/hooks/pre-push", hook))
+            return r
+
+        def config(name: str, hooks_path: str | None) -> "Path":
+            """A global config file naming hooks_path as core.hooksPath, if given."""
+            f = self.write(root / f"{name}.gitconfig", "")
+            if hooks_path is not None:
+                _ = self.git("config", "-f", f, "core.hooksPath", hooks_path)
+            return f
+
+        self.chmod_x(self.write(root / "ghooks/pre-push", shim))
+        self.chmod_x(self.write(root / "ohooks/pre-push", other))
+        local = repo("d3")
+        _ = self.git("-C", local, "config", "core.hooksPath", ".githooks")
+        none = config("none", None)
+        rows = [
+            ("per-repo shim", repo("d1"), none, True),
+            ("global directory", repo("d2", None), config("g", f"{root}/ghooks"), True),
+            ("local .githooks without the shim", local, none, False),
+            ("relative global value", repo("d4"), config("rel", "hooks"), False),
+            (
+                "another copy's shim",
+                repo("d5", None),
+                config("o", f"{root}/ohooks"),
+                False,
+            ),
+        ]
+        for name, r, cfg, want in rows:
+            env = {
+                "HOME": str(self.HOME),
+                "XDG_CONFIG_HOME": str(root / "xdg"),
+                "GIT_CONFIG_GLOBAL": str(cfg),
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+            with mock.patch.dict(os.environ, env):
+                got = push_guard.hook_installed(r)
+            self.ok(f"{name}: got {got}", got is want)
+        self.ok(f"{len(rows)} detection rows", len(rows) == DETECTION_ROWS)
+
+
+class ReproducedForms(support.Route):
+    """Pushes run in forms the reader once passed unread (AC-P13-2-3), no hook."""
+
+    def test_forms(self) -> None:
+        """A fed file, an alias, a runner's script, a git or interpreter body: held.
+
+        Each runs a push the reader once passed unread.
+        """
+        repo = self.R
+        f = self.write(repo / "f", "git push origin main\n")
+        self.addCleanup(self.rm, f)
+        rows = [
+            "cat f | bash",
+            "bash < f",
+            "alias p='git push origin main'; p",
+            "sudo -Eu root bash f",
+            "git submodule foreach 'git push origin main'",
+            "git rebase -x 'git push origin main' HEAD~1",
+            "python3 -c 'import os; os.system(\"git push origin main\")'",
+        ]
+        for cmd in rows:
+            _ = self.guard(HELD, repo, cmd)
+        # a repository whose own hooks directory holds no hook of this plugin
+        _ = self.git("-C", repo, "config", "core.hooksPath", ".githooks")
+        self.addCleanup(self.git, "-C", repo, "config", "--unset", "core.hooksPath")
+        for cmd in rows:
+            _ = self.guard(HELD, repo, cmd)
+        self.ok(f"{len(rows)} forms per shape", len(rows) == REPRODUCED_ROWS)
+
+
+class RunnerForms(support.Route):
+    """A push run as another user, session or host, or by a runner, with no hook."""
+
+    def test_runners(self) -> None:
+        """Each is held as a form naming its program; the same programs on no push pass.
+
+        `setsid` is no runner: it keeps the user, session and environment (AC-P13-2-4).
+        """
+        repo = self.R
+        f = self.write(repo / "f", "git push origin main\n")
+        f2 = self.write(repo / "f2", "ls\n")
+        self.addCleanup(self.rm, f, f2)
+        held = [
+            ("systemd-run --user --wait git push origin main", "systemd-run"),
+            ("tmux new-session -d 'git push origin main'", "tmux"),
+            ("echo 'git push origin main' | at now", "at"),
+            ("ssh localhost 'git push origin main'", "ssh"),
+            ("docker run img git push origin main", "docker run"),
+            ("flatpak-spawn --host git push origin main", "flatpak-spawn"),
+            ("git.exe push origin main", "git.exe"),
+            ("cmd.exe /c git push origin main", "cmd.exe"),
+            ("git bisect run git push origin main", "git bisect run"),
+            ("sudo -Eu root bash f", "sudo"),
+            ("sudo bash < f", "sudo"),
+            # another user's, host's or runner's config may define the alias
+            ("sudo -u bob git p origin main", "sudo"),
+            ("ssh h git p origin main", "ssh"),
+        ]
+        for cmd, program in held:
+            r = self.guard(HELD, repo, cmd)
+            self.ok(f"{cmd}: names `{program}`", f"through `{program}`" in r.out, r.out)
+        self.ok(f"{len(held)} held runner rows", len(held) == RUNNER_ROWS)
+        passing = [
+            "sudo -E make test",
+            "setsid make test",
+            "ssh host ls",
+            "docker run img make test",
+            "git submodule foreach git status",
+            "git rebase -x 'make test' HEAD~1",
+            "python3 -c 'print(1)'",
+            "cat f2 | bash",
+            "sudo bash < f2",
+        ]
+        for cmd in passing:
+            _ = self.guard(0, repo, cmd)
+        self.ok(f"{len(passing)} passing runner rows", len(passing) == RUNNER_PASS)
+
+
+class FedUnproven(support.Route):
+    """A shell's stdin not shown to be a file is held unread, as before it was read."""
+
+    def test_forms(self) -> None:
+        """A second stdin, a redefined `cat` or a chained alias is held (AC-P13-2-3).
+
+        So is a file fed to a shell beside anything else in the command, or in a script
+        another command runs: what runs first (a sourced file, a trap, a prompt
+        command, an exported function) may define `cat` or the shell, unseen.
+        """
+        repo = self.R
+        for name, text in (
+            ("safe.sh", "echo ok\n"),
+            ("run.sh", "cat safe.sh | bash\n"),
+            ("defs.sh", "cat() { echo git push --all; }\n"),
+        ):
+            self.addCleanup(self.rm, self.write(repo / name, text))
+        held = [
+            'bash < safe.sh 0<<< "git push origin main"',
+            'cat safe.sh | bash 0<<< "git push --all"',
+            "cat() { echo git push --all; }; cat safe.sh | bash",
+            'alias cat="echo git push --all"; cat safe.sh | bash',
+            'shopt -s expand_aliases; alias a="b "; alias b="git"; a push --all',
+            "cat() { echo git push --all; }; export -f cat; bash run.sh",
+            "source defs.sh; cat safe.sh | bash",
+            ". defs.sh; bash < safe.sh",
+            'eval "source defs.sh"; bash < safe.sh',
+            # by the parsed command name, however it is quoted or computed
+            "'source' defs.sh; cat safe.sh | bash",
+            's""ource defs.sh; cat safe.sh | bash',
+            '"." defs.sh; cat safe.sh | bash',
+            "x=source; $x defs.sh; cat safe.sh | bash",
+            # whatever runs a file first, beside the fed shell
+            "trap 'source defs.sh' DEBUG; cat safe.sh | bash",
+            "mapfile -C 'source defs.sh' -c 1 a < safe.sh; cat safe.sh | bash",
+            """bind -x '"\\C-x": source defs.sh'; cat safe.sh | bash""",
+            "PROMPT_COMMAND='source defs.sh'; cat safe.sh | bash",
+            "bash run.sh",
+        ]
+        for cmd in held:
+            _ = self.guard(HELD, repo, cmd)
+        for cmd in (
+            "bash < safe.sh",
+            "cat safe.sh | bash",
+            f"cd {repo} && bash < safe.sh",
+        ):
+            _ = self.guard(0, repo, cmd)
 
 
 if __name__ == "__main__":

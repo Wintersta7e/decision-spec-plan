@@ -1,0 +1,19 @@
+#!/bin/sh
+# decision-spec-plan pre-push, written by route_state.py --activate. In a Claude Code shell, while
+# a decision-spec-plan route is active in this repository, it holds a push the route's gates have
+# not passed (push_guard.py --pre-push); a push from a terminal passes. The repository's own
+# pre-push hook, if it had one, is pre-push.dsp-orig and runs after it. To remove: delete this
+# file and rename pre-push.dsp-orig back.
+guard=@GUARD@
+input=$(cat)
+if [ -n "$CLAUDECODE" ]; then
+	if [ -f "$guard" ]; then
+		printf '%s\n' "$input" | python3 "$guard" --pre-push "$@" || exit 1
+	elif ls "$(git rev-parse --git-common-dir)"/dsp-route*.json >/dev/null 2>&1; then
+		echo "[push_guard] a decision-spec-plan route is active here, but its guard $guard is gone (the plugin moved or was removed) — BLOCKED. Re-run route_state.py --activate, or end the route by deleting its marker." >&2
+		exit 1
+	fi
+fi
+orig="$(dirname "$0")/pre-push.dsp-orig"
+[ -x "$orig" ] || exit 0
+if [ -n "$input" ]; then printf '%s\n' "$input"; fi | "$orig" "$@"

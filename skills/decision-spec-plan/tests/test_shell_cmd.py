@@ -28,6 +28,9 @@ import shell_cmd
 BASH = shutil.which("bash") or ""
 # a backslash: the `$'\u…'` cases are built with it, so no `\u` sits in a string literal
 BS = chr(92)
+# the shells fed a file on stdin, and the commands run through an alias, read by hand
+FED_ROWS = 37
+ALIAS_ROWS = 7
 
 # Simple commands whose words bash and shell_cmd must read alike.
 WORDS = [
@@ -245,6 +248,8 @@ class ShellCmdAgainstBash(unittest.TestCase):
 # (text, [(argv, assignment names, the operator before it)] of its commands)
 UNWRAP_CASES: list[tuple[str, list[tuple[list[str], list[str], str | None]]]] = [
     ("env FOO=1 BAR=2 git push", [(["git", "push"], ["FOO", "BAR"], None)]),
+    # a bare `-` is env's -i: the command after it runs
+    ("env - git push o main", [(["git", "push", "o", "main"], [], None)]),
     ("timeout 60 git push origin", [(["git", "push", "origin"], [], None)]),
     ("nice -n 5 nohup git push", [(["git", "push"], [], None)]),
     ("command -v git", [(["command", "-v", "git"], [], None)]),
@@ -296,6 +301,95 @@ class Unwrapping(unittest.TestCase):
             with self.subTest(text):
                 kinds = [kind for kind, _ in shell_cmd.events(text)]
                 assert "opaque" in kinds
+
+    def test_fed_script(self) -> None:
+        """A shell fed a static file on stdin runs it as a script; else it is unread."""
+        rows = [
+            ("bash < f", "f"),
+            ("sh -s < f", "f"),
+            ("bash - < f", "f"),
+            ("cat f | bash", "f"),
+            ("cat f | bash -s", "f"),
+            ("cd d && bash < f", "f"),
+            ("cd d && cat f | bash", "f"),
+            ("cat a b | bash", None),
+            ("bash < $F", None),
+            ("cat f | grep x | bash", None),
+            # only a file the shell is shown to read: one `<` on fd 0, or a pipe from
+            # a `cat` the text leaves alone when the shell has no stdin of its own
+            ("bash 0< f", "f"),
+            # and only for one shell fed a file alone: anything beside it may change
+            # what the shell or `cat` runs first
+            ("bash -s x < f", None),
+            ("bash -x < f", None),
+            ("bash 2< g < f", None),
+            ("bash {v}< g < f", None),
+            ("cat g | bash {v}< f", None),
+            ("cat g | bash < f", None),
+            ("X=1 bash < f", None),
+            ("cd d; bash < f", None),
+            ("trap 'source defs.sh' DEBUG; cat f | bash", None),
+            ("mapfile -C 'source defs.sh' -c 1 a < f; cat f | bash", None),
+            ("""bind -x '"\\C-x": source defs.sh'; cat f | bash""", None),
+            ("PROMPT_COMMAND='source defs.sh'; cat f | bash", None),
+            ("bash < f 0<<< x", None),
+            ("bash < f < g", None),
+            ("bash < f <> g", None),
+            ("cat f | bash 0<<< x", None),
+            ("cat() { :; }; cat f | bash", None),
+            ("alias cat=x; cat f | bash", None),
+            # a `cat` defined, or text run in the shell, by its parsed name
+            ("function 'cat' { :; }; cat f | bash", None),
+            ("eval :; bash < f", None),
+            ("command eval :; cat f | bash", None),
+            ("cat -n f | bash", None),
+            ("cat - | bash", None),
+            ("bash < /dev/stdin", None),
+            ("cat f | { bash; }", None),
+            ("bash -c 'cat f | bash'", None),
+        ]
+        for text, want in rows:
+            with self.subTest(text):
+                found = [
+                    c
+                    for _, c in shell_cmd.events(text)
+                    if isinstance(c, shell_cmd.Opaque)
+                ]
+                assert len(found) == 1
+                script = found[0].script
+                assert (script.text if script else None) == want
+        assert len(rows) == FED_ROWS
+
+    def test_aliases(self) -> None:
+        """A first word the text made an alias runs the alias's words before its own."""
+        rows = [
+            ("alias p='git push origin main'; p", ["git", "push", "origin", "main"]),
+            ("alias p='git push'; p origin main", ["git", "push", "origin", "main"]),
+            ("alias p=ls; 'p'", ["p"]),
+            (f"alias p=ls; {BS}p", ["p"]),
+            ("alias a=x b='git push'; b", ["git", "push"]),
+            ("p; alias p=ls", ["p"]),
+            ("alias p='p -l'; p", ["p", "-l"]),
+        ]
+        for text, want in rows:
+            with self.subTest(text):
+                got = [c.argv for c in commands(text) if c.name != "alias"]
+                assert got == [want]
+        assert len(rows) == ALIAS_ROWS
+
+    def test_alias_unread(self) -> None:
+        """An alias of a command list or a computed value is opaque where it runs."""
+        rows = (
+            "alias p='cd x && git push'; p",
+            'alias p="$X"; p',
+            # bash reads the next word as an alias, or the alias the body names
+            'alias a="b "; alias b=git; a push',
+            "alias a=b; alias b=git; a push",
+        )
+        for text in rows:
+            with self.subTest(text):
+                kinds = [kind for kind, _ in shell_cmd.events(text)]
+                assert kinds[-1] == "opaque"
 
     def test_escape_past_unicode_reads(self) -> None:
         r"""A `\U` escape past the last code point is read, not raised on."""

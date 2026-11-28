@@ -26,25 +26,40 @@ hold `harness=<label>`, except one to `refs/heads/<branch>` other than main — 
 that starts the CI run, which needs only the full gate (a bare name may be a tag on the
 remote).
 
-Every `git push` the command runs is checked — inside `if`/`for`, `( )`, `$( )`, `bash
--c`, `eval` and pass-through wrappers (`env`, `timeout`, …) too — each in the repository
-its `cd`s and `-C`s reach (shell_cmd.py reads the command as bash does: a pipeline's
-`cd` stays in its subshell, a `cd` that fails skips only its `&&` chain), and a git
-alias is read as what it runs. What a push would send must be readable from the command,
-so these are held: a push with no refspec or the matching refspec `:`, git options
-before `push` other than `-C <dir>`, a GIT_* variable set before it, a `pushd`/`popd`, a
-directory the command computes (`cd "$(…)"`, a variable it does not set), a push run
-through `sudo`, `xargs` or the like, a command name or git subcommand the command
-computes (or whose value bash would split or drop), a shell alias (`!…`), an alias after
-a git option other than `-C` or in a command that sets GIT_*, HOME or XDG_CONFIG_HOME or
-names `config` (it may define the alias first), stdin or a computed string fed to a
-shell when the command has `push` as a word or a line running git with push after it,
-and a ref-moving git command (`commit`, `fetch . a:b`, `checkout -B`, …) earlier in the
-command. A script file the command runs (`bash x.sh`, `source x`) is read and checked
-the same way, three files deep; one that cannot be read now (computed, missing) is held
-like a computed string. A held form is held wherever it runs while any route on the
-account is active, since it can point at a route's repository from outside it. A `cd` to
-a fresh `mktemp` directory leaves the push in no route's repository.
+Every `git push` the command runs is found — inside `if`/`for`, `( )`, `$( )`, `bash
+-c`, `eval`, pass-through wrappers (`env`, `timeout`, …), a script file it runs (`bash
+x.sh`, `source x`, three files deep), a file fed to a shell, and a git alias read as
+what it runs — each in the repository its `cd`s and `-C`s reach (shell_cmd.py reads the
+command as bash does: a pipeline's `cd` stays in its subshell, a `cd` that fails skips
+only its `&&` chain). A push is checked only when it is the whole command: one `git push
+…` with static words, perhaps after `cd <path> &&`, with no assignment, wrapper or git
+option before `push`, no `--receive-pack` or `--exec`, and no input redirect; its output
+may go to a file a static word names (`2>&1`, `>f`), never one that decides how git
+checks it (its hooks, config, repository or this guard), and through one pipeline of
+`tail`, `head`, `grep`, `rg`, `wc` or a bare `cat`.
+Any other push in a route's repository is held: what runs before it may change what it
+sends (config, refs, tags, remotes, hooks), and no list of such commands closes. These
+forms may push a route's repository from outside it, so they are held wherever they run
+while any route on the account is active: git options before `push` other than `-C
+<dir>`, a GIT_* variable set before it, a `pushd`/`popd`, a directory the command
+computes (`cd "$(…)"`, a variable it does not set), a push run through `xargs` or the
+like, a push run as another user or session or on another host or container (`sudo`,
+`su`, `runuser`, `systemd-run`, `tmux`, `at`, `ssh`, `docker run`, a `.exe`), through
+`git submodule foreach`, `rebase -x` or `bisect run`, or by an interpreter's `-c`/`-e`
+body, a command name or git subcommand the command computes (or whose value bash would
+split or drop), a shell alias (`!…`), an alias after a git option other than `-C` or in
+a command that sets GIT_*, HOME or XDG_CONFIG_HOME or names `config` (it may define the
+alias first), stdin or a computed string fed to a shell when the command has `push` as
+a word or a line running git with push after it, and a script that cannot be read now
+(computed, missing). A runner's words, each also as a command line, and a file fed to
+it are read as the command is; a file fed to a shell (`bash < f`, `cat f | bash`) and
+an alias the command defines are read. A `cd` to a fresh `mktemp` directory leaves the
+push in no route's repository.
+
+Where git runs no shim (a project's hooks directory, `system`-scope hooks, an install
+the user declined) the reader is the only check: a non-shell program that pushes
+(`python3 rel.py`) is not seen, and forms it cannot read pass. It reads files, never
+runs one.
 
 Why: on 2026-10-07 a lead pushed main twice without a gate and both CI runs went red; CI
 confirms a state already proven green locally, it never discovers one (failure-modes
@@ -55,14 +70,17 @@ probe passed `timeout 60 git push`, `git fetch . lane:main && git push`, `(cd x 
 push` and `git log --grep push`.
 
 Git's own hook: `route_state.py --activate` installs a pre-push hook in the repository
-(the repository's own pre-push hook, if any, is kept as `pre-push.dsp-orig` and runs
-after it; none is written where core.hooksPath is set). It runs `push_guard.py
---pre-push`, which applies the same gate, harness and review checks to the exact refs
-and commits git is about to send — so `--all`, a push with no refspec and a ref the
-command moved first are read as they are, not held. It acts only in a Claude Code shell
-(CLAUDECODE set) while a route's marker is in the repository; a push from a terminal
-passes. While that hook is in place the command guard leaves a push to it and holds only
-what would skip it: `--no-verify`, and a command that names CLAUDECODE or hooks.
+(per repository; where `core.hooksPath` names a user-level directory,
+`route_state.py --install-pre-push` writes the same hook there on the user's answer,
+keeping an existing `pre-push` as `pre-push.dsp-orig` to run after it). It runs
+`push_guard.py --pre-push`, which applies the same gate, harness and review checks to
+the exact refs and commits git is about to send — so `--all` and a push with no refspec
+are read as they are, not held. It acts only in a Claude Code shell (CLAUDECODE set)
+while a route's marker is in the repository; a push from a terminal passes. While that
+hook is in place the command guard leaves a push that is the whole command to it, but
+holds one with `--no-verify`; where it is not, the command guard checks that push's
+refs against the gate logs itself, and holds one with no refspec or the matching
+refspec `:`.
 
 Bypass, only on the user's explicit word: DSP_SKIP_PUSH_GUARD=1 in the command skips
 both checks; DSP_SKIP_REVIEW=1 skips only the review. Both reach the hook as environment
@@ -82,16 +100,19 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import NamedTuple, cast
 
 from shell_cmd import (
+    OUTPUTS,
+    REDIRECTS,
     TEMP,
     Assign,
     Cmd,
     Event,
     GitOptions,
     Opaque,
+    Redirect,
     Word,
     events,
     git_args,
@@ -99,14 +120,13 @@ from shell_cmd import (
     read_script,
     redirects,
     run_script,
+    scan,
     words,
 )
 
 StrPath = str | os.PathLike[str]
 # A shell's variables: None for one set to what the reader cannot compute.
 Env = dict[str, str | None]
-# A `git tag` earlier in the command: its git options and its arguments.
-Tag = tuple[list[str], list[str]]
 # Where a `cd` that failed left the shell, as (dir,).
 Failed = tuple[str | None] | None
 # A shell's directory, its variables, and where a `cd` that failed left it.
@@ -121,9 +141,11 @@ SCRIPT_DEPTH = 3
 PRE_PUSH_FIELDS = 4
 # A line that runs git with a push word after it: a heredoc's text no word holds.
 GIT_PUSH_LINE = re.compile(r"\bgit\b[^\n]*?(?<![\w.$-])push(?![\w(-])")
-# Git commands that move a ref the push may name: read now, the ref is not what the push
-# sends.
-MOVES = {
+# Variables that point git at another config, which may define an alias.
+CONFIG_HOMES = {"HOME", "XDG_CONFIG_HOME"}
+# Frequent git commands, so an alias lookup runs only for a rare name: git runs no alias
+# named like a command of its own.
+COMMON = {
     "commit",
     "merge",
     "rebase",
@@ -141,12 +163,6 @@ MOVES = {
     "replace",
     "filter-branch",
     "bisect",
-}
-# Variables that point git at another config, which may define an alias.
-CONFIG_HOMES = {"HOME", "XDG_CONFIG_HOME"}
-# Frequent git commands, so an alias lookup runs only for a rare name: git runs no alias
-# named like a command of its own.
-COMMON = MOVES | {
     "push",
     "tag",
     "status",
@@ -173,30 +189,13 @@ COMMON = MOVES | {
     "clean",
     "merge-base",
 }
-# `git branch` options that only list.
-BRANCH_LISTS = re.compile(
-    r"-[arlv]+"
-    r"|--(all|remotes|list|verbose|show-current|no-color|no-column|ignore-case|omit-empty)"
-    r"|--(color|column|abbrev|format|sort|contains|no-contains|merged|no-merged|points-at)"
-    r"(=.*)?"
-)
-# `git tag` options that list.
-TAG_LISTS = re.compile(
-    r"-l|--list|-n.*|--(points-at|contains|no-contains|merged|no-merged)(=.*)?"
-)
 # Commands that run their arguments as a command line this guard cannot follow:
 # `op run --`, `direnv exec .`, `nix develop -c`, `uv run` among them.
 OPAQUE = {
-    "sudo",
-    "doas",
-    "su",
-    "runuser",
     "xargs",
     "parallel",
     "watch",
-    "ssh",
     "flock",
-    "chroot",
     "nsenter",
     "unshare",
     "script",
@@ -207,6 +206,39 @@ OPAQUE = {
     "direnv",
     "nix",
     "uv",
+}
+# Programs that run their words, or the file fed to them, as a command as another user,
+# in another session, or on another host or container, where git's hook may not see
+# the route or the environment. `setsid` keeps both: a pass-through wrapper (WRAPPERS).
+# A program given by path is classed by its basename; any `.exe`, `docker`/`podman`
+# with `run`/`exec` and `kubectl exec` as well (_runner_name).
+RUNNERS = frozenset(
+    {
+        "sudo",
+        "doas",
+        "su",
+        "runuser",
+        "run0",
+        "pkexec",
+        "systemd-run",
+        "at",
+        "batch",
+        "tmux",
+        "screen",
+        "ssh",
+        "chroot",
+        "flatpak-spawn",
+        "toolbox",
+        "distrobox",
+    }
+)
+# Interpreters and the option whose value is a program they run (`python3 -c`)
+INTERPRETERS = {
+    "python": "-c",
+    "python3": "-c",
+    "node": "-e",
+    "perl": "-e",
+    "ruby": "-e",
 }
 # Commands that write no file they name: a script named by one is not written before it
 # runs.
@@ -473,6 +505,8 @@ def route_marker(repo: StrPath, session: str) -> str | None:
 
 HOOK_TAG = "# decision-spec-plan pre-push"
 GATE = pathlib.Path(__file__).resolve().with_name("gate.py")
+# the directory of the guard the hook runs, and of the modules it imports
+GUARD_DIR = pathlib.Path(__file__).resolve().parent
 SHIM = """#!/bin/sh
 {tag}, written by route_state.py --activate. In a Claude Code shell, while
 # a decision-spec-plan route is active in this repository, it holds a push the route's \
@@ -519,12 +553,54 @@ def hook_file(repo: StrPath) -> pathlib.Path | None:
 
 
 def hook_installed(repo: StrPath) -> bool:
-    """Return whether this guard's own hook is installed, byte for byte.
+    """Return whether git runs this guard's own hook in repo, byte for byte.
 
-    One written by another copy of the plugin (an upgrade moves its path) may call a
-    guard that is gone.
+    The hooks directory is git's own answer (`rev-parse --git-path hooks`), which
+    follows core.hooksPath at any scope: the repository's hooks, or a user-level
+    directory. One written by another copy of the plugin (an upgrade moves its path) may
+    call a guard that is gone; a git that fails reads as no hook, so the command guard
+    checks the push itself.
     """
-    f = hook_file(repo)
+    return _runs_shim(hooks_dir(repo))
+
+
+def hooks_dir(repo: StrPath) -> pathlib.Path | None:
+    """Return the hooks directory git runs in repo; None where git fails."""
+    hooks = git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+    return pathlib.Path(hooks) if hooks else None
+
+
+def writes_git(repo: str, targets: Sequence[str]) -> bool:
+    """Whether a file a push's redirects write may decide how git checks the push.
+
+    One in the repository's git directory (its hooks, config, marker), in the hooks
+    directory git runs, this guard's own directory, or a config file git reads: the
+    shell truncates it before git starts, and an emptied hook or guard passes every
+    push. A git that fails counts as one.
+    """
+    if not targets:
+        return False
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    hooks = hooks_dir(repo)
+    listed = git(repo, "config", "--list", "--show-origin", "--name-only", "-z")
+    if common is None or hooks is None or listed is None:
+        return True
+    files = {
+        pathlib.Path(repo, o.removeprefix("file:")).resolve()
+        for o in listed.split("\0")[::2]
+        if o.startswith("file:")
+    }
+    dirs = [pathlib.Path(d).resolve() for d in (common, hooks, GUARD_DIR)]
+    for t in targets:
+        f = pathlib.Path(repo, _home(t)).resolve()
+        if f in files or any(f.is_relative_to(d) for d in dirs):
+            return True
+    return False
+
+
+def _runs_shim(hooks: pathlib.Path | None) -> bool:
+    """Whether hooks holds this guard's own pre-push hook, executable, byte for byte."""
+    f = hooks / "pre-push" if hooks else None
     try:
         return bool(f and os.access(f, os.X_OK) and f.read_text() == shim())
     except (OSError, UnicodeDecodeError):
@@ -581,88 +657,6 @@ def cd(state: str | None, target: str | None, made: Collection[str] = ()) -> str
     else:
         path = os.path.normpath(pathlib.Path(state, target))
     return path if _is_dir(path) or _basename(path) in made else MISSING_DIR
-
-
-def _tag_words(args: Sequence[str]) -> tuple[str | None, str | None] | None:
-    """Return (new name, rev) of a `git tag`'s arguments, (None, None) for a listing.
-
-    None for any form other than `[-a|-s] [-m <msg>|-F <file>|-u <key>] <name> [<rev>]`.
-    """
-    name = rev = None
-    skip = False
-    for w in args:
-        if skip:
-            skip = False
-        elif TAG_LISTS.fullmatch(w):
-            return None, None
-        elif w in ("-m", "-F", "-u", "--message", "--file", "--local-user"):
-            skip = True
-        elif w in ("-a", "-s", "--annotate", "--sign"):
-            continue
-        elif w.startswith("-"):
-            return None
-        elif name is None:
-            name = w
-        elif rev is None:
-            rev = w
-        else:
-            return None
-    return name, rev
-
-
-def new_tags(repo: StrPath, tags: Iterable[Tag]) -> dict[str, str | None] | None:
-    """Return {name: commit} of the tags a `git tag` earlier in the command creates.
-
-    Only `git tag [-a|-s] [-m <msg>|-F <file>|-u <key>] <new name> [<rev>]` is read, and
-    a listing passes; any other `git tag` (a move, a delete, clustered flags, git
-    options) is None, which holds the push. Why: `git tag v1 <sha> && git push origin
-    v1` was held because v1 did not exist yet.
-    """
-    out: dict[str, str | None] = {}
-    for opts, args in tags:
-        if opts:
-            return None
-        parsed = _tag_words(args)
-        if parsed is None:
-            return None
-        name, rev = parsed
-        # `git tag` alone lists; a name that exists already or twice is a move or a
-        # refusal
-        if name is None:
-            continue
-        if name in out or commit(repo, f"refs/tags/{name}"):
-            return None
-        out[name] = commit(repo, rev or "HEAD")
-    return out
-
-
-def moves(sub: str, args: Sequence[str]) -> bool:
-    """Return whether `git <sub> <args>` moves a ref."""
-    if sub == "branch":
-        flags = {a for a in args if a.startswith("-")}
-        if flags & {"-d", "-D", "--delete"} and flags <= {
-            "-d",
-            "-D",
-            "--delete",
-            "-q",
-            "--quiet",
-        }:
-            return False  # a deleted branch sends nothing: a push of it fails
-        listing = all(BRANCH_LISTS.fullmatch(a) for a in args if a.startswith("-"))
-        positional = [a for a in args if not a.startswith("-")]
-        return not (listing and (not positional or {"-l", "--list"} & set(args)))
-    if sub == "checkout":
-        return "--" not in args or bool(
-            {"-b", "-B", "--orphan", "--detach"} & set(args)
-        )
-    if sub == "worktree":
-        return args[:1] == ["add"] and bool({"-b", "-B", "--orphan"} & set(args))
-    if sub == "fetch":
-        # a refspec with a destination, or the repository itself as the remote, writes
-        # local refs
-        positional = [a for a in args if not a.startswith("-")]
-        return positional[:1] == ["."] or any(":" in a for a in positional[1:])
-    return sub in MOVES
 
 
 @functools.cache
@@ -732,6 +726,51 @@ def may_push(cmd: Cmd, repo: str | None, *, config_env: bool) -> bool:
         return False
     sub, _, form = unalias(repo, g[1], [], g[0], config_env=config_env)
     return sub in ("push", None) or bool(form)
+
+
+def runner_name(argv: Sequence[str]) -> str | None:
+    """Return how a hold names the runner argv starts with (RUNNERS), or None.
+
+    By the program's basename: `docker run`, `podman exec`, `kubectl exec`, any `.exe`.
+    """
+    name = argv[0].rpartition("/")[2] if argv else ""
+    if name in RUNNERS or name.lower().endswith(".exe"):
+        return name
+    verbs = ("run", "exec") if name in ("docker", "podman") else ("exec",)
+    if name in ("docker", "podman", "kubectl"):
+        verb = next((w for w in argv[1:] if w in verbs), None)
+        return verb and f"{name} {verb}"
+    return None
+
+
+def git_runner(sub: str, args: Sequence[str]) -> str | None:
+    """Return how a hold names a git subcommand that runs a command, or None.
+
+    `submodule foreach`, `rebase -x`/`--exec` (or a prefix git reads as it), `bisect
+    run`.
+    """
+    if sub == "submodule" and "foreach" in args:
+        return "git submodule foreach"
+    if sub == "rebase" and any(
+        _abbreviates(a, "--exec") or re.match(r"-[^-]*x", a) for a in args
+    ):
+        return "git rebase -x"
+    if sub == "bisect" and args[:1] == ["run"]:
+        return "git bisect run"
+    return None
+
+
+def interpreter_body(argv: Sequence[str]) -> str | None:
+    """Return `<program> <flag>` when argv runs an interpreter on a program word.
+
+    INTERPRETERS' flag alone or among short options (`perl -we`); a version suffix
+    (`python3.12`) is read as the interpreter.
+    """
+    name = argv[0].rpartition("/")[2] if argv else ""
+    flag = INTERPRETERS.get(name) or INTERPRETERS.get(re.sub(r"[\d.]+$", "", name))
+    if flag and any(re.fullmatch(rf"-\w*{flag[1]}\w*", w) for w in argv[1:]):
+        return f"{name} {flag}"
+    return None
 
 
 def resolved(word: Word, env: Env) -> Word:
@@ -806,8 +845,22 @@ def skip_names(command: str) -> set[str]:
     cannot follow. Text the shell sets nothing from is no bypass: `grep`,
     `git log --grep`, a commit message, a comment.
     """
+    texts = setting_texts(events(command), r"DSP_SKIP\w*")
+    found = [m[0] for m in re.finditer(r"DSP_SKIP\w*", " ".join(texts))]
+    return {n if n in SKIP_NAMES else "?" for n in found}
+
+
+def setting_texts(found: Iterable[Event], name: str) -> list[str]:
+    """Return the texts of a command's events that may set a variable matching name.
+
+    name is a pattern. The texts are each assignment as NAME=value, every word of a
+    setter builtin (SETTERS) or of `printf -v`, a NAME=value word of a command that
+    passes it on or writes it out (`make`, `env`, `echo … >env.sh`), a word holding
+    `${NAME:=}`, and all the text of what the reader cannot follow. The bypass check
+    and the config check read them alike.
+    """
     texts: list[str] = []
-    for _, c in events(command):
+    for _, c in found:
         if isinstance(c, Cmd):
             argv = c.argv
             texts += [f"{n}={v.text}" for n, v in c.assigns]
@@ -816,13 +869,247 @@ def skip_names(command: str) -> set[str]:
             if c.name in SETTERS or printf_v:
                 texts += argv
             elif c.name not in READ_ONLY or c.name in ("echo", "printf"):
-                texts += [a for a in argv if re.fullmatch(r"DSP_SKIP\w*=\S*", a)]
-            texts += [a for a in argv if re.search(r"\$\{DSP_SKIP\w*:?=", a)]
+                texts += [a for a in argv if re.fullmatch(rf"(?:{name})=\S*", a)]
+            texts += [a for a in argv if re.search(rf"\$\{{(?:{name}):?=", a)]
         elif isinstance(c, Opaque):
             texts += [str(c), *(f"{n}={v.text}" for n, v in c.assigns)]
             texts += [w.text for w in [*c.words, c.script] if w is not None]
-    found = [m[0] for m in re.finditer(r"DSP_SKIP\w*", " ".join(texts))]
-    return {n if n in SKIP_NAMES else "?" for n in found}
+    return texts
+
+
+# The letters of `env`'s and `exec`'s options that take a value, and env's long options
+# as the letter each one is.
+VALUED_LETTERS = {"env": "uCS", "exec": "a"}
+ENV_LONG = {
+    "--ignore-environment": "i",
+    "--unset": "u",
+    "--chdir": "C",
+    "--split-string": "S",
+    "--null": "0",
+    "--debug": "v",
+    "--help": "h",
+    "--version": "V",
+}
+
+
+# The variables that point git at another config, or whose loss makes the pre-push
+# hook let a push through; and one of them where a text may set it: an operand of a
+# setter, NAME=, a nameref's value (`r=HOME`), `-vNAME`, `${NAME:=}` (not `$HOME`).
+UNHOOKING = r"GIT_\w+|HOME|XDG_CONFIG_HOME|CLAUDECODE"
+SETS_UNHOOKING = re.compile(rf"(?:^|[\s=]|^-v|\{{)(?:{UNHOOKING})(?:$|\s|:?=)")
+
+
+def _config_name(name: str) -> bool:
+    """Whether a variable points git at another config: a GIT_* one, HOME, XDG."""
+    return name.startswith("GIT_") or name in CONFIG_HOMES
+
+
+def _env_options(argv: Sequence[str]) -> list[tuple[str, str | None]]:
+    """Return each option an `env` or `exec` word of argv gives before its command.
+
+    As (`<wrapper> -<letter>`, its value), the way getopt reads them: `-iv` is -i and
+    -v, `-uHOME` and `--unset=HOME` carry their value, a unique prefix of one of env's
+    long options is that option, and env's bare `-` is its -i.
+    """
+    out: list[tuple[str, str | None]] = []
+    for i, w in enumerate(argv):
+        name = w.rpartition("/")[2]
+        if name in VALUED_LETTERS:
+            out += _wrapper_options(name, list(argv[i + 1 :]))
+    return out
+
+
+def _short(name: str, t: str) -> str | None:
+    """Return env's long option or bare `-` as its short form; None for an unknown one.
+
+    `--unset=HOME` is `-uHOME`; any other word is returned as it is.
+    """
+    if name != "env" or t == "--" or not t.startswith("-"):
+        return t
+    if t == "-":
+        return "-i"
+    if not t.startswith("--"):
+        return t
+    opt, _, value = t.partition("=")
+    hits = [o for o in ENV_LONG if o.startswith(opt)]
+    return f"-{ENV_LONG[hits[0]]}{value}" if len(hits) == 1 else None
+
+
+def _wrapper_options(name: str, rest: list[str]) -> list[tuple[str, str | None]]:
+    """Return the options wrapper name gives at the head of rest, as _env_options."""
+    valued = VALUED_LETTERS[name]
+    out: list[tuple[str, str | None]] = []
+    while rest:
+        t = _short(name, rest.pop(0))
+        if t is None:
+            break
+        if t.startswith("-") and t != "--" and len(t) > 1:
+            for k, ch in enumerate(t[1:], 2):
+                if ch in valued:
+                    value = t[k:] or (rest.pop(0) if rest else None)
+                    out.append((f"{name} -{ch}", value))
+                    if ch == "S" and value is not None:
+                        # env splits it into its own options and command
+                        rest[:0] = value.split()
+                    break
+                out.append((f"{name} -{ch}", None))
+        elif not (name == "env" and re.match(r"[A-Za-z_]\w*=", t)):
+            break
+    return out
+
+
+def _unhooking_name(name: str) -> bool:
+    """Whether removing the variable name may run git with no hook of this plugin.
+
+    One that points git at a config, CLAUDECODE, or a name the command computes.
+    """
+    return _config_name(name) or name == "CLAUDECODE" or bool(re.search(r"[$`]", name))
+
+
+# A word part the shell globs or brace-expands: the word's value is not its text.
+GLOB = re.compile(r"[*?]|\[.*\]|\{[^}]*(?:,|\.\.)")
+# git push's options naming the program git runs for the remote, before any hook
+PUSH_PROGRAMS = ("--receive-pack", "--exec")
+
+
+def lone_push(command: str, found: Sequence[Event]) -> bool:
+    """Whether the command is one `git push` alone, perhaps after `cd <path> &&`.
+
+    Each a simple command with no wrapper or glob and static words, no assignment but
+    a bypass the user is asked for (`DSP_SKIP_REVIEW=1`), and no other word (a `for`
+    loop, a `{ }` group, `!`); git with no option before `push`, and none naming the
+    program it runs for the remote (`--receive-pack`, `--exec`, or a prefix of one:
+    git takes abbreviations). Its output may go to a file a static word names (`2>&1`,
+    `>f`, `&>f`) and through one pipeline of read-only filters (FILTERS); it reads no
+    input redirect. Only such a push is checked: anything beside it (an editor it
+    runs, git config, a loop variable) may change what it sends or the hooks git runs
+    without naming them.
+    """
+    cmds = [c for _, c in found if isinstance(c, Cmd)]
+    if any(isinstance(c, Opaque) for _, c in found) or not all(
+        not (c.via or c.loose)
+        and all(n in SKIP_NAMES and v.static for n, v in c.assigns)
+        and all(
+            w.static and not any(k == "lit" and GLOB.search(s) for k, s in w.parts)
+            for w in c.words
+        )
+        for c in cmds
+    ):
+        return False
+    lead = 1 if cmds and cmds[0].argv[:1] == ["cd"] else 0
+    match [c.argv for c in cmds[: lead + 1]]:
+        case [["cd", to], argv] if not to.startswith("-") and cmds[1].after == "&&":
+            pass
+        case [argv] if not lead:
+            pass
+        case _:
+            return False
+    if (
+        argv[:2] != ["git", "push"]
+        or not all(c.after in ("|", "|&") and _filter(c) for c in cmds[lead + 1 :])
+        or _top_words(command)
+        != [
+            a for c in cmds for a in [*(f"{n}={v.text}" for n, v in c.assigns), *c.argv]
+        ]
+        or not _output_only(command, cd=bool(lead))
+    ):
+        return False
+    heads = [a.split("=", 1)[0] for a in argv[2:]]
+    return not any(
+        h.startswith("--") and h != "--" and n.startswith(h)
+        for h in heads
+        for n in PUSH_PROGRAMS
+    )
+
+
+# Filters a lone push's output may be piped through: they read only their stdin or
+# the files they name, write only their stdout, and run no program.
+FILTERS = {"tail", "head", "grep", "rg", "cat", "wc"}
+# ripgrep's options that run a program on each file it searches (`-z` as well)
+RG_PROGRAMS = ("--pre", "--search-zip")
+
+
+def _filter(c: Cmd) -> bool:
+    """Whether c is a read-only filter of a push's output, with no assignment."""
+    if c.assigns or c.argv[0] not in FILTERS:
+        return False
+    rest = c.argv[1:]
+    if c.argv[0] == "cat":
+        return not rest
+    return c.argv[0] != "rg" or not any(
+        w.startswith(RG_PROGRAMS) or (re.match(r"-[^-]", w) and "z" in w) for w in rest
+    )
+
+
+def _output_only(command: str, *, cd: bool) -> bool:
+    """Whether each top-level operator joins a lone push's pipeline or sends output.
+
+    `&&` (after a `cd`), `|`, `|&` and a newline; a redirect of output to a descriptor
+    (`2>&1`) or to a file a static word names, with no `$`, backtick or glob. No input
+    redirect (`<`, a here-doc or here-string), `( )`, `;` or `&`, and none on the `cd`
+    (cd): the shell opens its file before the `cd`, where a target is read after it.
+    """
+    tokens = scan(command)[0]
+    for t, target in zip(tokens, [*tokens[1:], None], strict=True):
+        if not isinstance(t, str):
+            continue
+        if isinstance(t, Redirect) and cd:
+            return False
+        cd = cd and t != "&&"
+        if not isinstance(t, Redirect):
+            if t not in ("&&", "|", "|&", "\n"):
+                return False
+            continue
+        if (t.fd is not None and not t.fd.isdigit()) or not isinstance(target, Word):
+            return False
+        text = target.text
+        if t == ">&" and text.isdigit():
+            continue
+        if (
+            t not in (*OUTPUTS, ">&")
+            or text in ("", "-")
+            or not target.static
+            or re.search(r"[$`]", text)
+            or GLOB.search(text)
+        ):
+            return False
+    return True
+
+
+def _top_words(command: str) -> list[str]:
+    """Return the words of the command's top level, but redirect targets."""
+    out: list[str] = []
+    target = False
+    for t in scan(command)[0]:
+        if isinstance(t, str):
+            target = t in REDIRECTS
+        elif not target:
+            out.append(t.text)
+        else:
+            target = False
+    return out
+
+
+def _abbreviates(word: str, *names: str) -> bool:
+    """Whether word is one of the long options names, or a prefix of one, as git reads.
+
+    Git takes an unambiguous prefix of a long option (`--al` for `--all`); one prefix of
+    two names is ambiguous to git, which then refuses the push. A `=value` is ignored.
+    """
+    head = word.split("=", 1)[0]
+    return (
+        head.startswith("--")
+        and head != "--"
+        and any(n.startswith(head) for n in names)
+    )
+
+
+def _unsets_config(words: Sequence[str]) -> bool:
+    """Whether words remove an unhooking variable (`env -u HOME`, `env -u "$N"`)."""
+    return any(
+        o == "env -u" and v is not None and _unhooking_name(v)
+        for o, v in _env_options(words)
+    )
 
 
 @dataclasses.dataclass
@@ -832,8 +1119,6 @@ class Seen:
     git_env: bool = False
     config_env: bool = False
     pushd: bool = False
-    moved: bool = False
-    tags: list[Tag] = dataclasses.field(default_factory=list[Tag])
 
 
 @dataclasses.dataclass
@@ -851,18 +1136,21 @@ class State:
 class Push:
     """A push the command runs: what the check needs of it.
 
-    form is set for a push whose target the command does not let the guard read.
+    form is set for a push whose target the command does not let the guard read; lone,
+    for one that is the whole command (lone_push), the only push the guard checks;
+    writes, the files a lone push's redirects write; dash_c, whether git is given its
+    directory by `-C`.
     """
 
     dir: str | None
     form: str | None = None
     opts: list[str] = dataclasses.field(default_factory=list[str])
     args: list[str] = dataclasses.field(default_factory=list[str])
-    computed: list[str] = dataclasses.field(default_factory=list[str])
     git_env: bool = False
     pushd: bool = False
-    moved: bool = False
-    tags: list[Tag] = dataclasses.field(default_factory=list[Tag])
+    lone: bool = False
+    writes: list[str] = dataclasses.field(default_factory=list[str])
+    dash_c: bool = False
 
 
 def _fresh_state(command: str, decoded: Sequence[str]) -> State:
@@ -890,9 +1178,12 @@ class _Walk:
         self, command: str, cwd: str | None, depth: int, state: State | None
     ) -> None:
         """Read the command, and what its words say about the files it writes."""
-        self.found: list[Event] = events(command)
         decoded = [w.text for w in words(command)]
         self.state: State = state or _fresh_state(command, decoded)
+        text = " ".join([command, *decoded])
+        # a script's text runs after what ran it, which may have redefined `cat` or the
+        # shell (an exported function): only the command itself feeds a shell a file
+        self.found: list[Event] = events(command, pipes=depth == 0)
         self.seen: Seen = self.state.seen
         self.pushing: bool = self.state.pushing
         self.depth: int = depth
@@ -900,11 +1191,16 @@ class _Walk:
         # a GIT_*, HOME or XDG_CONFIG_HOME variable, or `config` anywhere (`git config
         # alias.p push`, `>> .git/config`): an alias read now may not be the one the
         # command runs
-        self.seen.config_env |= "config" in " ".join([command, *decoded])
+        if "config" in text or _unsets_config(decoded) or self._sets_unhooking(decoded):
+            self._config()
         # the names of files a command may write: a redirect target, a script a shell
         # runs, a word of a command that writes none it names is not one (`chmod +x x.sh
         # && ./x.sh` was held); a script so named twice may be written before it runs
         written = [t.text for t, _ in redirects(command)]
+        # only a push that is the whole command is checked: anything beside it may
+        # change what it sends
+        self.lone: bool = depth == 0 and lone_push(command, self.found)
+        self.writes: list[str] = [t for t in written if t != "/dev/null"]
         for _, c in self.found:
             if isinstance(c, Cmd) and c.words and c.name not in READ_ONLY:
                 written += [w.text for w in c.words]
@@ -935,7 +1231,44 @@ class _Walk:
             else:
                 self._command(c)
         self.state.dir = self.stack[0][0]
+        for p in self.pushes:
+            p.lone, p.writes = self.lone, self.writes
         return self.pushes
+
+    def _config(self) -> None:
+        """Record that the command changes git's config or where git reads it."""
+        self.seen.config_env = True
+
+    def _sets_unhooking(self, decoded: Sequence[str]) -> bool:
+        """Whether the command may set an UNHOOKING variable other than by NAME=value.
+
+        A setter builtin (`read HOME`, `printf -v HOME`, a nameref `declare -n r=HOME`),
+        `${HOME:=…}`, or a `for`/`select` loop variable.
+        """
+        texts = setting_texts(self.found, UNHOOKING)
+        loops = [n for k, n in itertools.pairwise(decoded) if k in ("for", "select")]
+        return any(SETS_UNHOOKING.search(t) for t in [*texts, *loops])
+
+    def _child(self, env: Env, pre: Mapping[str, str | None]) -> State:
+        """Return the state of a child process of the shell, with the prefixes pre.
+
+        It gets only exported variables and its prefixes, and what it changes stays in
+        it.
+        """
+        exported, seen = self.state.exported, self.seen
+        git_pre = any(n.startswith("GIT_") for n in pre)
+        return dataclasses.replace(
+            self.state,
+            env={**{k: v for k, v in env.items() if k in exported}, **pre},
+            exported=set(exported) | set(pre),
+            seen=dataclasses.replace(
+                seen,
+                git_env=seen.git_env or git_pre,
+                config_env=seen.config_env
+                or git_pre
+                or any(n in CONFIG_HOMES for n in pre),
+            ),
+        )
 
     def _run(
         self,
@@ -962,25 +1295,9 @@ class _Walk:
             seen.config_env |= config_pre
             inner = dataclasses.replace(self.state, env=env)
         else:
-            # a child shell: it gets only exported variables and its prefixes, and what
-            # it changes stays in it
-            exported = self.state.exported
-            inner = dataclasses.replace(
-                self.state,
-                env={**{k: v for k, v in env.items() if k in exported}, **pre},
-                exported=set(exported) | set(pre),
-                seen=dataclasses.replace(
-                    seen,
-                    tags=list(seen.tags),
-                    git_env=seen.git_env or git_pre,
-                    config_env=seen.config_env or config_pre,
-                ),
-            )
+            inner = self._child(env, pre)
         if text is not None:
             self.pushes.extend(walk(text, here, self.depth + 1, inner))
-            # a tag or ref it moves is the repository's, not the shell's
-            seen.moved |= inner.seen.moved
-            seen.tags[:] = inner.seen.tags
         # a prefix holds while the sourced file runs; a value the file set itself stays
         if sourced:
             for n, (was, old) in before.items():
@@ -1034,6 +1351,7 @@ class _Walk:
             )
         )
         cmd = Cmd(c.assigns, [resolved(w, env) for w in c.words], c.after)
+        cmd.fed = c.fed
         if cmd.words and (assigned or not cmd.words[0].static):
             if self.pushing or names_push(cmd.words, env, here, self.named):
                 self.pushes.append(
@@ -1045,7 +1363,8 @@ class _Walk:
             for name, value in cmd.assigns:
                 env[name] = value.expand(env)
             self.seen.git_env |= any(n.startswith("GIT_") for n, _ in cmd.assigns)
-            self.seen.config_env |= any(n in CONFIG_HOMES for n, _ in cmd.assigns)
+            if any(_config_name(n) for n, _ in cmd.assigns):
+                self._config()
             return
         self._simple(cmd, here, env, failed)
 
@@ -1059,7 +1378,8 @@ class _Walk:
             if exports and VARIABLE.fullmatch(name):
                 self.state.exported.add(name)
             self.seen.git_env |= bool(eq) and name.startswith("GIT_")
-            self.seen.config_env |= bool(eq) and name in CONFIG_HOMES
+            if eq and _config_name(name):
+                self._config()
             if eq and VARIABLE.fullmatch(name):
                 value = w.expand(env)
                 env[name] = value.partition("=")[2] if value is not None else None
@@ -1070,6 +1390,12 @@ class _Walk:
         prefix_config = any(n in CONFIG_HOMES for n, _ in cmd.assigns)
         if cmd.name in DECLARERS:
             self._declare(cmd, env)
+        elif cmd.name == "unset" and any(
+            _unhooking_name(w.text) or not w.static for w in cmd.words[1:]
+        ):
+            # git reads its config from where HOME and GIT_* no longer point, and with
+            # no CLAUDECODE the hook lets the push through
+            self._config()
         # a prefix holds for its own command only (`GIT_PAGER=cat git log; git push`)
         git_env = self.seen.git_env or prefix_git
         config_env = self.seen.config_env or prefix_config or git_env
@@ -1077,6 +1403,10 @@ class _Walk:
             self.seen.pushd = True
         elif cmd.name == "cd":
             self._cd(cmd, here, env, failed)
+        elif program := runner_name(cmd.argv):
+            self._runner(cmd, here, program, elsewhere=True)
+        elif (body := interpreter_body(cmd.argv)) and self.pushing:
+            self.pushes.append(Push(dir=here, form=f"a push run through `{body}`"))
         elif cmd.name in OPAQUE:
             self._through(cmd, here, config_env=config_env)
         elif parsed := git_args(cmd):
@@ -1118,6 +1448,43 @@ class _Walk:
         if aliased or (git_at and re.search(r"\bpush\b", rest[git_at.end() :])):
             self.pushes.append(Push(dir=here, form=f"a push run through `{cmd.name}`"))
 
+    def _runner(
+        self, cmd: Cmd, here: str | None, program: str, *, elsewhere: bool
+    ) -> None:
+        """Record, once, a push a runner (RUNNERS, git_runner) runs.
+
+        When the command names push (pushing), or when the runner's words hold one:
+        walked as a command from every word position, each word also as a command line,
+        and the file fed to it as a script, each in a child of the shell. A runner of
+        another user, session, host or container (elsewhere) gives git a config the
+        guard cannot see, so its child counts as one whose config changed.
+        """
+
+        def child() -> State:
+            """Return the state the runner's command is walked in."""
+            state = self._child(env, pre)
+            state.seen.config_env |= elsewhere
+            return state
+
+        _, env, _ = self.stack[-1]
+        ws = cmd.words[1:]
+        texts = [
+            shlex.join(w.text for w in ws[i:])
+            for i in range(len(ws))
+            if all(w.static for w in ws[i:])
+        ]
+        texts += [w.text for w in ws if w.static and re.search(r"[\s;&|]", w.text)]
+        if cmd.fed and self.depth < SCRIPT_DEPTH:
+            fed = read_script(resolved(cmd.fed, env), here)
+            texts += [fed] if fed else []
+        pre = {n: v.expand(env) for n, v in cmd.assigns}
+        if (
+            self.pushing
+            or names_push([w for w in ws if not w.static], env, here, self.named)
+            or any(walk(t, here, self.depth + 1, child()) for t in texts)
+        ):
+            self.pushes.append(Push(dir=here, form=f"a push run through `{program}`"))
+
     def _git(
         self,
         parsed: tuple[GitOptions, str | None, list[Word]],
@@ -1127,7 +1494,7 @@ class _Walk:
         git_env: bool,
         config_env: bool,
     ) -> None:
-        """Record a git command: a push, a new tag, or a ref it moves."""
+        """Record a push a git command runs, itself or through an alias."""
         opts, sub, args = parsed
         repo = here
         for opt, value in opts:
@@ -1146,17 +1513,14 @@ class _Walk:
                     dir=repo,
                     opts=[o for o, _ in opts if o != "-C"],
                     args=texts,
-                    computed=[w.text for w in args if not w.static],
                     git_env=git_env,
                     pushd=self.seen.pushd,
-                    moved=self.seen.moved,
-                    tags=list(self.seen.tags),
+                    dash_c=any(o == "-C" for o, _ in opts),
                 )
             )
-        elif sub == "tag":
-            self.seen.tags.append(([o for o, _ in opts], texts))
-        elif moves(sub, texts):
-            self.seen.moved = True
+        elif program := git_runner(sub, texts):
+            ws = [literal(t) for t in ["git", *texts]]
+            self._runner(Cmd([], ws), repo, program, elsewhere=False)
 
 
 def walk(
@@ -1215,6 +1579,26 @@ def _held_form(p: Push) -> str | None:
     return form
 
 
+def _unchecked(p: Push) -> str | None:
+    """Return why a push in a route's repository is held unread, if so.
+
+    One beside other commands, and one whose output goes to a file that decides how
+    git checks it (writes_git).
+    """
+    if not p.lone:
+        push = "cd <repo> && git push" if p.dash_c else "git push"
+        return (
+            f"a push beside other commands — run `{push} <remote> <refs>` in a "
+            "command of its own"
+        )
+    if p.dir and writes_git(p.dir, p.writes):
+        return (
+            "a push whose output goes to a file git or this guard reads (its hooks, "
+            "config or repository) — redirect it elsewhere"
+        )
+    return None
+
+
 def _push_specs(rest: list[str]) -> list[str]:
     """Return the refspecs of a push's words after the remote.
 
@@ -1233,13 +1617,10 @@ def _push_specs(rest: list[str]) -> list[str]:
 class Guard:
     """The checks of a command's or a pre-push hook's pushes, and the holds found."""
 
-    def __init__(self, session: str, *, review_skip: bool, command: str = "") -> None:
-        """Start with no holds, for the session's pushes in command."""
+    def __init__(self, session: str, *, review_skip: bool) -> None:
+        """Start with no holds, for the session's pushes."""
         self.session: str = session
         self.review_skip: bool = review_skip
-        # a command that names these may skip git's pre-push hook: the guard reads its
-        # pushes itself
-        self.unhooked: bool = bool(re.search(r"hooks|CLAUDECODE", command))
         self.missing: list[str] = []
         self.no_harness: list[str] = []
         self.unreviewed: list[str] = []
@@ -1308,56 +1689,35 @@ class Guard:
         if self.failures():
             self.blocked = (marker, route.planning, route.rung, route.harness)
 
-    def _unread(
-        self, p: Push, repo: str
-    ) -> tuple[str | None, dict[str, str | None]] | None:
-        """Return why a readable push is held and its new tags; None to leave it to git.
+    def check(self, p: Push) -> None:
+        """Check one push the command runs, and record the holds it meets.
 
-        Git's pre-push hook, where it is installed, reads the refs and commits the push
-        sends.
+        Only a push that is the whole command (lone_push) is checked: by git's pre-push
+        hook where it is installed, unless `--no-verify` skips it, else here by its
+        refspecs. Any other push is held.
         """
-        if not self.unhooked and hook_installed(repo):
+        if p.dir == MISSING_DIR:
+            return
+        form = _held_form(p)
+        # a held form may push a route's repository from anywhere (`--git-dir=`,
+        # `GIT_DIR=`, `pushd`)
+        marker = (route_marker(p.dir, self.session) if p.dir else None) or (
+            active_route() if form else None
+        )
+        if not marker:
+            return
+        form = form or _unchecked(p)
+        if not form and p.dir and hook_installed(p.dir):
             # git reads an unambiguous abbreviation as the option: `--no-veri` is
             # `--no-verify`
             if not any(
                 a.startswith("--no-v") and "--no-verify".startswith(a) for a in p.args
             ):
-                return None
-            return (
+                return
+            form = (
                 "`--no-verify`, which skips the pre-push hook that checks what a push "
                 "sends"
-            ), {}
-        if p.moved:
-            return (
-                "a git command that moves refs earlier in the command — push in a "
-                "command of its own"
-            ), {}
-        tags = new_tags(repo, p.tags)
-        if tags is None:
-            return (
-                "a `git tag` other than creating a new tag earlier in the command — "
-                "push in a command of its own"
-            ), {}
-        return None, tags
-
-    def check(self, p: Push) -> None:
-        """Check one push the command runs, and record the holds it meets."""
-        if p.dir == MISSING_DIR:
-            return
-        form = _held_form(p)
-        marker = route_marker(p.dir, self.session) if p.dir else None
-        # a held form may push a route's repository from anywhere (`--git-dir=`,
-        # `GIT_DIR=`, `pushd`)
-        if not marker and form:
-            marker = active_route()
-        if not marker:
-            return
-        tags: dict[str, str | None] = {}
-        if not form and p.dir:
-            read = self._unread(p, p.dir)
-            if read is None:
-                return
-            form, tags = read
+            )
         route = self.route(marker)
         if route is None:
             return
@@ -1365,46 +1725,53 @@ class Guard:
         if form:
             self.forms.append(form)
         elif p.dir:
-            self.refspecs(p.dir, route, p, tags)
+            self.refspecs(p.dir, route, p)
         if self.failures() > had:
             # the message names the route of the push that failed
             self.blocked = (marker, route.planning, route.rung, route.harness)
 
-    def _positional(
-        self, args: Sequence[str], computed: Collection[str]
-    ) -> list[str] | None:
+    def _positional(self, repo: str, args: Sequence[str]) -> list[str] | None:
         """Return a push's positional words; None to stop, with the hold it met if any.
 
-        A push that sends nothing, or no commit, stops with no hold.
+        A push that sends nothing, or no commit, stops with no hold. A long option is
+        read as git reads it, by any unambiguous prefix (`--al` is `--all`); one that
+        sends tags the command does not name (`--follow-tags`, or `push.followTags` in
+        repo's config) is held.
         """
+        given = _abbreviates
         pos: list[str] = []
         skip = False
+        follow = git(repo, "config", "--bool", "push.followTags") == "true"
         for w in args:
             if skip:
                 skip = False
-            elif w in computed:
-                self.forms.append(
-                    f"`{w}`, a refspec the command computes — name the refs"
-                )
-                return None
-            elif w in ("--dry-run", "-n", "--help", "-h", "--delete", "-d"):
+            elif w in ("-n", "-h", "-d") or given(w, "--dry-run", "--help", "--delete"):
                 return None  # sends nothing, or sends no commit
-            elif w in ("--all", "--mirror", "--tags", "--branches"):
+            elif given(w, "--all", "--mirror", "--tags", "--branches"):
                 self.missing.append(
                     "every ref (--all/--mirror/--tags/--branches) — push explicit refs"
                 )
                 return None
-            elif w in ("-o", "--push-option", "--repo", "--receive-pack", "--exec"):
+            elif given(w, "--follow-tags", "--no-follow-tags"):
+                follow = given(w, "--follow-tags")
+            elif w == "-o" or (
+                "=" not in w
+                and given(w, "--push-option", "--repo", "--receive-pack", "--exec")
+            ):
                 skip = True  # the option's value is the next word
             elif not w.startswith("-"):
                 pos.append(w)
+        if follow:
+            self.forms.append(
+                "`--follow-tags`, which also sends tags the command does not name — "
+                "push the tags by name"
+            )
+            return None
         return pos
 
-    def refspecs(
-        self, repo: str, route: Route, p: Push, tags: dict[str, str | None]
-    ) -> None:
+    def refspecs(self, repo: str, route: Route, p: Push) -> None:
         """Check each commit a readable push sends, by its refspecs."""
-        pos = self._positional(p.args, p.computed)
+        pos = self._positional(repo, p.args)
         if pos is None:
             return
         if not pos[1:]:
@@ -1424,19 +1791,13 @@ class Guard:
                         f"the matching refspec `{spec}` — name the refs"
                     )
                 continue  # `:ref` deletes a remote ref and sends no commit
-            # a new tag made earlier in the command, and whatever the name resolves to
-            # now
-            shas = {
-                s
-                for s in (tags.get(src.removeprefix("refs/tags/")), commit(repo, src))
-                if s
-            }
-            if not shas:
+            sha = commit(repo, src)
+            if not sha:
                 self.missing.append(f"{src} (does not resolve to a commit in {repo})")
+                continue
             to = dst if colon else src
             to = (branch or "") if to == "HEAD" else to
-            for sha in sorted(shas):
-                self.commit_ok(repo, route, remote, Sent(src, sha, to))
+            self.commit_ok(repo, route, remote, Sent(src, sha, to))
 
     def commit_ok(self, repo: str, route: Route, remote: str, sent: Sent) -> None:
         """Record where a commit a push sends fails a check."""
@@ -1476,8 +1837,8 @@ class Guard:
             out.append("""
 No gate log clears this hold: which commits go out, or to where, depends on what the \
 command does
-before the push. Run it as plain `git [-C <dir>] push <remote> <refs>`, in a command \
-of its own.
+before the push. Run it as plain `git push <remote> <refs>` (after `cd <dir> &&` if \
+need be), in a command of its own.
 Bypass only on the user's explicit instruction: prefix the push with \
 DSP_SKIP_PUSH_GUARD=1.""")
         if self.missing:
@@ -1620,9 +1981,7 @@ def _bash_hook() -> int:
         return 2
     guard = None
     try:
-        guard = Guard(
-            session, review_skip=bool(names & {"DSP_SKIP_REVIEW", "?"}), command=command
-        )
+        guard = Guard(session, review_skip=bool(names & {"DSP_SKIP_REVIEW", "?"}))
         cwd = event.get("cwd")
         # every command is read: an alias pushes with no `push` in the text, escapes
         # hide `git`
@@ -1640,7 +1999,7 @@ def _bash_hook() -> int:
             print(
                 f"[push_guard] the guard failed on this command ({type(e).__name__}: "
                 f"{e}) while a decision-spec-plan route is active — BLOCKED. Push with "
-                "plain `git [-C <dir>] push <remote> <refs>` in a command of its own.",
+                "plain `git push <remote> <refs>` in a command of its own.",
                 file=sys.stderr,
             )
             return 2
