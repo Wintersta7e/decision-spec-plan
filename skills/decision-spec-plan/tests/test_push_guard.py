@@ -36,7 +36,7 @@ SHIM = "import os, time\ntime.sleep(float(os.environ.get('SHIM_SLEEP', '0')))\n"
 OUTSIDE = tempfile.gettempdir()  # a cwd in no repository
 DETECTION_ROWS = 5  # the hooks directories hook_installed is asked about
 REPRODUCED_ROWS = 7  # the forms the reader once passed unread, per host shape
-RUNNER_ROWS = 13  # the runner pushes held as a form
+RUNNER_ROWS = 14  # the runner pushes held as a form
 RUNNER_PASS = 9  # the same programs on no push
 
 
@@ -985,6 +985,8 @@ class RunnerForms(support.Route):
             # another user's, host's or runner's config may define the alias
             ("sudo -u bob git p origin main", "sudo"),
             ("ssh h git p origin main", "ssh"),
+            # each submodule's own config may define the alias
+            ("git submodule foreach git p origin main", "git submodule foreach"),
         ]
         for cmd, program in held:
             r = self.guard(HELD, repo, cmd)

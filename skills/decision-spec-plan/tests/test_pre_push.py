@@ -15,7 +15,7 @@ from typing import ClassVar
 from typing_extensions import override
 
 import support
-from support import RS, Result, grep
+from support import RS, Result, grep, snapshot
 
 CLAUDE = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "pp1"}
 # the commands that change git's environment or config before a push
@@ -36,6 +36,8 @@ UNLISTED_ROWS = 12
 GIT_UNLISTED_ROWS = 12
 # the hold of a push that is not the whole command
 BESIDE = "held: a push beside other commands"
+# the configs and hooks directories --install-pre-push refuses before any change
+INSTALL_REFUSED_ROWS = 10
 
 
 def escape_rows(root: Path, ref: str) -> list[str]:
@@ -334,7 +336,10 @@ class PrePushHook(support.Sandbox):
         self.push3(0, "-", "side")
 
     def hooks_path_elsewhere(self) -> None:
-        """A repository whose hooks live elsewhere keeps the command guard alone."""
+        """A repository whose hooks live in the project writes no hook.
+
+        The command guard reads each push.
+        """
         r4 = self.T / "r4"
         _ = self.git("init", "-q", "-b", "main", r4)
         _ = self.git("-C", r4, "config", "core.hooksPath", ".husky")
@@ -344,7 +349,7 @@ class PrePushHook(support.Sandbox):
             "activate with core.hooksPath: no hook written, says so",
             not (r4 / ".git/hooks/pre-push").exists()
             and not (r4 / ".husky/pre-push").exists()
-            and grep(r.out, "core.hooksPath is set"),
+            and grep(r.out, "core.hooksPath points into a repository"),
             r.out,
         )
 
@@ -740,6 +745,224 @@ class WorkTreeHooks(UserHooks):
         claude = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "gs1"}
         r = self.push(g1, claude, cmd=rp)
         self.ok("--receive-pack sends main past git's hook", self.sent(g1), r.out)
+
+
+class InstallPrePush(support.Sandbox):
+    """`route_state.py --install-pre-push` writes the shim into a user hooks directory.
+
+    The directory, uh under T, is the HOME-located global config's core.hooksPath and
+    holds the user's own commit-msg hook (AC-P13-2-5, AC-P13-2-6).
+    """
+
+    no_hooks: ClassVar[bool] = False
+
+    @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Create the hooks directory and its commit-msg, repository r, its origin."""
+        super().setUpClass()
+        import push_guard
+
+        cls.SHIM: str = push_guard.shim()
+        cls.TAG: str = push_guard.HOOK_TAG
+        cls.UH: Path = cls.T / "uh"
+        _ = cls.git("config", "--global", "core.hooksPath", cls.UH)
+        cls.chmod_x(cls.write(cls.UH / "commit-msg", "#!/bin/sh\nexit 0\n"))
+        cls.R: Path = cls.init_repo(cls.T / "r")
+        _ = cls.git("init", "-q", "--bare", cls.T / "r.git")
+        _ = cls.git("-C", cls.R, "remote", "add", "origin", cls.T / "r.git")
+
+    def install(
+        self, env: Mapping[str, str] | None = None, unset: tuple[str, ...] = ()
+    ) -> Result:
+        """`route_state.py --install-pre-push` for r, with env and less unset."""
+        return self.py(
+            RS, self.R / ".plan", "--phase", "1", "--repo", self.R,
+            "--install-pre-push", env=env, unset=unset, merge=True,
+        )  # fmt: skip
+
+    def user_files(self) -> tuple[dict[str, tuple[int, bytes]], str]:
+        """The hooks directory but the pre-push pair, the global config, git's list."""
+        files = {
+            k: v
+            for k, v in snapshot(self.UH, self.HOME / ".gitconfig").items()
+            if not Path(k).name.startswith("pre-push")
+        }
+        return files, self.git("-C", self.R, "config", "--list", "--show-origin")
+
+    def test_install(self) -> None:
+        """Written once, kept when in place, another copy's rewritten, the user's kept.
+
+        The user's own pre-push runs after the shim and decides the push; nothing else
+        in the directory or git's config changes, and --end leaves the hook (AC-5).
+        """
+        f, orig = self.UH / "pre-push", self.UH / "pre-push.dsp-orig"
+        self.rm(f, orig)
+        before = self.user_files()
+        r = self.install()
+        line = f"pre-push hook installed: {f}. To remove: delete {f}."
+        self.ok("the shim is installed", r.code == 0 and r.out == line, r.out)
+        self.ok("the file is the shim", f.read_text() == self.SHIM)
+        mode = oct(f.stat().st_mode & 0o777)
+        self.ok("mode 0755", mode == "0o755", mode)
+        state = snapshot(self.UH)
+        r = self.install()
+        self.ok(
+            "a second run writes nothing",
+            r.code == 0 and r.out == f"pre-push hook already in place: {f}",
+            r.out,
+        )
+        self.ok("the directory is unchanged", snapshot(self.UH) == state)
+        _ = self.write(f, f"#!/bin/sh\n{self.TAG}, written by another copy\nexit 1\n")
+        r = self.install()
+        self.ok("another copy's shim is rewritten", r.out == line, r.out)
+        self.ok("the rewritten file is the shim", f.read_text() == self.SHIM)
+        mine = f"#!/bin/sh\ncat > {self.T}/orig-in\nexit $(cat {self.T}/orig-flag)\n"
+        self.chmod_x(self.write(f, mine))
+        r = self.install()
+        line = (
+            f"pre-push hook installed: {f} (your own pre-push runs after it: "
+            f"pre-push.dsp-orig). To remove: delete {f} and rename pre-push.dsp-orig "
+            "back."
+        )
+        self.ok("the user's pre-push is kept", r.out == line, r.out)
+        self.ok("kept as pre-push.dsp-orig", orig.read_text() == mine)
+        self.ok("the shim is in its place", f.read_text() == self.SHIM)
+        # a push outside a route: the shim passes it to the user's own hook
+        push = ("-C", self.R, "push", "-q", "origin", "main")
+        bare = self.T / "r.git"
+        _ = self.write(self.T / "orig-flag", "1\n")
+        r = self.git(*push, check=False, env=CLAUDE, merge=True)
+        self.ok("the user's hook holds the push", r.code != 0, r.out)
+        held = self.git("-C", bare, "rev-parse", "-q", "--verify", "main", check=False)
+        self.ok("the held push sent nothing", held.code != 0, held.out)
+        _ = self.write(self.T / "orig-flag", "0\n")
+        r = self.git(*push, check=False, env=CLAUDE, merge=True)
+        self.ok("the user's hook passes the push", r.code == 0, r.out)
+        main = self.rev(self.R, "main")
+        self.ok("the push sent main", self.rev(bare, "main") == main)
+        got = (self.T / "orig-in").read_text()
+        self.ok(
+            "the user's hook read git's refs",
+            main in got and "refs/heads/main" in got,
+            got,
+        )
+        # the hook belongs to no route: --end of one leaves it
+        plan = self.R / ".plan"
+        (plan / "lanes").mkdir(parents=True)
+        for flag in ("--activate", "--end"):
+            r = self.py(
+                RS, plan, "--phase", "1", "--repo", self.R, flag, session="ip1",
+                merge=True,
+            )  # fmt: skip
+            self.ok(f"{flag} runs", r.code == 0, r.out)
+        self.ok("--end leaves the shim", f.read_text() == self.SHIM)
+        self.ok("--end leaves the user's hook", orig.read_text() == mine)
+        self.ok("nothing else changed", self.user_files() == before)
+
+    def refused(
+        self,
+        name: str,
+        line: str,
+        *dirs: Path,
+        env: Mapping[str, str] | None = None,
+        unset: tuple[str, ...] = (),
+    ) -> int:
+        """Run with env, less unset: exit 1, line verbatim, dirs, uh and r unchanged."""
+        roots = (self.UH, self.R, *dirs)
+        state = snapshot(*roots)
+        r = self.install(env=env, unset=unset)
+        self.ok(f"{name}: exit 1", r.code == 1, r.out)
+        self.ok(f"{name}: its line", r.out == line, r.out)
+        self.ok(f"{name}: nothing changed", snapshot(*roots) == state)
+        return 1
+
+    def test_refusals(self) -> None:
+        """Each config or directory but a user-level one is refused unchanged (AC-6)."""
+        r, uh, t = self.R, self.UH, self.T
+        nothing = "only a user-level hooks directory is written — nothing changed"
+        rows = 0
+        _ = self.git("config", "--global", "--unset", "core.hooksPath")
+        rows += self.refused(
+            "no core.hooksPath",
+            f"--install-pre-push: core.hooksPath is not set for {r}; --activate "
+            "installs the repository's own pre-push hook",
+        )
+        sys_config = self.write(t / "sys.gitconfig", f"[core]\n\thooksPath = {t}/sh\n")
+        rows += self.refused(
+            "system",
+            "--install-pre-push: core.hooksPath comes from the system config "
+            f"(file:{sys_config}); {nothing}",
+            t / "sh",
+            env={"GIT_CONFIG_SYSTEM": str(sys_config)},
+            unset=("GIT_CONFIG_NOSYSTEM",),
+        )
+        _ = self.git("config", "--global", "core.hooksPath", uh)
+        _ = self.git("-C", r, "config", "core.hooksPath", t / "lh")
+        rows += self.refused(
+            "local",
+            "--install-pre-push: core.hooksPath comes from the local config "
+            f"(file:.git/config); {nothing}",
+            t / "lh",
+        )
+        _ = self.git("-C", r, "config", "--unset", "core.hooksPath")
+        _ = self.git("-C", r, "config", "extensions.worktreeConfig", "true")
+        _ = self.git("-C", r, "config", "--worktree", "core.hooksPath", t / "wh")
+        rows += self.refused(
+            "worktree",
+            "--install-pre-push: core.hooksPath comes from the worktree config "
+            f"(file:.git/config.worktree); {nothing}",
+            t / "wh",
+        )
+        _ = self.git("-C", r, "config", "--worktree", "--unset", "core.hooksPath")
+        _ = self.git("-C", r, "config", "--unset", "extensions.worktreeConfig")
+        command = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": f"{t}/ch",
+        }
+        rows += self.refused(
+            "command",
+            "--install-pre-push: core.hooksPath comes from the command config "
+            f"(command line:); {nothing}",
+            t / "ch",
+            env=command,
+        )
+        tree = "a project's hooks directory is never written — nothing changed"
+        _ = self.git("config", "--global", "core.hooksPath", "rel-hooks")
+        rows += self.refused(
+            "a relative global value",
+            f"--install-pre-push: {r}/rel-hooks is inside a git work tree ({r}); "
+            f"{tree}",
+        )
+        other = self.init_repo(t / "other")
+        _ = self.git("config", "--global", "core.hooksPath", other / "hooks")
+        rows += self.refused(
+            "inside another work tree",
+            f"--install-pre-push: {other}/hooks is inside a git work tree ({other}); "
+            f"{tree}",
+            other,
+        )
+        _ = self.git("config", "--global", "core.hooksPath", uh)
+        f, orig = uh / "pre-push", uh / "pre-push.dsp-orig"
+        self.chmod_x(self.write(f, "#!/bin/sh\nexit 0\n"), self.write(orig, "x\n"))
+        rows += self.refused(
+            "a pre-push beside a pre-push.dsp-orig",
+            f"--install-pre-push: {f} and {orig} both exist — nothing changed",
+        )
+        self.rm(f, orig)
+        rows += self.refused(
+            "git cannot name its hooks directory",
+            f"--install-pre-push: {uh} is inside a git work tree (unreadable); {tree}",
+            env=self.failing_git("--git-path", "fatal: --git-path failed"),
+        )
+        rows += self.refused(
+            "a git that rejects --show-scope",
+            "--install-pre-push: core.hooksPath comes from the unknown config (git "
+            f"config --show-scope failed); {nothing}",
+            env=self.failing_git("--show-scope", "error: unknown option `show-scope'"),
+        )
+        self.ok(f"{rows} refusal rows", rows == INSTALL_REFUSED_ROWS)
 
 
 if __name__ == "__main__":

@@ -125,6 +125,7 @@ class RouteArgs(argparse.Namespace):
     end: bool = False
     next: bool = False
     group_size: int = 5
+    install_pre_push: bool = False
 
 
 def parse_json(text: str | bytes) -> object:
@@ -310,6 +311,16 @@ def parser(description: str | None = None) -> argparse.ArgumentParser:
         default=5,
         help="with --next: the tasks a group takes (default 5; 2 when they run an "
         "end-to-end or GUI suite)",
+    )
+    _ = ap.add_argument(
+        "--install-pre-push",
+        action="store_true",
+        help="write this plugin's pre-push hook into the user-level core.hooksPath "
+        "directory (global config only; a repository's or worktree's hooks directory "
+        "is refused), keeping an existing pre-push as pre-push.dsp-orig, run after "
+        "the guard; no other file there is touched. Run it only on the user's answer. "
+        "To remove: delete <hooks>/pre-push and rename pre-push.dsp-orig back if one "
+        "was kept",
     )
     return ap
 

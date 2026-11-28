@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import secrets
+import shlex
 import sys
 import time
 from collections.abc import Mapping
@@ -15,6 +16,7 @@ from .common import (
     LEDGER_CHECKS,
     MARKER,
     REGISTRY,
+    SCRIPT,
     PreviousRoute,
     RegistryEntry,
     RouteArgs,
@@ -378,7 +380,8 @@ def activate(a: RouteArgs, main: str) -> int:
     print(f"route active: {path}")
     import push_guard  # only --activate needs it: the hook runs on every tool call
 
-    print(push_guard.install_hook(repo))
+    install = [planning, "--phase", a.phase, "--repo", str(repo), "--install-pre-push"]
+    print(push_guard.install_hook(repo, shlex.join(["python3", str(SCRIPT), *install])))
     foreign = _print_guards(marker, a.repo or (prev.repo if prev else None))
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if not session:

@@ -7,14 +7,16 @@ with none, and route settings given without --activate.
 
 import json
 import re
+import shlex
 import subprocess
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import ClassVar, Unpack, cast
 
 import support
-from support import PY, RS, SCRIPTS, ev, jstr
+from support import PY, RS, SCRIPTS, RunOptions, ev, jstr, snapshot
 
 CHECKS = 2  # the version of the decision checks a new ledger entry is bound to
 USAGE = 2  # route_state.py's exit on a usage error
@@ -728,6 +730,245 @@ class OldRoutes(support.Route):
             and support.grep(r.out, f"removed .*{self.MK(self.R).name}"),
             r.out,
         )
+
+
+class InstallFlag(support.Route):
+    """--install-pre-push runs alone; --help says what it writes and how to undo it."""
+
+    activate: ClassVar[bool] = False
+
+    def test_usage(self) -> None:
+        """Beside --activate, --end, --next or a route setting: a usage error."""
+        base = (RS, self.P, "--phase", "1", "--repo", self.R, "--install-pre-push")
+        for flag in ("--activate", "--end", "--next"):
+            r = self.py(*base, flag, merge=True)
+            self.ok(
+                f"{flag} is refused",
+                r.code == USAGE
+                and "--install-pre-push takes no --activate, --end or --next" in r.out,
+                r.out,
+            )
+        r = self.py(*base, "--rung", "S", merge=True)
+        self.ok(
+            "--rung is refused",
+            r.code == USAGE and "take effect only with --activate" in r.out,
+            r.out,
+        )
+        r = self.py(RS, "--help", merge=True)
+        text = " ".join(r.out.split())  # argparse wraps the help
+        self.ok(
+            "--help names it and its removal",
+            "--install-pre-push" in text and "To remove: delete" in text,
+            r.out,
+        )
+
+    def test_activate_prints_the_install(self) -> None:
+        """The printed command, run as printed, installs the hook --activate then finds.
+
+        Global core.hooksPath names a directory holding no shim (AC-P13-2-7).
+        """
+        import push_guard
+
+        uh = self.T / "no-hooks"
+        self.addCleanup(self.rm, uh / "pre-push")
+        ask = "Ask the user, then run: "
+        r = self.activate_route()
+        line = next((x for x in r.out.splitlines() if ask in x), "")
+        head, _, cmd = line.partition(ask)
+        self.ok(
+            "the user-hooks line",
+            head == f"core.hooksPath is {uh} (global config) and holds no pre-push "
+            "hook of this copy of the plugin: push_guard.py reads each push command "
+            "until one is installed. ",
+            r.out,
+        )
+        want = [
+            "python3", str(RS), str(self.P), "--phase", "1", "--repo",
+            str(self.R), "--install-pre-push",
+        ]  # fmt: skip
+        self.ok("its command", cmd == shlex.join(want), cmd)
+        self.ok("nothing written yet", not (uh / "pre-push").exists())
+        r = self.run_(shlex.split(cmd), merge=True)
+        self.ok("the command installs", r.code == 0, r.out)
+        f = uh / "pre-push"
+        self.ok("the shim is in place", f.read_text() == push_guard.shim())
+        r = self.activate_route()
+        guarded = f"pre-push hook in place: {f} (core.hooksPath, global config)"
+        self.ok("--activate finds it", guarded in r.out.splitlines(), r.out)
+
+
+HOOKS_LINE_ROWS = 11  # each core.hooksPath case of --activate's line, and a failing git
+SHADOWED = (
+    "; the repository's own .git/hooks/pre-push is not run while core.hooksPath is set"
+)
+READS = "push_guard.py reads each push command and holds the forms it cannot read"
+
+
+class HooksLine(support.Sandbox):
+    """--activate's line names the hook git runs where core.hooksPath is set.
+
+    One repository per row; gh holds the shim, uh none (AC-P13-2-8).
+    """
+
+    no_hooks: ClassVar[bool] = False
+    rows: int = 0  # the rows run so far
+
+    def row(
+        self,
+        name: str,
+        line: Callable[[Path], str],
+        *dirs: Path,
+        own: bool = False,
+        local: str | None = None,
+        writes: bool = False,
+        **run: Unpack[RunOptions],
+    ) -> int:
+        """Activate a new repository: line(repo) verbatim, dirs unchanged; its exit.
+
+        own: the repository's own .git/hooks/pre-push exists, kept unchanged too.
+        local: the repository's own core.hooksPath, its directory unchanged too.
+        writes: the case writes .git/hooks, which is otherwise unchanged. run:
+        --activate's env and unset.
+        """
+        self.rows += 1
+        repo = self.init_repo(self.T / f"r{self.rows}")
+        (repo / ".plan/lanes").mkdir(parents=True)
+        if own:
+            self.chmod_x(self.write(repo / ".git/hooks/pre-push", "#!/bin/sh\n"))
+        if local is not None:
+            _ = self.git("-C", repo, "config", "core.hooksPath", local)
+            dirs = (*dirs, repo / local)
+        roots = (*dirs, repo / ".git/hooks")
+        state = snapshot(*roots)
+        run["merge"] = True
+        r = self.py(
+            RS, repo / ".plan", "--phase", "1", "--repo", repo, "--activate",
+            session="h1", **run,
+        )  # fmt: skip
+        self.ok(f"{name}: its line", line(repo) in r.out.splitlines(), r.out)
+        if not writes:
+            self.ok(f"{name}: nothing written", snapshot(*roots) == state)
+        return r.code
+
+    def glob(self, value: Path | None) -> None:
+        """Set git's global core.hooksPath to value, or unset it."""
+        if value is None:
+            _ = self.git("config", "--global", "--unset", "core.hooksPath", check=False)
+        else:
+            _ = self.git("config", "--global", "core.hooksPath", value)
+
+    def test_cases(self) -> None:
+        """Each case's line verbatim, the shadowed-hook suffix too, the unset exit."""
+        import push_guard
+
+        t = self.T
+        gh, uh, sh, ch = t / "gh", t / "uh", t / "sh", t / "ch"
+        self.chmod_x(self.write(gh / "pre-push", push_guard.shim()))
+        uh.mkdir()
+        other = self.init_repo(t / "other")
+
+        def cmd(r: Path) -> str:
+            """The install command the user-hooks line names for r."""
+            return shlex.join([
+                "python3", str(RS), str(r / ".plan"), "--phase", "1",
+                "--repo", str(r), "--install-pre-push",
+            ])  # fmt: skip
+
+        def inside(hooks: str) -> str:
+            """The project-hooks line for hooks."""
+            return (
+                f"core.hooksPath points into a repository ({hooks}): no pre-push hook "
+                f"written, so git does not check this route's pushes — {READS}"
+            )
+
+        guarded = (
+            f"pre-push hook in place: {gh}/pre-push (core.hooksPath, global config)"
+        )
+        user = (
+            f"core.hooksPath is {uh} (global config) and holds no pre-push hook of "
+            "this copy of the plugin: push_guard.py reads each push command until one "
+            "is installed"
+        )
+        codes: list[int] = []
+        self.glob(gh)
+        codes.append(self.row("guarded", lambda _: guarded, gh))
+        codes.append(
+            self.row("guarded, own", lambda _: guarded + SHADOWED, gh, own=True)
+        )
+        self.glob(uh)
+        codes.append(
+            self.row("user", lambda r: f"{user}. Ask the user, then run: {cmd(r)}", uh)
+        )
+        codes.append(
+            self.row(
+                "user, own",
+                lambda r: f"{user}{SHADOWED}. Ask the user, then run: {cmd(r)}",
+                uh,
+                own=True,
+            )
+        )
+        self.glob(other / "hooks")
+        codes.append(
+            self.row(
+                "inside another work tree", lambda _: inside(f"{other}/hooks"), other
+            )
+        )
+        self.glob(None)
+        codes.append(self.row("local", lambda r: inside(f"{r}/.husky"), local=".husky"))
+        codes.append(
+            self.row(
+                "local, own",
+                lambda r: inside(f"{r}/.husky") + SHADOWED,
+                local=".husky",
+                own=True,
+            )
+        )
+        sys_config = self.write(t / "sys.gitconfig", f"[core]\n\thooksPath = {sh}\n")
+        codes.append(
+            self.row(
+                "system",
+                lambda _: (
+                    f"core.hooksPath is set in the system config ({sh}): no "
+                    f"pre-push hook written; {READS}"
+                ),
+                sh,
+                env={"GIT_CONFIG_SYSTEM": str(sys_config)},
+                unset=("GIT_CONFIG_NOSYSTEM",),
+            )
+        )
+        command = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": str(ch),
+        }
+        codes.append(
+            self.row(
+                "command",
+                lambda _: (
+                    f"core.hooksPath is set in the command config ({ch}): no "
+                    f"pre-push hook written; {READS}"
+                ),
+                ch,
+                env=command,
+            )
+        )
+        codes.append(
+            self.row(
+                "a git that cannot say where its hooks are",
+                lambda _: (
+                    "no pre-push hook installed: git cannot say where its hooks are; "
+                    "push_guard.py reads each push command instead"
+                ),
+                env=self.failing_git("--show-scope", "error: unknown option"),
+            )
+        )
+        unset = self.row(
+            "no core.hooksPath",
+            lambda r: f"pre-push hook installed: {r}/.git/hooks/pre-push",
+            writes=True,
+        )
+        self.ok("every exit is the unset case's", set(codes) == {unset}, str(codes))
+        self.ok(f"{self.rows} rows", self.rows == HOOKS_LINE_ROWS)
 
 
 if __name__ == "__main__":

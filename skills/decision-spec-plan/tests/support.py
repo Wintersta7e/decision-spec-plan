@@ -17,6 +17,7 @@ import os
 import re
 import resource
 import selectors
+import shlex
 import shutil
 import signal
 import socket
@@ -207,6 +208,15 @@ def grep_file(path: StrPath, pattern: str, **flags: Unpack[GrepFlags]) -> bool:
     return grep(text.removesuffix("\n"), pattern, **flags)
 
 
+def snapshot(*roots: Path) -> dict[str, tuple[int, bytes]]:
+    """Every path under roots, the roots too, with its mode and a file's bytes."""
+    out: dict[str, tuple[int, bytes]] = {}
+    for root in roots:
+        for p in [root, *sorted(root.rglob("*"))] if root.exists() else []:
+            out[str(p)] = (p.lstat().st_mode, p.read_bytes() if p.is_file() else b"")
+    return out
+
+
 class Result:
     """A finished command: code, and out as `$( … )` captures it.
 
@@ -287,8 +297,8 @@ class Sandbox(unittest.TestCase):
     """A throwaway directory T with HOME under it.
 
     With `no_hooks`, git's global core.hooksPath names a directory with no hooks:
-    --activate then installs no pre-push hook, and the command guard's own checks are
-    what the tests see.
+    --activate then prints the command that would install one there and writes nothing,
+    and the command guard's own checks are what the tests see.
     """
 
     no_hooks: ClassVar[bool] = True
@@ -473,6 +483,19 @@ class Sandbox(unittest.TestCase):
         refreshes the index entry and rewrites the index when it may take the lock.
         """
         Sandbox.touch(path, -3600)
+
+    @classmethod
+    def failing_git(cls, flag: str, error: str) -> dict[str, str]:
+        """The env whose PATH runs a git failing with error on flag, real otherwise."""
+        real = shutil.which("git", path=cls.env["PATH"])
+        d = cls.T / f"git{flag}"
+        body = (
+            f'#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = {flag} ]; then\n'
+            f"    echo {shlex.quote(error)} >&2; exit 129\n  fi\ndone\n"
+            f'exec {real} "$@"\n'
+        )
+        cls.chmod_x(cls.write(d / "git", body))
+        return {"PATH": f"{d}:{cls.env['PATH']}"}
 
     @classmethod
     def git_shim(

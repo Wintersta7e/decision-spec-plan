@@ -23,6 +23,7 @@ Usage:
     route_state.py <planning-dir> --phase P [--repo DIR] [--main BRANCH]
         [--sections 38-48 | 38-] [--spec-dir DIR] [--all]
         [--activate [--rung S|M|L] [--ci-harness LABEL] [--sins on|off]]
+    route_state.py <planning-dir> --phase P [--repo DIR] --install-pre-push
     route_state.py <planning-dir> --phase P --repo DIR --next [--group-size N]
     route_state.py <planning-dir> --phase P --repo DIR --end
     route_state.py --budget LABEL --estimate M [--groups N --tasks T] [--phase P]
@@ -53,6 +54,9 @@ the hooks read (Claude Code changed its format), it prints a line naming the che
 are off: each lets every call through on a shape it cannot find. `--ci-harness <label>`
 names a suite CI runs that the local full gate does not; push_guard.py then also wants,
 per pushed commit, a gate log whose first 20 lines hold `harness=<label>` (F90).
+
+--install-pre-push writes this plugin's pre-push hook into a user-level `core.hooksPath`
+directory, on the user's answer; it prints no report.
 
 --next prints, for each lane of the plan index (at rung S with no index, of the one
 plan) that can take a task group now, the Agent call to send as it stands: its name
@@ -140,10 +144,38 @@ and PreToolUse matcher `AskUserQuestion`. They record the session's events under
 `~/.claude/dsp-routes/events/` (README, Monitor tracking). Those seven print nothing.
 """
 
+import argparse
 import sys
+from pathlib import Path
 
 # loaded on every path, the hook's too
 from dsp_route.common import RouteArgs, default_branch, parser
+
+
+def install_pre_push(a: RouteArgs) -> int:
+    """Write the pre-push hook into the user-level hooks directory; the exit status.
+
+    Its line goes to stdout, a refusal's to stderr.
+    """
+    import push_guard  # only this mode needs it: the hook runs on every tool call
+
+    code, line = push_guard.install_user_hook(a.repo or Path.cwd())
+    print(line, file=sys.stderr if code else sys.stdout)
+    return code
+
+
+def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
+    """Exit 2 through ap on modes, or route settings, given where they do not apply."""
+    if a.install_pre_push and (a.activate or a.end or a.next):
+        ap.error("--install-pre-push takes no --activate, --end or --next")
+    if a.next and (a.activate or a.end):
+        ap.error("--next takes no --activate or --end")
+    flags = {"--rung": a.rung, "--sins": a.sins, "--ci-harness": a.ci_harness}
+    if not a.next and (given := [f for f, v in flags.items() if v]) and not a.activate:
+        # dropped in silence, a lead believed the route had them (live)
+        ap.error(f"{', '.join(given)} take effect only with --activate")
+    if a.end and a.activate:
+        ap.error("--end takes no --activate")
 
 
 def main() -> int:
@@ -168,20 +200,13 @@ def main() -> int:
 
     ap = parser(__doc__)
     a = ap.parse_args(namespace=RouteArgs())
-    flags = {"--rung": a.rung, "--sins": a.sins, "--ci-harness": a.ci_harness}
+    usage_errors(ap, a)
     if a.next:
-        if a.activate or a.end:
-            ap.error("--next takes no --activate or --end")
         from dsp_route.next_groups import next_groups
 
         return next_groups(a)
-    if (given := [f for f, v in flags.items() if v]) and not a.activate:
-        # dropped in silence, a lead believed the route had them (live)
-        ap.error(f"{', '.join(given)} take effect only with --activate")
-    if a.end:
-        if a.activate:
-            ap.error("--end takes no --activate")
-        return end(a)
+    if a.install_pre_push or a.end:
+        return install_pre_push(a) if a.install_pre_push else end(a)
     code = report(a)
     if code == 0 and a.activate:
         code = activate(a, a.main or (default_branch(a.repo) if a.repo else "main"))
