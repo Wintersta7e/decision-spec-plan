@@ -1724,3 +1724,17 @@ def report(a: RouteArgs, *, fresh: bool = True, extra: Iterable[str] = ()) -> in
         return 2
     print(render(state, show_all=a.all))
     return 0
+
+
+def rulings_line(marker: Mapping[str, object]) -> list[str]:
+    """Return the report's `gate rulings` line: each ruling in force, if any."""
+    if "gate_rulings" not in marker:
+        return []
+    import push_guard  # only a route with rulings needs it: the hook runs on every call
+
+    rs = push_guard.rulings(marker)
+    if rs is None:
+        return [
+            "gate rulings: the marker's gate_rulings cannot be read — re-run --activate"
+        ]
+    return [f"gate rulings: {push_guard.ruling_items(rs)}"] if rs else []

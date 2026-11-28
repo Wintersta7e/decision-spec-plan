@@ -8,6 +8,7 @@ files. usage_report.py prices them.
 """
 
 import datetime as dt
+import glob
 import json
 import os
 import pathlib
@@ -588,6 +589,48 @@ def _replies(
                 stamp,
                 not is_return(_blocks_text(prompt)) and names_figure(said, estimate),
             )
+
+
+REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def user_words(session: str) -> list[tuple[str, str]]:
+    """Return (text, timestamp) of each of the user's own words in the current turn.
+
+    The turn: the records after the lead's newest `end_turn`. A source is a prompt the
+    user typed (`<system-reminder>` spans removed; an agent's return is none) or a value
+    of an AskUserQuestion answer map. Why: the questions and their options, the lead's
+    own text, hook output and agent returns are words the user never said, and a quote
+    found there would record a ruling they never gave. No words without a UUID-shaped
+    session id that names exactly one transcript: an id such as `*` would read every
+    session's words.
+    """
+    words: list[tuple[str, str]] = []
+    if not SESSION_ID.fullmatch(session):
+        return words
+    paths = list(PROJECTS.glob(f"*/{glob.escape(session)}.jsonl"))
+    for path in paths if len(paths) == 1 else ():
+        for r in read_records(path):
+            message = as_dict(r.get("message")) or {}
+            if r.get("type") == "assistant":
+                if message.get("stop_reason") == "end_turn":
+                    words = []
+                continue
+            if not human(r):
+                continue
+            stamp = _text(r.get("timestamp")) or ""
+            result = as_dict(r.get("toolUseResult"))
+            if result is not None:
+                answers = as_dict(result.get("answers")) or {}
+                words += [(v, stamp) for v in answers.values() if isinstance(v, str)]
+                continue
+            attachment = as_dict(r.get("attachment")) or {}
+            prompt = attachment.get("prompt") or message.get("content")
+            text = REMINDER.sub("", _blocks_text(prompt))
+            if not is_return(text):
+                words.append((text, stamp))
+    return words
 
 
 def turn_answer(

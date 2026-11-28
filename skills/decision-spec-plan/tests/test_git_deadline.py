@@ -433,6 +433,7 @@ SAFETY: dict[str, str] = {
     "review_hold": "a review comment posts with its document unchecked (F104)",
     "unrecorded_review": "a review posts with no document behind it (F104)",
     "gate_log_edit": "a hand-written gate log passes as the gate's (F97)",
+    "marker_write": "an agent activates, ends or rules on the route unasked",
 }
 # Each check it runs through `checked(`: a deadline passes the call, as any failure.
 DISCIPLINE: dict[str, str] = {

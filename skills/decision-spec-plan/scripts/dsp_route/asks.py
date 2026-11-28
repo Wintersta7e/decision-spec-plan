@@ -21,7 +21,14 @@ import re
 import time
 from collections.abc import Mapping
 
-from .common import REGISTRY, RegistryEntry, as_dict, is_return, parse_json
+from .common import (
+    REGISTRY,
+    RegistryEntry,
+    as_dict,
+    is_return,
+    parse_json,
+    route_args,
+)
 
 LISTED = re.compile(r"^\W*Msg(\d+)\b", re.MULTILINE)
 SHOWN = 300  # characters of a message a hold quotes
@@ -103,7 +110,31 @@ def record_ask(
         "is an ask, all of it — users came back with 'I asked you to fix all of the "
         "issues' (F105). Use exactly this number; never write a `Msg` line for "
         "anything but a user message the hook numbered — an AskUserQuestion answer is "
-        "a `U<n>` line."
+        "a `U<n>` line." + _rulings_tell(entry)
+    )
+
+
+def _rulings_tell(entry: RegistryEntry) -> str:
+    """Return the tell a user message gets while the route has gate rulings in force.
+
+    One space and the tell, or "" without a ruling in force: the message may withdraw
+    one, and only the lead's `--gate-unrule` drops it.
+    """
+    try:
+        marker = as_dict(parse_json(pathlib.Path(entry["marker"]).read_text())) or {}
+        a = route_args(marker)
+    except (OSError, ValueError, KeyError):
+        return ""
+    if "gate_rulings" not in marker:
+        return ""
+    import push_guard  # only a route with rulings needs it: the hook runs on every call
+
+    if not (rs := push_guard.rulings(marker)):
+        return ""
+    return (
+        f" Gate rulings in force: {push_guard.ruling_items(rs)}. If this message "
+        f"withdraws or changes one, run `route_state.py {a.planning_dir} --phase "
+        f"{a.phase} --activate --gate-unrule GR<n>` before acting on it (execution.md)."
     )
 
 

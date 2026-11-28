@@ -125,6 +125,9 @@ class RouteArgs(argparse.Namespace):
     rung: Literal["S", "M", "L"] | None = None
     sins: Literal["on", "off"] | None = None
     ci_harness: str | None = None
+    gate_rule: str | None = None
+    quote: str | None = None
+    gate_unrule: str | None = None
     activate: bool = False
     end: bool = False
     next: bool = False
@@ -317,6 +320,26 @@ def parser(description: str | None = None) -> argparse.ArgumentParser:
         "(another database, container tests); push_guard.py then also requires a gate "
         "log with `harness=<LABEL>` for each pushed commit. Kept across "
         "re-activations; `none` clears it",
+    )
+    _ = ap.add_argument(
+        "--gate-rule",
+        metavar="KIND[:ARG]",
+        help="with --activate and --quote: record the user's ruling on a check — "
+        "skip:<check> (the plans leave it out), final:<check> (it runs once, as "
+        "gate.py --harness <check>, before a push to main) or ungated[:<branch-glob>] "
+        "(CI is that branch's gate; never main or the default branch). Kept until "
+        "--end",
+    )
+    _ = ap.add_argument(
+        "--quote",
+        metavar="WORDS",
+        help="with --gate-rule, --review off or --sins off: the user's words, verbatim "
+        "from a prompt they typed or the answer they selected in this turn",
+    )
+    _ = ap.add_argument(
+        "--gate-unrule",
+        metavar="GR<n>",
+        help="with --activate: drop the gate ruling GR<n> the user withdrew",
     )
     _ = ap.add_argument(
         "--activate",

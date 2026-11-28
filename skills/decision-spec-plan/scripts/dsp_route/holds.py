@@ -13,7 +13,10 @@ import re
 import statistics
 from collections.abc import Iterable, Mapping
 
+import shell_cmd
+
 from .common import (
+    EDITS,
     EXEC,
     HUNT,
     LEDGER_CHECKS,
@@ -47,6 +50,144 @@ from .transcript import (
 def _tool_input(event: Mapping[str, object]) -> dict[str, object]:
     """Return a hook event's tool input, {} without one."""
     return as_dict(event.get("tool_input")) or {}
+
+
+PYTHON = re.compile(r"python[0-9.]*")
+ROUTE_STATE = re.compile(r"(?<!\w)route_state(?!\w)")
+MARKER_NAME = re.compile(r"dsp-route.*\.json", re.IGNORECASE)
+# route_state.py's modes that write the route's marker
+MARKER_MODES = (
+    "--activate",
+    "--end",
+    "--gate-rule",
+    "--gate-unrule",
+    "--install-pre-push",
+)
+
+
+def _base(path: str) -> str:
+    """Return a path's last component, either separator."""
+    return path.replace("\\", "/").rpartition("/")[2]
+
+
+def _writes_marker(args: list[str]) -> bool:
+    """Return whether route_state.py's words name a mode that writes the marker.
+
+    Any prefix argparse could expand counts: one it finds ambiguous fails the call.
+    """
+    return any(
+        len(name) > 2  # noqa: PLR2004 - longer than the `--` every flag starts with
+        and name.startswith("--")
+        and any(mode.startswith(name) for mode in MARKER_MODES)
+        for name in (w.partition("=")[0] for w in args)
+    )
+
+
+def _short(w: str) -> tuple[bool, bool]:
+    """Return whether Python's short options run a program string, and take a word.
+
+    `-c` or `-m` runs a string or a module; `-W` or `-X` last in the word takes the
+    next word as its value.
+    """
+    for end, ch in enumerate(w[1:], 2):
+        if ch in "cm":
+            return True, False
+        if ch in "WX":
+            return False, end == len(w)
+    return False, False
+
+
+def _runs_unread(args: list[str]) -> bool:
+    """Return whether a Python interpreter's words run a program no file holds.
+
+    `-c`, `-m`, `-` or no script word at all: a string, a module or stdin.
+    """
+    words = iter(args)
+    for w in words:
+        if w == "-":
+            return True
+        if w == "--":
+            return next(words, None) is None
+        if not w.startswith("-"):
+            return False
+        runs, valued = (
+            (False, w == "--check-hash-based-pycs") if w[1] == "-" else _short(w)
+        )
+        if runs:
+            return True
+        if valued:
+            _ = next(words, None)
+    return True
+
+
+def _marker_file(path: str) -> bool:
+    """Return whether an edit of path writes a marker: its name, or its target's.
+
+    Either matches `dsp-route*.json` in any case (a case-folding mount opens the
+    marker by any); a path whose symlinks cannot be followed (a loop) counts.
+    """
+    if MARKER_NAME.fullmatch(_base(path)):
+        return True
+    p = pathlib.Path(path)
+    try:
+        try:
+            target = p.resolve(strict=True)
+        except FileNotFoundError:
+            target = p.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return MARKER_NAME.fullmatch(target.name) is not None
+
+
+def _bash_writes_marker(command: str) -> bool:
+    """Return whether a Bash command would write the route's marker (marker_write)."""
+    cmds = [c for _, c in shell_cmd.events(command) if isinstance(c, shell_cmd.Cmd)]
+    texts = [
+        command,
+        *(
+            t
+            for c in cmds
+            for t in (*c.argv, *(w.text for _, w in c.redirects), c.fed_text or "")
+        ),
+    ]
+    named = any(ROUTE_STATE.search(t) for t in texts)
+    for c in cmds:
+        argv = c.argv
+        bases = [_base(w) for w in (*argv, *(w.text for _, w in c.redirects))]
+        if any(MARKER_NAME.fullmatch(b) for b in bases):
+            return True
+        if "route_state.py" in bases and _writes_marker(
+            argv[bases.index("route_state.py") + 1 :]
+        ):
+            return True
+        python = next((i for i, b in enumerate(bases) if PYTHON.fullmatch(b)), None)
+        if named and python is not None and _runs_unread(argv[python + 1 :]):
+            return True
+    return False
+
+
+def marker_write(event: Mapping[str, object]) -> bool:
+    """Return whether a call would write the route's marker (an agent's is refused).
+
+    An edit tool's file, or the file its symlinks reach, named `dsp-route*.json` in
+    any case. A Bash call where, in any simple command the shell reader finds
+    (wrappers and `bash -c` bodies included), a word or a redirect target is such a
+    file (reading one needs no Bash: the Read tool reads it); the words after the
+    first whose base name is route_state.py name a marker-writing mode by any
+    abbreviation; or a Python interpreter runs a string, module or stdin in a command
+    that names route_state. A part the reader cannot read is the outward check's
+    unknown, held there. Not seen: a renamed copy of the script; a program, or a `-c`
+    body, that builds the script's or the marker's name, or writes the marker itself;
+    a hard link made earlier under another name. The check catches an agent's
+    mistake; it is not a sandbox.
+    """
+    tool_input = _tool_input(event)
+    if event.get("tool_name") in EDITS:
+        path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
+        return _marker_file(str(path))
+    if event.get("tool_name") != "Bash":
+        return False
+    return _bash_writes_marker(str(tool_input.get("command") or ""))
 
 
 def dead_recipient(event: Mapping[str, object], entry: RegistryEntry) -> str | None:

@@ -162,7 +162,8 @@ phase boundary.›
 
 ‹ADAPT: the exact gate commands, chained with `&&`. The baseline counts with their SHA. Where the
 project's own rules (its CLAUDE.md, AGENTS.md, contributing guide) say a suite runs locally or on
-the pipeline, quote the line.› **Never pipe a gate through `tail`/`head`** — the pipeline returns
+the pipeline, quote the line. Quote beside it every gate ruling the route records (`GR<n>`, printed
+by the hook): for this route it wins.› **Never pipe a gate through `tail`/`head`** — the pipeline returns
 the pipe's exit status and a red gate reads green. **Compare failing-test identity, not count.**
 
 **Your plan opens its gates with a table** — `plan_lint.py` fails a plan without it:

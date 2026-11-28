@@ -239,6 +239,19 @@ directory (their own `pre-push` is kept and runs after it). Where `core.hooksPat
 repository or comes from system or command-line config, no hook is written and the Bash guard
 checks the push's refs against the gate logs itself: a push with no refspec, `--all` or the
 matching refspec `:` is held there, since what it would send cannot be read from it.
+
+**The user's rulings on checks are route facts.** Record one in the turn the user gives it, quoting
+their words — a prompt they typed or the answer they selected; a question or an option you wrote is
+refused:
+`route_state.py <planning-dir> --phase <P> --activate --gate-rule <kind> --quote '<their words>'`,
+kind `skip:<check>` (the plans leave it out), `final:<check>` (it runs once, through
+`gate.py --harness <check>`, on the head pushed to main, which needs that log) or
+`ungated[:<branch-glob>]` ("CI is the gate": a push to such a branch needs no gate log; never main
+or the default branch). `--gate-unrule GR<n>` drops one the user withdraws. They last until `--end`,
+win over the project's own rules for the route, the hook prints them each turn, and every plan and
+push ask names them. **Why:** one ruling was given again in the next session of the same work, and
+twelve bypasses went to one standing permission (`failure-modes` F‹rulings›).
+
 **Every gate run — yours included — goes through `gate.py`**, its log read by its last `exit=` line and a grep
 for failing tests, never piped through `tail` or `head` (`failure-modes` F31): one lead piped 22
 gates through `tail`, and one hid the lint error of a red commit. A gate log is never edited — a
