@@ -31,13 +31,15 @@ the repository is `--repo`'s, else the one the lead's route was activated for
 none of their 28 and 118. A worktree removed from inside the checkout still counts; one
 removed from beside it does not, as nothing it recorded tells it from another clone
 named alike.
-`--groups` adds a line per Stage 5 task group (`exec-*`, not an integrator
-`exec-wave*`): its context at its first edit, its peak, its `git commit` calls, the
-context each commit added, minutes and units; then the medians, and how many commits
-fit between the median first edit and the 200k stop — the size of the lane's next
-groups (`execution.md`); and each group's cache rewrites: turns that wrote the whole
-prompt again after a gap past the cache's 5 minutes. A line `cache` sums those rewrites
-over every agent.
+`--groups` adds a line per `exec-` agent: a task group (`exec-<plan-id>-g<n>`) shows its
+context at its first edit, its peak, the plan tasks it finished (its dispatch's `Your
+tasks:` list against its last checkpoint's `Next task:`), the context each task added
+and its compactions; any other `exec-` agent shows `tasks=-` and stays out of the
+medians. Then the medians, how many tasks fit between the median first edit and the
+context stop — the size `--next` gives the lane's next groups — and how many groups
+finished no task; and each group's cache rewrites: turns that wrote the whole prompt
+again after a gap past the cache's 5 minutes. A line `cache` sums those rewrites over
+every agent.
 Exit 0 on a report, 2 when no transcript is found or `--repo` is in no repository.
 """
 
@@ -46,10 +48,11 @@ import pathlib
 import re
 import statistics
 import sys
+from collections.abc import Sequence
 from typing import TypedDict
 
 from dsp_route import transcript
-from dsp_route.common import CONTEXT_STOP
+from dsp_route.common import CONTEXT_STOP, NEXT
 
 WEIGHTS = {"input": 1.0, "write_5m": 1.25, "write_1h": 2.0, "output": 5.0}
 # (model family, price against Opus 5.5, cache read against the model's input); Opus
@@ -61,7 +64,10 @@ CACHE_LIFE = 300  # seconds: the default prompt-cache lifetime
 LONG_TURNS = 150
 LONG_CONTEXT = 300_000
 EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-COMMIT = re.compile(r"\bgit\b(?:\s+-[Cc]\s+\S+)*\s+commit\b")
+# a task group's agent name (execution.md); any other exec- agent is no task group
+TASK_GROUP = re.compile(r"exec-p\d+-\d+[a-z]?-g\d+")
+# the task list next_groups' dispatch prompt names
+YOUR_TASKS = re.compile(r"\bYour tasks: (\d+(?:, \d+)*)\.")
 
 
 class Row(TypedDict):
@@ -87,10 +93,24 @@ class Agent(Row):
 
 
 class GroupStats(TypedDict):
-    """A task group's context at its first edit and its `git commit` calls."""
+    """An exec- agent's context at its first edit and peak, tasks and compactions.
+
+    tasks is None for an agent that is no task group or whose dispatch names no tasks.
+    """
 
     first_edit: int | None
-    commits: int
+    peak: int
+    tasks: int | None
+    compacted: int
+
+
+class TaskFit(TypedDict):
+    """The plan tasks that fit a group, over the groups that finished one or more."""
+
+    fit: int
+    groups: int
+    first: float
+    growth: float
 
 
 class Args(argparse.Namespace):
@@ -172,18 +192,82 @@ def scan(path: pathlib.Path, since: str | None, until: str | None = None) -> Row
     }
 
 
+def dispatch_tasks(text: str) -> list[int] | None:
+    """Return the plan tasks a dispatch prompt names in its `Your tasks:` line."""
+    m = YOUR_TASKS.search(text)
+    return [int(n) for n in m[1].split(", ")] if m else None
+
+
+def finished(tasks: list[int], next_task: str | None) -> int:
+    """Return how many of a dispatch's tasks lie before its last `Next task:` value.
+
+    The tasks run in the dispatch's order; a value between them that is none of them
+    counts the tasks below it.
+    """
+    if next_task is None:
+        return 0
+    if next_task.lower() == "none" or int(next_task) > max(tasks):
+        return len(tasks)
+    if int(next_task) in tasks:
+        return tasks.index(int(next_task))
+    return sum(1 for t in tasks if t < int(next_task))
+
+
 def group_stats(
-    path: pathlib.Path, since: str | None, until: str | None = None
+    agent: Agent, since: str | None, until: str | None = None
 ) -> GroupStats:
-    """Return a task group's context at its first edit and its `git commit` calls."""
+    """Return an exec- agent's first-edit and peak context, tasks and compactions.
+
+    Its tasks are those of its dispatch's list before the `Next task:` of its last
+    checkpoint write.
+    """
+    path = agent["path"]
     first_edit = None
-    commits = 0
+    next_task = None
     for context, name, arg in transcript.tool_calls(path, since, until):
         if name in EDITS and first_edit is None:
             first_edit = context
-        if name == "Bash" and COMMIT.search(str(arg.get("command") or "")):
-            commits += 1
-    return {"first_edit": first_edit, "commits": commits}
+        text = arg.get("content") if name == "Write" else arg.get("new_string")
+        target = str(arg.get("file_path") or "")
+        if target.endswith("-checkpoint.md") and (m := NEXT.search(str(text or ""))):
+            next_task = m[1]
+    listed = (
+        dispatch_tasks(transcript.dispatch_text(path))
+        if TASK_GROUP.fullmatch(agent["name"])
+        else None
+    )
+    compacted = 0
+    for record in transcript.read_records(path):
+        stamp = str(record.get("timestamp") or "")
+        if stamp and ((since and stamp < since) or (until and stamp > until)):
+            continue
+        compacted += record.get("isCompactSummary") is True
+    return {
+        "first_edit": first_edit,
+        "peak": max(agent["contexts"]),
+        "tasks": None if listed is None else finished(listed, next_task),
+        "compacted": compacted,
+    }
+
+
+def task_fit(groups: Sequence[GroupStats]) -> TaskFit | None:
+    """Return the tasks that fit a group, over the groups that finished one or more.
+
+    None when no group did.
+    """
+    firsts: list[int] = []
+    growths: list[float] = []
+    for g in groups:
+        first, tasks = g["first_edit"], g["tasks"]
+        if tasks and first is not None:
+            firsts.append(first)
+            growths.append((g["peak"] - first) / tasks)
+    if not firsts:
+        return None
+    first, growth = statistics.median(firsts), statistics.median(growths)
+    # the floor only guards a zero median growth
+    fit = max(0, int((CONTEXT_STOP - first) // max(growth, 1.0)))
+    return {"fit": fit, "groups": len(firsts), "first": first, "growth": growth}
 
 
 def sdk_sessions(
@@ -263,52 +347,54 @@ def kilo(tokens: float | None) -> str:
 def group_lines(
     agents: list[Agent], since: str | None, until: str | None = None
 ) -> list[str]:
-    """Return a line per Stage 5 task group (`exec-*`), then their medians.
-
-    An integrator `exec-wave*` is not a task group.
-    """
+    """Return a line per `exec-` agent, then the task groups' medians and fit."""
     lines: list[str] = []
-    firsts: list[int] = []
-    growths: list[float] = []
+    counted: list[GroupStats] = []
     minutes: list[float] = []
     costs: list[float] = []
     for row in sorted(agents, key=lambda a: a["first"] or ""):
         name = row["name"]
-        if not name.startswith("exec-") or name.startswith("exec-wave"):
+        if not name.startswith("exec-"):
             continue
-        stats = group_stats(row["path"], since, until)
-        first, commits = stats["first_edit"], stats["commits"]
-        peak = max(row["contexts"])
-        growth = (peak - first) / commits if first is not None and commits else None
+        stats = group_stats(row, since, until)
+        first, peak, tasks = stats["first_edit"], stats["peak"], stats["tasks"]
+        growth = (peak - first) / tasks if first is not None and tasks else None
         span = (
             (transcript.epoch(row["last"]) or 0) - (transcript.epoch(row["first"]) or 0)
         ) / 60
-        if first is not None:
-            firsts.append(first)
-        if growth:
-            growths.append(growth)
-        minutes.append(span)
-        costs.append(row["units"])
+        if tasks is not None:
+            counted.append(stats)
+            minutes.append(span)
+            costs.append(row["units"])
+        done = "tasks=-" if tasks is None else f"tasks={tasks:2d}"
         lines.append(
             f"group  {name[:32]:32s}  turns={len(row['contexts']):4d}  "
-            f"first-edit={kilo(first)}  "
-            f"peak={kilo(peak)}  commits={commits:2d}  per-commit={kilo(growth)}  "
+            f"first-edit={kilo(first)}  peak={kilo(peak)}  {done}  "
+            f"per-task={kilo(growth)}  compacted={stats['compacted']}  "
             f"{span:4.0f} min  {row['units'] / 1e6:5.1f}M  rewrites={row['rewrites']}"
         )
-    if not lines:
+    if not counted:
         return lines
+    stop = f"{CONTEXT_STOP // 1000}k"
     summary = (
-        f"groups {len(lines)}: median {statistics.median(minutes):.0f} min, "
+        f"groups {len(counted)}: median {statistics.median(minutes):.0f} min, "
         f"{statistics.median(costs) / 1e6:.1f}M"
     )
-    if firsts and growths:
-        first, growth = statistics.median(firsts), statistics.median(growths)
-        fit = max(0, int((CONTEXT_STOP - first) // growth))
+    fit = task_fit(counted)
+    if fit is not None:
+        n = fit["fit"]
         summary += (
-            f"; first edit at {kilo(first).strip()}, +{kilo(growth).strip()} context "
-            f"per commit: about {fit} {'commit fits' if fit == 1 else 'commits fit'} "
-            f"under {CONTEXT_STOP // 1000}k"
+            f"; first edit at {kilo(fit['first']).strip()}, "
+            f"+{kilo(fit['growth']).strip()} context per task: about {n} "
+            f"{'task fits' if n == 1 else 'tasks fit'} under {stop}"
         )
+    none = sum(1 for g in counted if g["tasks"] == 0)
+    past = sum(1 for g in counted if g["peak"] >= CONTEXT_STOP)
+    compacted = sum(1 for g in counted if g["compacted"])
+    summary += (
+        f"; {none} of {len(counted)} groups finished no task ({past} peaked past "
+        f"{stop}, {compacted} compacted)"
+    )
     return [*lines, summary]
 
 

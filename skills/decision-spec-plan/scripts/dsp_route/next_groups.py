@@ -18,24 +18,38 @@ import re
 import time
 from typing import TYPE_CHECKING
 
-from .common import EXEC, RouteArgs, as_dict
-from .transcript import read_records, session_transcripts, subagent_transcripts
+from .common import EXEC, NEXT, REGISTRY, RouteArgs, as_dict, checked, load_json
+from .transcript import leads, read_records, session_transcripts, subagent_transcripts
 
 if TYPE_CHECKING:
     from .report import Lane, State
 
 AGENT_TYPE = "decision-spec-plan:dsp-deep"
 OUT_MIN = 30  # an unfinished agent unwritten this long counts as gone, not out
-NEXT = re.compile(r"^Next task:\s*(\d+|none)\b", re.MULTILINE | re.IGNORECASE)
 ADAPT = "\u2039ADAPT"  # the brief templates' slot, `<ADAPT` in angle quotes
 TASK = re.compile(r"^#{2,3} Task (\d+)\b", re.MULTILINE)
+HEADING = re.compile(r"^(#{1,6})\s")
 WINDOWS_DRIVE = re.compile(r"/mnt/[a-z]/")  # how WSL mounts a Windows drive
 
 
-def _agents(session: str) -> dict[str, float | None]:
-    """Return each of the lead's `exec-` agents: minutes since its last write if out."""
+def _leads(session: str) -> tuple[list[pathlib.Path], pathlib.Path | None]:
+    """Return the lead transcripts of the session's route, and its marker.
+
+    Every lead session registered for the route, this one's first; without a route,
+    this session's own transcripts and None.
+    """
+    own = [p.resolve() for p in session_transcripts(session)]
+    marker = str(load_json(REGISTRY / f"{session}.json").get("marker") or "")
+    if not marker:
+        return own, None
+    path = pathlib.Path(marker)
+    return list(dict.fromkeys([*own, *leads({}, path)])), path
+
+
+def _agents(paths: list[pathlib.Path]) -> dict[str, float | None]:
+    """Return each of the leads' `exec-` agents: minutes since its last write if out."""
     out: dict[str, float | None] = {}
-    for lead in session_transcripts(session):
+    for lead in paths:
         for path, _, name in subagent_transcripts(lead, None):
             if not name.startswith(EXEC):
                 continue
@@ -45,7 +59,9 @@ def _agents(session: str) -> dict[str, float | None]:
                 if r.get("type") == "assistant" and message is not None:
                     ended = message.get("stop_reason") == "end_turn"
             age = (time.time() - path.stat().st_mtime) / 60
-            out[name] = None if ended or age > OUT_MIN else age
+            # a name two leads dispatched stays out while either copy is
+            if out.get(name) is None:
+                out[name] = None if ended or age > OUT_MIN else age
     return out
 
 
@@ -55,6 +71,35 @@ def _tasks(plan: pathlib.Path) -> list[int]:
         return [int(m[1]) for m in TASK.finditer(plan.read_text(errors="replace"))]
     except OSError:
         return []
+
+
+def _ranges(text: str, tasks: list[int]) -> str:
+    """Return the plan lines a group reads: its header, gate table and named tasks.
+
+    The header runs to the line before the first task heading, and the gate table is
+    named only after it; a task runs to the line before the next heading of its level
+    or higher, or the file's end. A line inside a ``` fence is never a heading.
+    """
+    from plan_lint import gate_lines
+
+    lines = text.splitlines()
+    headings: list[tuple[int, int, int | None]] = []  # (line, level, task number)
+    fence = False
+    for n, line in enumerate(lines, 1):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        elif not fence and (h := HEADING.match(line)):
+            task = TASK.match(line)
+            headings.append((n, len(h[1]), int(task[1]) if task else None))
+    first = next((n for n, _, t in headings if t is not None), len(lines) + 1)
+    parts = [f"1-{first - 1} (header)"] if first > 1 else []
+    if (gate := gate_lines(text)) and gate[0] >= first:
+        parts.append(f"{gate[0]}-{gate[1]} (gate table)")
+    for k, (n, level, task) in enumerate(headings):
+        if task in tasks:
+            after = (m for m, lv, _ in headings[k + 1 :] if lv <= level)
+            parts.append(f"{n}-{next(after, len(lines) + 1) - 1} (Task {task})")
+    return "read lines " + ", ".join(parts)
 
 
 def _start(checkpoint: pathlib.Path, tasks: list[int]) -> int | str | None:
@@ -138,7 +183,11 @@ def _prompt(fields: dict[str, str], tasks: list[int], *, last: bool) -> str:
             f"Brief: {f['brief']} — read it first; with dsp-deep's rules it is your "
             "whole standing brief."
         ),
-        f"Plan: {f['plan_path']}. Your tasks: {', '.join(map(str, tasks))}."
+        (
+            f"Plan: {f['plan_path']} — {f['ranges']}; the rest only where a task "
+            "points to it."
+        ),
+        f"Your tasks: {', '.join(map(str, tasks))}."
         + (
             " They include the plan's last: run its final gate task as the brief says."
             if last
@@ -158,11 +207,54 @@ def _prompt(fields: dict[str, str], tasks: list[int], *, last: bool) -> str:
     return "\n".join(lines)
 
 
+def _no_task(paths: list[pathlib.Path], plan: str) -> str | None:
+    """Return the lane's newest task group when it finished no task, else None."""
+    import usage_report
+
+    newest: tuple[int, usage_report.Agent] | None = None
+    for lead in paths:
+        for agent in usage_report.subagents(lead, None):
+            m = re.fullmatch(rf"{EXEC}{plan}-g(\d+)", agent["name"])
+            if m and (newest is None or int(m[1]) > newest[0]):
+                newest = (int(m[1]), agent)
+    if newest and usage_report.group_stats(newest[1], None)["tasks"] == 0:
+        return newest[1]["name"]
+    return None
+
+
+def _size(
+    a: RouteArgs, plan: str, leads: tuple[list[pathlib.Path], pathlib.Path | None]
+) -> tuple[int, str, str]:
+    """Return the group's task count, why, and the line a one-task floor adds.
+
+    The measured fit sizes it, `--group-size` caps it, five at most; after a group that
+    finished no task, one.
+    """
+    from .budget import measured_fit
+
+    paths, marker = leads
+    cap = a.group_size or 5
+    fit = checked(measured_fit, marker, plan) if marker else None
+    size = max(1, min(cap, fit["tasks"] if fit else 5, 5))
+    why = f"fit {fit['tasks']}: {fit['source']}" if fit else "no measured fit"
+    if a.group_size and a.group_size < (fit["tasks"] if fit else 5):
+        why += f", at most {cap} (--group-size)"
+    floor = ""
+    if empty := checked(_no_task, paths, plan):
+        size = 1
+        floor = (
+            f"  one task: {empty} finished no task; the worktree's uncommitted work "
+            "is that group's (its checkpoint names it)\n"
+        )
+    return size, why, floor
+
+
 def _call(
     a: RouteArgs,
     state: "State",
     lane: "Lane",
     agents: dict[str, float | None],
+    leads: tuple[list[pathlib.Path], pathlib.Path | None],
 ) -> str:
     """Return the lane's Agent call and ETA, or the line saying why it has none."""
     from .holds import eta
@@ -180,7 +272,8 @@ def _call(
     if start is None or start not in tasks:
         return f"{plan}: no task left — its final gate's log decides the lane"
     i = tasks.index(start)
-    group = tasks[i : i + a.group_size]
+    size, why, floor = _size(a, plan, leads)
+    group = tasks[i : i + size]
     done = [
         int(m[1]) for n in agents if (m := re.fullmatch(rf"{EXEC}{plan}-g(\d+)", n))
     ]
@@ -194,6 +287,7 @@ def _call(
         "phase": a.phase,
         "brief": str(base / f"GROUP-BRIEF-p{a.phase}.md"),
         "plan_path": str(base / rel),
+        "ranges": _ranges((base / rel).read_text(errors="replace"), group),
         "worktree": worktree,
         "checkpoint": str(checkpoint),
         "has_checkpoint": "1" if checkpoint.exists() else "",
@@ -217,7 +311,7 @@ def _call(
     )
     paths = session_transcripts(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
     return (
-        f"{plan}: {name}, {span} of {len(tasks)}\n{first}"
+        f"{plan}: {name}, {span} of {len(tasks)} ({why})\n{floor}{first}"
         f"  {eta(paths, name, a.planning_dir)}\n"
         f"  {json.dumps(call, ensure_ascii=False)}"
     )
@@ -269,7 +363,10 @@ def next_groups(a: RouteArgs) -> int:
         print(f"no planning dir at {a.planning_dir}")
         return 2
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    agents = _agents(session) if session else {}
+    found: tuple[list[pathlib.Path], pathlib.Path | None] = (
+        _leads(session) if session else ([], None)
+    )
+    agents = _agents(found[0])
     lanes = {ln["plan"]: ln for ln in state["lanes"] if ln["id"] == ln["plan"]}
     merged = {p for p, ln in lanes.items() if ln["state"] == "merged"}
     lines: list[str] = []
@@ -286,8 +383,10 @@ def next_groups(a: RouteArgs) -> int:
         why = _why_not(lane, _waits(state, plan), merged, out, done=_done(checkpoint))
         if why:
             lines.append(f"{plan}: {why}")
+        elif lane:
+            lines.append(_call(a, state, lane, agents, found))
         else:
-            lines.append(_call(a, state, lane, agents) if lane else f"{plan}: no lane")
+            lines.append(f"{plan}: no lane")
     if not session:
         lines.append("(no CLAUDE_CODE_SESSION_ID: agents out are not known)")
     print("\n".join(lines) if lines else "no plan in the plan index")

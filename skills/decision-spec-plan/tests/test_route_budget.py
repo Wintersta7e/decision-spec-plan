@@ -163,6 +163,95 @@ class Budget(support.Route):
         """`route_state.py --budget` with args, run by session."""
         return self.py(RS, "--budget", *args, session=session, merge=merge)
 
+    def test_agents_and_its_alias(self) -> None:
+        """AC-P13-5-9: --agents names the exec- agents; --groups still does."""
+        lead, file = self.LEAD, self.P / "route-budget.json"
+        had_lead = lead.exists()
+        saved = file.read_text() if file.exists() else None
+        agents = lead.parent / "s1" / "subagents"
+        group = agents / "agent-fit.jsonl"
+        had_agents = agents.parent.exists()
+        agents.mkdir(parents=True, exist_ok=True)
+        # a task group of the route that finished 2 tasks: first edit 80k, peak 190k
+        self.append(
+            group,
+            jline({"type": "user", "message": {"content": "Your tasks: 1, 2."}}),
+            *(
+                jline(
+                    {
+                        "type": "assistant",
+                        "timestamp": ts(-60 + i),
+                        "requestId": f"fit{i}",
+                        "message": {
+                            "id": f"fit{i}",
+                            "model": "claude-opus-5-5",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": f"fitt{i}",
+                                    "name": name,
+                                    "input": {
+                                        "file_path": "lanes/p1-09-checkpoint.md",
+                                        "content": "Next task: 3",
+                                    },
+                                }
+                            ],
+                            "usage": {"cache_read_input_tokens": tokens},
+                        },
+                    }
+                )
+                for i, (name, tokens) in enumerate((("Edit", 80000), ("Write", 190000)))
+            ),
+        )
+        _ = self.write(
+            agents / "agent-fit.meta.json", jline({"name": "exec-p1-09-g1"}) + "\n"
+        )
+        if not had_lead:
+            _ = self.write(lead, "")
+        try:
+            a1 = self.budget("a1", "--estimate", "10", "--agents", "4")
+            a2 = self.budget("a2", "--estimate", "10", "--groups", "4")
+            records = self.budgets()[-2:]
+            alike = [
+                {k: v for k, v in r.items() if k not in ("label", "at", "session")}
+                for r in records
+            ]
+            self.ok(
+                "--budget --agents and --groups record alike, under the key groups",
+                a1.code == a2.code == 0
+                and [r.get("label") for r in records] == ["a1", "a2"]
+                and alike[0] == alike[1]
+                and all(
+                    r.get("groups") == GROUPS and "agents" not in r for r in records
+                ),
+                (a1.out, a2.out, records),
+            )
+            r = self.py(RS, "--budget", "x", "--help", merge=True)
+            self.ok(
+                "--budget --help names --agents and its alias --groups",
+                support.grep(r.out, "--agents AGENTS, --groups AGENTS", F=True),
+                r.out,
+            )
+            r = self.budget("a3", "--estimate", "10", "--agents", "1", "--tasks", "9")
+            self.ok(
+                "--budget --agents with --tasks checks the count against the fit",
+                support.grep(
+                    r.out, "^measured fit: about 2 tasks a group (this route's"
+                )
+                and support.grep(r.out, "9 tasks need at least 5 task groups, not 1"),
+                r.out,
+            )
+        finally:
+            self.rm(group, agents / "agent-fit.meta.json")
+            if not had_agents:
+                self.rm(agents.parent)
+            if not had_lead:
+                self.rm(lead)
+            if saved is None:
+                self.rm(file)
+            else:
+                _ = self.write(file, saved)
+
     def test_budget_hold_and_eta(self) -> None:
         """A dispatch is held until the user answers its budget, and told its ETA."""
         self.holds_without_a_budget()

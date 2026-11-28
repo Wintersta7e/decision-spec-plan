@@ -47,6 +47,8 @@ EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 SLACK = 1.25
 # a task group past this context finishes its task and returns (F75)
 CONTEXT_STOP = 200_000
+# a checkpoint's line naming the task its lane's next group starts at
+NEXT = re.compile(r"^Next task:\s*(\d+|none)\b", re.MULTILINE | re.IGNORECASE)
 # the decision_check version a phase is bound under; 2 added the decisions table's
 # Serves column
 LEDGER_CHECKS = 2
@@ -126,7 +128,7 @@ class RouteArgs(argparse.Namespace):
     activate: bool = False
     end: bool = False
     next: bool = False
-    group_size: int = 5
+    group_size: int | None = None
     install_pre_push: bool = False
 
 
@@ -337,9 +339,9 @@ def parser(description: str | None = None) -> argparse.ArgumentParser:
     _ = ap.add_argument(
         "--group-size",
         type=int,
-        default=5,
-        help="with --next: the tasks a group takes (default 5; 2 when they run an "
-        "end-to-end or GUI suite)",
+        default=None,
+        help="with --next: at most N tasks a group (default: the measured fit, else "
+        "5; 2 when they run an end-to-end or GUI suite)",
     )
     _ = ap.add_argument(
         "--install-pre-push",

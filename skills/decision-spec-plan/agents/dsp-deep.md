@@ -19,9 +19,9 @@ Every turn re-sends your whole context, so turns are your cost: issue lookups yo
 need (greps, `git show`s, reads) together in one turn, `grep -n` before you read, and `Read` with
 offset/limit around the hit — a whole file only when the file itself is your subject.
 
-In an execution lane you run ONE task group (up to ~5 consecutive plan tasks); a wave integrator
-follows its own dispatch instead. It starts from the previous checkpoint's orientation map — open
-what it names before you explore — and ends with its commit, its checkpoint file and the SHA in
+In an execution lane you run ONE task group (the consecutive plan tasks your dispatch names); a
+wave integrator follows its own dispatch instead. It starts from the previous checkpoint's
+orientation map — open what it names before you explore — and ends with its commit, its checkpoint file and the SHA in
 your reply; then you are done. **Overwrite** the checkpoint, never append: the lane's current state
 in ≤15 lines, an orientation map for the next group's tasks (files and symbols with file:line, the
 test commands that cover them), last line `Final SHA: <sha>` — ≤35 lines; git log is the history. If your dispatch
@@ -36,8 +36,9 @@ commit.
 
 A compaction ends your group, and so does a context past 200k tokens (the route's hook tells you).
 If your conversation opens with a summary mid-group, or the hook says so, finish and commit the
-task you are on, write the checkpoint, and reply with where you stopped — a fresh agent takes the
-rest. Why: groups that kept going compacted up to six times and ran 500–840 turns; groups that
+task you are on, your first task too — a stop never ends a group before one task is committed; if
+it cannot pass, the no-progress rule holds: leave `Next task:` on it and name its uncommitted
+files, write the checkpoint, and reply with where you stopped — a fresh agent takes the rest. Why: groups that kept going compacted up to six times and ran 500–840 turns; groups that
 compacted once still cost 2.4–4.4M against a median of 1.0M.
 
 As a seven-sins reviewer, your persona file and `references/sins/protocol.md` are your whole brief:

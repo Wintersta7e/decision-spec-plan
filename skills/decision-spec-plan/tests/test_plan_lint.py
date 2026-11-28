@@ -6,6 +6,7 @@ A plan cut off inside a code fence indented under a step is unbalanced.
 
 import unittest
 from typing import ClassVar
+from unittest import mock
 
 import support
 from support import grep
@@ -78,6 +79,30 @@ class PlanLint(support.Sandbox):
             not grep(r.out, "gate 'e2e' takes"),
             r.out,
         )
+
+    def test_gate_lines(self) -> None:
+        """AC-P13-5-11: the gate table's lines, the one finder gates() reads through."""
+        import plan_lint  # the scripts are imported lazily (TID253)
+
+        text = (
+            "# Plan\n\n## Task 1\n\nWork.\n\n## Task 2\n\nWork.\n\n## Gates\n"
+            "| Gate | Command | Minutes | Runs |\n|---|---|---|---|\n"
+            "| full | `make check` | 18 | group |\n| e2e | `make e2e` | 40 | lead |\n"
+            "\nAfter the table.\n"
+        )
+        self.ok(
+            "gate_lines: the header row to the last row",
+            plan_lint.gate_lines(text) == (12, 15),
+            plan_lint.gate_lines(text),
+        )
+        self.ok("no table: None", plan_lint.gate_lines("# Plan\n\n## Task 1\n") is None)
+        self.ok(
+            "gates() reads the table's rows",
+            plan_lint.gates(text) == [("full", 18.0, "group"), ("e2e", 40.0, "lead")],
+            plan_lint.gates(text),
+        )
+        with mock.patch.object(plan_lint, "gate_lines", return_value=None):
+            self.ok("gates() reads through gate_lines", plan_lint.gates(text) is None)
 
 
 if __name__ == "__main__":

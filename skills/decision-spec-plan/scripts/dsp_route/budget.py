@@ -5,11 +5,10 @@ The hook then holds the lead's `exec-` dispatches to it (execution.md, F74).
 """
 
 import argparse
-import datetime as dt
 import os
 import pathlib
-import re
 from collections.abc import Mapping, Sequence
+from typing import TypedDict
 
 from .common import (
     BUDGETS,
@@ -23,17 +22,20 @@ from .common import (
     route_args,
     save_budget,
 )
-from .spending import spend
-from .transcript import (
-    answered_this_turn,
-    leads,
-    now,
-    project_sessions,
-    session_transcripts,
-)
+from .spending import phases, spend
+from .transcript import PROJECTS, answered_this_turn, leads, now, slug
 
-# --budget sizes groups by the project's task groups of this many days back
-FIT_DAYS = 14
+# with no measured group of its own the route is sized on the newest this many task
+# groups of earlier routes; a later change tunes the count, never a day window
+PRIOR_GROUPS = 10
+
+
+class Fit(TypedDict):
+    """The plan tasks that fit a task group, where they were measured, and its line."""
+
+    tasks: int
+    source: str
+    line: str
 
 
 class BudgetArgs(argparse.Namespace):
@@ -45,7 +47,7 @@ class BudgetArgs(argparse.Namespace):
 
     budget: str = ""
     estimate: float = 0.0
-    groups: int | None = None
+    agents: int | None = None
     tasks: int | None = None
     planning_dir: str | None = None
     phase: str | None = None
@@ -53,25 +55,62 @@ class BudgetArgs(argparse.Namespace):
     base: str | None = None
 
 
-def measured_fit(session: str) -> tuple[str | None, int | None]:
-    """Return usage_report's group line and the commits it says fit a group.
+def measured_fit(marker: pathlib.Path, plan: str | None) -> Fit | None:
+    """Return the plan tasks that fit a task group, measured by usage_report.
 
-    Over this project's task groups of the last FIT_DAYS; (None, None) with no measured
-    group.
+    On the groups of this lane (`plan`), else of this route, else the newest
+    PRIOR_GROUPS of earlier routes in the route's project and its leads' dirs; only
+    groups that finished a task count. None when no group did.
     """
     import usage_report
 
-    lead = next(iter(session_transcripts(session)), None)
-    if lead is None:
-        return None, None
-    floor = dt.datetime.now(dt.UTC) - dt.timedelta(days=FIT_DAYS)
-    since = floor.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    agents: list[usage_report.Agent] = []
-    for path in project_sessions(lead, floor.timestamp()):
-        agents += usage_report.subagents(path, since)
-    lines = usage_report.group_lines(agents, since)
-    m = re.search(r"about (\d+) commits? fits? under", lines[-1]) if lines else None
-    return (lines[-1], int(m[1])) if m else (None, None)
+    route = route_args(load_json(marker))
+    lead_paths = leads({}, marker)
+
+    def stats_of(path: pathlib.Path) -> list[tuple[str, str, usage_report.GroupStats]]:
+        return [
+            (a["name"], a["last"] or "", usage_report.group_stats(a, None))
+            for a in usage_report.subagents(path, None)
+            if usage_report.TASK_GROUP.fullmatch(a["name"])
+        ]
+
+    def fit_of(source: str, groups: list[usage_report.GroupStats]) -> Fit | None:
+        fit = usage_report.task_fit(groups)
+        if fit is None:
+            return None
+        n = fit["groups"]
+        named = source.format(f"{n} {'group' if n == 1 else 'groups'}")
+        tasks = fit["fit"]
+        line = f"measured fit: about {tasks} tasks a group ({named})"
+        return {"tasks": tasks, "source": named, "line": line}
+
+    route_groups = [g for lead in lead_paths for g in stats_of(lead)]
+    chosen = [
+        (
+            "this route's {}",
+            [s for name, _, s in route_groups if route.phase in phases(name)],
+        )
+    ]
+    if plan:
+        lane = [s for name, _, s in route_groups if name.startswith(f"exec-{plan}-g")]
+        chosen.insert(0, ("this lane's {}", lane))
+    for source, groups in chosen:
+        if fit := fit_of(source, groups):
+            return fit
+    dirs = [PROJECTS / slug(route.repo)] if route.repo else []
+    dirs += [lead.parent for lead in lead_paths]
+    sessions = dict.fromkeys(
+        s.resolve()
+        for d in dict.fromkeys(d.resolve() for d in dirs)
+        for s in d.glob("*.jsonl")
+    )
+    prior: list[tuple[str, usage_report.GroupStats]] = []
+    for session in sorted(sessions, key=lambda s: s.stat().st_mtime, reverse=True):
+        prior += [(last, s) for _, last, s in stats_of(session) if s["tasks"]]
+        if len(prior) >= PRIOR_GROUPS:
+            break
+    newest = sorted(prior, key=lambda g: g[0], reverse=True)[:PRIOR_GROUPS]
+    return fit_of("prior: newest {} of earlier routes", [s for _, s in newest])
 
 
 def _args(argv: Sequence[str]) -> BudgetArgs:
@@ -92,10 +131,12 @@ def _args(argv: Sequence[str]) -> BudgetArgs:
         "total, never the work left",
     )
     _ = ap.add_argument(
+        "--agents",
         "--groups",
+        dest="agents",
         type=int,
         help="optional: the exec- agents it covers (task groups, fix groups, "
-        "integrators), checked with --tasks against the project's measured group fit",
+        "integrators), checked with --tasks against the measured group fit",
     )
     _ = ap.add_argument(
         "--tasks",
@@ -129,19 +170,20 @@ def _mismatch(a: BudgetArgs, route: RouteArgs) -> str | None:
     return None
 
 
-def _print_fit(a: BudgetArgs, session: str) -> None:
-    """Print the project's measured group fit, and a group count it says is short."""
+def _print_fit(a: BudgetArgs, marker: pathlib.Path) -> None:
+    """Print the measured group fit, and a group count it says is short."""
     # sized by count, one route's groups ran 5 -> 11 where its own measure fit
     # two commits (F60)
-    line, fit = checked(measured_fit, session) or (None, None)
-    if not line or fit is None:  # measured_fit gives both or neither
+    fit = checked(measured_fit, marker, None)
+    if fit is None:
         return
-    print(f"measured on this project: {line.partition('; ')[2] or line}")
-    need = -(-a.tasks // max(fit, 1)) if a.tasks else 0
-    if a.groups is not None and need > a.groups:
+    print(fit["line"])
+    size = max(fit["tasks"], 1)
+    need = -(-a.tasks // size) if a.tasks else 0
+    if a.agents is not None and need > a.agents:
         print(
-            f"{a.tasks} tasks need at least {need} task groups, not {a.groups}: size "
-            f"each group to {max(fit, 1)} tasks, re-price, and record the figure again "
+            f"{a.tasks} tasks need at least {need} task groups, not {a.agents}: size "
+            f"each group to {size} tasks, re-price, and record the figure again "
             "(execution.md)."
         )
 
@@ -248,8 +290,9 @@ def budget(argv: Sequence[str]) -> int:
         "at": now(),
         "session": session,
     }
-    if a.groups is not None:
-        record["groups"] = a.groups
+    # the record's key stays groups: recorded budget files and the monitor read it
+    if a.agents is not None:
+        record["groups"] = a.agents
     from .report import round_moved
 
     moved = checked(round_moved, own, route) or []
@@ -264,7 +307,7 @@ def budget(argv: Sequence[str]) -> int:
         f"{record['at']}, in {own / BUDGETS}"
     )
     spent = _print_raise(a, earlier, path)
-    _print_fit(a, session)
+    _print_fit(a, path)
     if moved and not a.base:
         print(
             "What the round was planned on moved, as of the last fetch (F91):\n"
