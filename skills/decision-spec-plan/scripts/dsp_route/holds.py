@@ -40,10 +40,12 @@ from .common import (
 from .spending import phases, spend
 from .transcript import (
     answered_since,
+    context,
     ended_run,
     finished_spans,
     leads,
     session_transcripts,
+    subagent_transcripts,
 )
 
 
@@ -205,6 +207,39 @@ def dead_recipient(event: Mapping[str, object], entry: RegistryEntry) -> str | N
         "limit one lead messaged such an agent twice and reported it running for 20 "
         "min. Dispatch a fresh agent with its brief, told to continue from its file's "
         "end (SKILL.md, F64)."
+    )
+
+
+SEAT_PREFIXES = ("hunt-state-", "hunt-product-", "hunt-fixreg-")
+SEAT_LIMIT = 150_000  # tokens of context past which a review seat is never resumed
+
+
+def stale_seat(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
+    """Return the refusal of the lead's message to a review seat past SEAT_LIMIT.
+
+    The seat is the newest subagent transcript of that name among the route's leads;
+    one not found passes (a false pass costs tokens, never publishes). The sins' seats,
+    task groups and every other agent are untouched.
+    """
+    to = str(_tool_input(event).get("to") or "")
+    if event.get("tool_name") != "SendMessage" or not to.startswith(SEAT_PREFIXES):
+        return None
+    seats = [
+        path
+        for lead in leads(event, pathlib.Path(entry["marker"]))
+        for path, _label, name in subagent_transcripts(lead, None)
+        if name == to
+    ]
+    if not seats:
+        return None
+    k = context(max(seats, key=lambda p: p.stat().st_mtime))
+    if k <= SEAT_LIMIT:
+        return None
+    return (
+        f"{to} is a pre-push review seat at {k // 1000}k tokens of context, past "
+        f"{SEAT_LIMIT // 1000}k: a resumed seat re-reads all of it each turn, and "
+        "resumed reviewers ran at 5.5–9× the median reviewer. Dispatch a fresh seat "
+        "told to continue from its report (execution.md, failure-modes F‹pair›)."  # noqa: RUF001 — the row's number lands with the row
     )
 
 

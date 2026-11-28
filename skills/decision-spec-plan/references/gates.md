@@ -66,6 +66,7 @@ glob or a computed path. It reads what a command says, not why.
 | A route agent's route_state.py --activate/--end/--gate-rule, a command naming a marker file, or an edit of the marker, is refused | Reads the parsed command and the edited path, its symlinks followed. Not seen: a renamed copy of the script; a program, or a `-c` body, that builds the script's or the marker's name, or writes the marker itself; a hard link made earlier under another name. The check catches an agent's mistake; it is not a sandbox |
 | An agent ending its turn while its own background job runs is sent back, twice per job at most | Reads the agent's transcript |
 | A task group past 200k context is told to finish and return | Reads the agent's transcript |
+| The lead's message to a pre-push review seat past 150k context is refused | Reads the seat's transcript by name; a seat it cannot find passes |
 | The lead's `exec-` dispatches wait while `decision_check.py` fails | Only for a phase whose index did not exist at its first `--activate` |
 
 ## When a hook itself fails

@@ -119,12 +119,21 @@ def _outward(event: Mapping[str, object], act: str) -> int:
 def _lead_dispatch(
     event: Mapping[str, object], session: str, entry: RegistryEntry
 ) -> int:
-    """Run the lead's PreToolUse holds: a dead recipient, rung S, ledgers and budget."""
+    """Run the lead's PreToolUse holds: its recipient, rung S, ledgers and budget."""
     from .asks import asks_hold
-    from .holds import dead_recipient, gate_dispatch, ledger_hold, s_harvester
+    from .holds import (
+        dead_recipient,
+        gate_dispatch,
+        ledger_hold,
+        s_harvester,
+        stale_seat,
+    )
 
-    if dead := checked(dead_recipient, event, entry):
-        return deny(dead)
+    # an ended agent, or a review seat past its context limit
+    if held := checked(dead_recipient, event, entry) or checked(
+        stale_seat, event, entry
+    ):
+        return deny(held)
     if checked(s_harvester, event, entry):
         return deny(
             "rung S has no harvester: read the diff, the ticket and the code yourself "
