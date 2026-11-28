@@ -207,10 +207,13 @@ class PluginFiles(support.Sandbox):
         if ls.code != 0:
             self.skipTest("not a git checkout: an installed copy")
         entries = (ln.split(maxsplit=3) for ln in ls.out.splitlines())
+        # a golden file holds a script's expected text; it is never run
         lost = [
             path
             for mode, *_, path in entries
-            if mode == "100644" and (PLUGIN / path).read_bytes()[:2] == b"#!"
+            if mode == "100644"
+            and not path.startswith("tests/golden/")
+            and (PLUGIN / path).read_bytes()[:2] == b"#!"
         ]
         self.ok(f"{len(lost)} files with a shebang not executable", not lost, lost)
 
