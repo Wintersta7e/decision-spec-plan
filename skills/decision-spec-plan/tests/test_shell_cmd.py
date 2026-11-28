@@ -417,6 +417,7 @@ RUN_ROWS: list[tuple[str, list[str]]] = [
     ("uv run --with w x", ["x"]),
     ("uv run -m pytest x", ["python", "-m", "pytest", "x"]),
     ("uv run --script s.py a", ["python", "s.py", "a"]),
+    ("uv --directory d run x", ["x"]),
     ("ssh host", []),
 ]
 # (a runner's command line, the shell line it runs)
@@ -431,6 +432,25 @@ UNKNOWN_OPTIONS = [
     ("sudo --frobnicate x", "--frobnicate"),
     ("ssh -Z host x", "-Z"),
     ("doas -Eu root x", "-Eu"),
+    ("ssh -F cfg h", "-F"),
+    ("ssh -o Include=x h", "-o Include=x"),
+    ("su -s /usr/bin/python3 -c x u", "/usr/bin/python3"),
+    ("su -s /usr/bin/python3 u", "/usr/bin/python3"),
+    ("uv --frobnicate run x", "--frobnicate"),
+]
+# (a runner's command line with no command, whether it starts a shell, runs nothing)
+NO_COMMAND_ROWS = [
+    ("sudo -s", True, False),
+    ("sudo --login", True, False),
+    ("doas -s", True, False),
+    ("su - root", True, False),
+    ("ssh host", True, False),
+    ("sudo -l", False, True),
+    ("sudo -ks", True, False),
+    ("ssh -V", False, True),
+    ("sudo -u root", False, False),
+    ("runuser -u u", False, False),
+    ("ssh", False, False),
 ]
 
 
@@ -476,6 +496,15 @@ class WrapperGrammar(unittest.TestCase):
                 ran = shell_cmd.runs(simple(text))
                 assert ran is not None
                 assert ran.unknown == want
+
+    def test_no_command(self) -> None:
+        """With no command, a shell option starts a shell; few forms run nothing."""
+        for text, starts, idle in NO_COMMAND_ROWS:
+            with self.subTest(text):
+                ran = shell_cmd.runs(simple(text))
+                assert ran is not None
+                assert (ran.words, ran.line, ran.unknown) == ([], None, None)
+                assert (ran.starts, ran.idle) == (starts, idle)
 
     def test_not_a_runner(self) -> None:
         """A command that runs no other has no reading."""

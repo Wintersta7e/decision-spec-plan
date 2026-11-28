@@ -161,11 +161,8 @@ class ExecAgent(Route):
         _ = self.hook("silent", self.inagent("x1", "git log --grep 'commit'"))
         _ = self.hook(held, self.inagent("x1", "sudo git commit -m x"))
         _ = self.hook(held, self.inagent("x1", "git $'commit' -m x"))
-        # a computed `-c` body may be any command: denied as an outward action first
-        _ = self.hook(
-            "deny:bash. running a computed string",
-            self.inagent("x1", "X='git commit -m x'; bash -c $X"),
-        )
+        # a `-c` body filled by one assignment is read: the commit it runs is held
+        _ = self.hook(held, self.inagent("x1", "X='git commit -m x'; bash -c $X"))
         _ = self.hook(held, self.inagent("x1", r"bash <<EOF\ngit commit -m x\nEOF"))
         _ = self.hook(held, self.inagent("x1", "git merge --ff-only --no-ff lane"))
         _ = self.hook("silent", self.inagent("x1", "git merge --no-ff --ff-only lane"))
@@ -372,13 +369,19 @@ class HuntAgent(Route):
         self.ok("indirection", len(CONFIG_INDIRECTION) == CONFIG_INDIRECTION_FORMS)
         writes = (
             *CONFIG_WRITES,
-            *CONFIG_INDIRECTION,
             "git config --global core.hooksPath h",
             "git -c alias.sv=commit sv -m x",
-            "git --config-env alias.sv=X sv",
         )
         for command in writes:
             _ = self.hook("deny:find-only", self.call("h1", bash, {"command": command}))
+        # config git reads from an include or the environment, or a computed alias, may
+        # make it run what the outward check cannot read: refused before this check
+        unread = (
+            r"deny:runs what this check cannot read \((a runner option it does not "
+            r"know|a computed command name or body)\), and a route agent"
+        )
+        for command in (*CONFIG_INDIRECTION, "git --config-env alias.sv=X sv"):
+            _ = self.hook(unread, self.call("h1", bash, {"command": command}))
         for command in (
             "git config --get user.name",
             "git config --list",
