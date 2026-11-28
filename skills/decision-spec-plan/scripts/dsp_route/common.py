@@ -128,6 +128,7 @@ class RouteArgs(argparse.Namespace):
     gate_rule: str | None = None
     quote: str | None = None
     gate_unrule: str | None = None
+    review: Literal["on", "off"] | None = None
     activate: bool = False
     end: bool = False
     next: bool = False
@@ -340,6 +341,14 @@ def parser(description: str | None = None) -> argparse.ArgumentParser:
         "--gate-unrule",
         metavar="GR<n>",
         help="with --activate: drop the gate ruling GR<n> the user withdrew",
+    )
+    _ = ap.add_argument(
+        "--review",
+        choices=("on", "off"),
+        help="with --activate: on — push_guard.py holds each push until a review "
+        "verdict covers it, for a review the user asked for (the pre-push pair, "
+        "execution.md); off clears it, with --quote unless that review's push is out. "
+        "Kept across re-activations",
     )
     _ = ap.add_argument(
         "--activate",

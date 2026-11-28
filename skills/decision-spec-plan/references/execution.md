@@ -188,7 +188,7 @@ Once every lane of a wave has reported, dispatch one fresh `dsp-deep` **wave int
    the lines ruled there (F99). The lane's green gate cannot show what it stopped testing.
 2. Resolve conflicts; **regenerate** every derived file and count (codegen, locks) — never
    hand-merge them.
-3. **Run the full gate after every cross-lane merge**, its whole output to
+3. **Run the full gate after every cross-lane merge**, less any check a `final:` ruling moves to the head pushed to main, its whole output to
    `<planning-dir>/lanes/<name>-gate.log` through `scripts/gate.py` (below), and hand-check any file both sides touched. A merge that compiles is
    not a merge that carries the values. Red: it stops and records; **you** rule the fix (a fresh
    agent on that lane, or a revert). The full gate is the plans' gate tables: the integrator runs
@@ -216,6 +216,12 @@ line (within its first 20 lines) is `sha=<that commit> dirty=0` and whose last `
 needs its own full gate first, written by the gate runner, never by hand:
 `<skill-dir>/scripts/gate.py <planning-dir> <name> -- '<full gate>'` (it writes the `sha=`, `cmd=`
 and `exit=` lines itself, streams the output and exits with the gate's status).
+A rebase counts as its gated head when it changed no patch: `push_guard.py` takes a passing log's
+head and the pushed commit, each one's merge-base with the remote's main, and passes the push when
+`git range-diff` pairs every commit in order as `=` and neither range holds a merge; it prints the
+count. That tree was never gated (a change on the new base can still break it): the push ask says
+so. A review never carries over: while the review hold is on, the rebased head is reviewed again by
+the same kind of review — its verdict names the head it read.
 On a route activated with `--ci-harness <label>` a push also needs a log of the CI's own suite
 (only `<commit>:refs/heads/<branch>`, branch not main, the push that starts a CI run, needs just the full gate),
 `gate.py <planning-dir> <name> --harness <label> -- '<the CI suite>'` — never a local stand-in for it (a stub in place of
@@ -257,7 +263,7 @@ for failing tests, never piped through `tail` or `head` (`failure-modes` F31): o
 gates through `tail`, and one hid the lint error of a red commit. A gate log is never edited — a
 log the guard refuses is rerun. **Why:** a lead pushed main twice ungated and both CI runs went
 red, unnoticed for hours (`failure-modes` F56) — CI confirms a state proven green here; it never
-discovers one.
+discovers one. On a branch the user ruled `ungated`, CI is the gate; main still needs a log.
 
 **At L, review before the phase's last push; at any rung, before a push the user asks a review of**
 (`sins/lead.md`, code mode; `route_state.py <planning-dir> --phase <P> --activate --sins on` first

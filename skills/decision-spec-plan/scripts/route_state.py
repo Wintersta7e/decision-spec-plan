@@ -23,6 +23,7 @@ Usage:
     route_state.py <planning-dir> --phase P [--repo DIR] [--main BRANCH]
         [--sections 38-48 | 38-] [--spec-dir DIR] [--all]
         [--activate [--rung S|M|L] [--ci-harness LABEL] [--sins on|off]
+            [--review on|off]
             [--gate-rule KIND[:ARG] --quote WORDS | --gate-unrule GR<n>]]
     route_state.py <planning-dir> --phase P [--repo DIR] --install-pre-push
     route_state.py <planning-dir> --phase P --repo DIR --next [--group-size N]
@@ -181,6 +182,7 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         "--gate-rule": a.gate_rule,
         "--quote": a.quote,
         "--gate-unrule": a.gate_unrule,
+        "--review": a.review,
     }
     if not a.next and (given := [f for f, v in flags.items() if v]) and not a.activate:
         # dropped in silence, a lead believed the route had them (live)
@@ -191,8 +193,8 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         ap.error("--gate-rule takes no --gate-unrule")
     if a.gate_rule and not a.quote:
         ap.error("--gate-rule needs --quote with the user's words")
-    if a.quote and not (a.gate_rule or a.sins == "off"):
-        ap.error("--quote goes with --gate-rule or --sins off")
+    if a.quote and not (a.gate_rule or a.review == "off" or a.sins == "off"):
+        ap.error("--quote goes with --gate-rule, --review off or --sins off")
     if a.gate_rule and not RULING.fullmatch(a.gate_rule):
         ap.error(
             f"--gate-rule {a.gate_rule}: give skip:<check>, final:<check>, ungated or "

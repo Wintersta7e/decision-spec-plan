@@ -29,7 +29,8 @@ NO_SESSION = (
 )
 NEVER_MAIN = (
     "--gate-rule ungated:{glob}: it matches {branch}, the route's main or the default "
-    "branch, and `ungated` never covers either (failure-modes F56)."
+    "branch, and `ungated` never covers either (failure-modes F56); a bare `ungated` "
+    "covers every other branch."
 )
 UNKNOWN_ID = "--gate-unrule {id}: no ruling in force has that id; in force: {list}"
 TELL = (
@@ -177,11 +178,12 @@ class GateRulings(support.Route):
 
     @override
     def setUp(self) -> None:
-        """A live route without rulings."""
+        """A live route without rulings, an asked review or the sins."""
         if not self.MK(self.R).exists():
             _ = self.activate_route()
         m = self.mk()
-        _ = m.pop("gate_rulings", None)
+        for k in ("gate_rulings", "review", "sins", "sins_prior"):
+            _ = m.pop(k, None)
         _ = self.MK(self.R).write_text(json.dumps(m) + "\n")
 
     def mk(self) -> dict[str, object]:
@@ -396,6 +398,8 @@ class GateRulings(support.Route):
             ("--quote", "y"),
             ("--gate-rule", "skip:x", "--quote", "y", "--gate-unrule", "GR1"),
             ("--gate-unrule", "R1"),
+            ("--review", "on", "--quote", "y"),
+            ("--review", "maybe"),
         ):
             r = self.rule(*args)
             self.ok(
@@ -407,6 +411,7 @@ class GateRulings(support.Route):
             ("--gate-rule", "skip:x"),
             ("--quote", "y"),
             ("--gate-unrule", "GR1"),
+            ("--review", "on"),
         ):
             r = self.py(RS, self.P, "--phase", "1", "--repo", self.R, *args, merge=True)
             self.ok(
@@ -429,6 +434,22 @@ class GateRulings(support.Route):
             and self.MK(self.R).read_bytes() == before,
             r.out,
         )
+        # a remote that stores refs case-insensitively updates main from MAIN; master
+        # is protected though it is neither the route's main nor the default branch
+        for glob, name in (
+            ("main", "main"),
+            ("MAIN", "main"),
+            ("Ma*", "main"),
+            ("MAST*", "master"),
+        ):
+            r = self.rule("--gate-rule", f"ungated:{glob}", *quote)
+            self.ok(
+                f"ungated:{glob} matches {name} in any case: refused",
+                r.code == REFUSED
+                and NEVER_MAIN.format(glob=glob, branch=name) in r.out
+                and self.MK(self.R).read_bytes() == before,
+                r.out,
+            )
         head = "refs/remotes/origin/HEAD"
         _ = self.git("-C", self.R, "symbolic-ref", head, "refs/remotes/origin/trunk")
         try:
@@ -546,6 +567,54 @@ class GateRulings(support.Route):
                 and self.MK(self.R).read_bytes() == before,
                 r.out,
             )
+        _ = self.py(RS, self.P, "--phase", "1", "--repo", self.R, "--end", merge=True)
+        self.ok("--end removes them with the marker", not self.MK(self.R).exists())
+
+    def test_review_survives(self) -> None:
+        """AC-P13-4-5: an asked review outlives re-activations and ends with --end."""
+        r = self.rule("--review", "on")
+        first = self.mk().get("review")
+        self.ok(
+            "--review on writes when and the verdicts already there",
+            r.code == 0
+            and isinstance(first, dict)
+            and set(cast("dict[str, object]", first)) == {"at", "prior"},
+            f"{r.out}\n{first}",
+        )
+        for what, rung, phase in (
+            ("a re-activation in the phase", (), "1"),
+            ("an activation of a new phase", (), "2"),
+            ("a re-activation with a rung", ("--rung", "S"), "2"),
+        ):
+            r = self.activate_route(*rung, phase=phase)
+            self.ok(f"{what} keeps it", self.mk().get("review") == first, r.out)
+        _ = self.py(RS, self.P, "--phase", "1", "--repo", self.R, "--end", merge=True)
+        self.ok("--end removes it with the marker", not self.MK(self.R).exists())
+
+    def test_sins_prior_survives(self) -> None:
+        """AC-P13-4-5: `--sins on` names the verdicts there; re-activations keep it."""
+        for name in ("w1", "w2"):
+            self.addCleanup(self.rm, self.P / f"reviews/{name}-verdict.md")
+        _ = self.write(self.P / "reviews/w1-verdict.md", "blocking=0\n")
+        r = self.rule("--sins", "on")
+        want = ("on", ["w1-verdict.md"])
+        m = self.mk()
+        self.ok(
+            "--sins on writes sins and the verdicts already there",
+            r.code == 0 and (m.get("sins"), m.get("sins_prior")) == want,
+            f"{r.out}\n{m}",
+        )
+        _ = self.write(self.P / "reviews/w2-verdict.md", "blocking=0\n")
+        for what, extra, phase in (
+            ("--sins on again keeps its own", ("--sins", "on"), "1"),
+            ("a re-activation in the phase keeps them", (), "1"),
+            ("an activation of a new phase keeps them", (), "2"),
+            ("a re-activation with a rung keeps them", ("--rung", "S"), "2"),
+        ):
+            r = self.activate_route(*extra, phase=phase)
+            m = self.mk()
+            got = (m.get("sins"), m.get("sins_prior"))
+            self.ok(what, got == want, f"{r.out}\n{got}")
         _ = self.py(RS, self.P, "--phase", "1", "--repo", self.R, "--end", merge=True)
         self.ok("--end removes them with the marker", not self.MK(self.R).exists())
 

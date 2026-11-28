@@ -10,21 +10,52 @@ a build may print first), is `sha=<that commit> dirty=0` and whose last `exit=` 
 `exit=0`. A clean log of another commit counts when its `tree=` field (gate.py writes
 it) is that commit's tree: a reword or a merge that changed no file gates nothing new.
 
-With the sins on (`--sins on` in the marker: rung L's phase-end push, or a review the
-user asked for) the push also needs a seven-sins review that covers it: a verdict under
+A rebase that changed no patch counts as its gated head. For a commit C with no log of
+its own, the guard takes each passing log's head G whose subject is C's (the newest 5),
+M the remote's main, B0 = merge-base(G, M) and B1 = merge-base(C, M); C passes when B0
+is an ancestor of B1, neither B0..G nor B1..C holds a merge (range-diff cannot see one),
+`git range-diff B0..G B1..C` pairs every commit, in order, as `=`, and each pair's full
+binary diff has one `git patch-id` (range-diff shows a binary, `-diff` or textconv file
+alike whatever its content). It prints `range-diff <n> of <n> '='` naming G and its log;
+a held C's line names the counts or the condition that failed. On git's pre-push hook a
+push to main or a protected branch, in any case, takes M from git's input, the
+remote's real tip (none, or one this
+repository lacks: held, fetch first); every other push takes the tracking ref
+`refs/remotes/<remote>/<main>`, which `git update-ref` can set. That tree was never
+gated: patch equality misses a change on the new base (a function C calls whose
+signature changed), and the push ask names that risk. The same holds for each CI
+harness log.
+
+With the sins on, or the pair (`--review on` in the marker: a review the user asked for
+below L; `--sins on`: rung L's phase-end push, or a review the user asked for), the push
+also needs a review that covers it, a seven-sins or pair verdict alike: a verdict under
 <planning-dir>/reviews/ whose first 10 lines hold `reviewed=<sha> base=<sha> blocking=0`
 (full SHAs), the reviewed commit an ancestor of the pushed one, every commit between
 them on an `after=` line (fixes made after the review), and the base an ancestor of the
 remote-tracking ref — or, for a branch the remote lacks, of one of that remote's
 tracking refs (nothing older than the base is unsent). A review of more than 30 commits
 counts only with a `slices=` line whose ranges, each at most 30 commits, cover every
-commit of it (sins/lead.md: one review per slice).
+commit of it (sins/lead.md: one review per slice). A review never carries across a
+rebase: a commit that passed its gate as an identical-patch rebase is held until a
+verdict names it, the hold naming the kind of review the marker asks for.
 
 With a CI harness in the marker (`--ci-harness <label>`: a suite CI runs that the local
 gate does not) a push also needs a passing gate log for that commit whose first 20 lines
 hold `harness=<label>`, except one to `refs/heads/<branch>` other than main — the push
 that starts the CI run, which needs only the full gate (a bare name may be a tag on the
 remote).
+
+The user's gate rulings in the marker (`route_state.py --gate-rule`, recorded from their
+own words) are read here. Each `final:<check>` adds a harness label: a push to main also
+needs a passing log with `harness=<check>`, under the same exemption. `ungated` (every
+branch) or `ungated:<glob>` lets a push to `refs/heads/<b>` out with no gate or harness
+log when b matches the glob and is, in any case, none of the route's main, the default
+branch, main, master or the pushed remote's HEAD as recorded locally (a remote that
+stores refs case-insensitively updates main from MAIN): CI
+is that branch's gate, and it has not run yet, so the push prints a line naming the
+ruling. A tag or any other ref never matches, and the review check still applies. A
+`skip:<check>` ruling changes nothing here (the plans leave that check out of their
+gate), and a `gate_rulings` field that cannot be read holds every push.
 
 Every `git push` the command runs is found — inside `if`/`for`, `( )`, `$( )`, `bash
 -c`, `eval`, pass-through wrappers (`env`, `timeout`, …), a script file it runs (`bash
@@ -94,6 +125,7 @@ that names either one, and blocks it outright for a route agent.
 
 import collections
 import dataclasses
+import fnmatch
 import functools
 import itertools
 import json
@@ -393,6 +425,235 @@ def gated(
     return False
 
 
+EQUIV_MAX = 5  # the gated heads with C's subject an identical-patch rebase is tried on
+REBASE = (
+    "[push_guard] {ref}: range-diff {n} of {n} '=' against {G12} ({log}) — this tree "
+    "was never gated: patch equality misses a change on the new base. Name that in the "
+    "push ask (execution.md)."
+)
+COUNTS = "range-diff against {G12} ({log}): {eq} '=', {bang} '!', {lt} '<', {gt} '>'"
+NOT_REVIEWED = (
+    "  {src} = {sha12} is an identical-patch rebase of {G12}: its gate carries over, a "
+    "review never does. Review this head again with the {kind} (execution.md)."
+)
+# one commit pair of `git range-diff`: `<i>: <sha> <status> <j>: <sha> <subject>`
+PAIR = re.compile(
+    r"\s*(-|\d+):\s+(-+|[0-9a-f]+)\s+([=!<>])\s+(-|\d+):\s+(-+|[0-9a-f]+)"
+)
+# (G, C, the remote main's commit) → n, or why G is no identical-patch base of C
+Memo = dict[tuple[str, str, str], int | str]
+
+
+def _heads(planning: str, harness: str | None) -> list[tuple[str, str]]:
+    """Return (head, log name) of each passing log for harness, newest log first.
+
+    A log `gated()` accepts in shape: its first `sha=` line `dirty=0`, its last `exit=`
+    line `exit=0`, the harness label as `_logs_commit` reads it; one per head.
+    """
+    found: list[tuple[float, str, str]] = []
+    for log in pathlib.Path(planning, "lanes").glob("*-gate*.log"):
+        if not log.is_file():
+            continue
+        head = head_lines(log, 20)
+        first = next((ln for ln in head if ln.startswith("sha=")), "")
+        m = re.fullmatch(r"sha=([0-9a-f]{40}) dirty=0(\s.*)?", first)
+        if m and _logs_commit(head, m[1], harness) and _last_exit(log) == "exit=0":
+            found.append((log.stat().st_mtime, log.name, m[1]))
+    seen: dict[str, str] = {}
+    for _, name, g in sorted(found, reverse=True):
+        _ = seen.setdefault(g, name)
+    return list(seen.items())
+
+
+def _pair(
+    repo: StrPath, g: str, log: str, side: tuple[str, str, str, int]
+) -> int | str:
+    """Return n when G's commits since the remote's main are C's, each `=`, in order.
+
+    Else why not. side is C's: (C, the remote main's commit, B1, n = |B1..C|).
+    """
+    c, m, b1, n = side
+    at = f"range-diff against {g[:12]} ({log})"
+    # a rewritten remote main, or C on an older base than G's, fails here
+    b0 = git(repo, "merge-base", g, m)
+    if b0 is None or git(repo, "merge-base", "--is-ancestor", b0, b1) is None:
+        return (
+            f"{at}: its base {(b0 or 'none')[:12]} is no ancestor of this commit's "
+            f"base {b1[:12]}"
+        )
+    if merge := _merges(repo, at, b0, g):
+        return merge
+    out = git(
+        repo, "range-diff", "--no-color", "--no-notes", f"{b0}..{g}", f"{b1}..{c}"
+    )
+    if out is None:
+        return f"{at}: git range-diff failed"
+    lines = out.splitlines()
+    pairs = [p for ln in lines if (p := PAIR.match(ln))]
+    tally = {k: sum(p[3] == k for p in pairs) for k in "=!<>"}
+    if len(lines) == len(pairs) == n == tally["="]:
+        if not all(p[1] == p[4] == str(i) for i, p in enumerate(pairs, 1)):
+            return f"{at}: {n} '=' pairs out of order"
+        return _same_content(repo, at, (b0, g), (b1, c)) or n
+    return COUNTS.format(
+        G12=g[:12],
+        log=log,
+        eq=tally["="],
+        bang=tally["!"],
+        lt=tally["<"],
+        gt=tally[">"],
+    )
+
+
+def _patch_ids(repo: StrPath, base: str, tip: str) -> list[str] | None:
+    """Return the `git patch-id --stable` of each commit of base..tip, oldest first.
+
+    Of its full diff: binary content, no textconv or external diff. A commit with an
+    empty diff gets "". base..tip holds no merge (checked first), so its commits are
+    one line. None when git fails.
+    """
+    shas = git(repo, "rev-list", "--reverse", "--no-merges", f"{base}..{tip}")
+    if shas is None:
+        return None
+    rc, diff = common.git(
+        repo,
+        "diff-tree",
+        "--stdin",
+        "-p",
+        "--binary",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--no-color",
+        stdin=f"{shas}\n",
+    )
+    if rc:
+        return None
+    rc, out = common.git(repo, "patch-id", "--stable", stdin=f"{diff}\n")
+    if rc:
+        return None
+    # each line `<patch-id> <commit>`
+    ids = {f[1]: f[0] for ln in out.splitlines() if len(f := ln.split()) == 2}  # noqa: PLR2004
+    return [ids.get(c, "") for c in shas.split()]
+
+
+def _same_content(
+    repo: StrPath, at: str, gated_range: tuple[str, str], sent: tuple[str, str]
+) -> str | None:
+    """Return why the commits of two `=` ranges differ in content, None if they don't.
+
+    range-diff shows a binary or `-diff` file, or one a textconv driver filters, as
+    the same line on both sides whatever its content; the patch-id of the full
+    binary diff does not.
+    """
+    ours, theirs = _patch_ids(repo, *gated_range), _patch_ids(repo, *sent)
+    if ours is None or theirs is None or len(ours) != len(theirs):
+        return f"{at}: git diff-tree or patch-id failed"
+    for i, (a, b) in enumerate(zip(ours, theirs, strict=True), 1):
+        if a != b:
+            return f"{at}: '=' but binary or filtered content differs at {i}"
+    return None
+
+
+def _merges(repo: StrPath, at: str, base: str, tip: str) -> str | None:
+    """Return why base..tip fails as a range-diff range (a merge in it), None if not.
+
+    range-diff cannot see a merge: an evil merge reads all `=`. at prefixes the reason.
+    """
+    merges = git(repo, "rev-list", "--merges", f"{base}..{tip}")
+    if merges is None:
+        return f"{at}: git rev-list failed"
+    return f"{at}: a merge in {base[:12]}..{tip[:12]}" if merges else None
+
+
+def _pushed(repo: StrPath, sha: str, ref: str) -> tuple[str, str, int] | str:
+    """Return (M, B1, n) for pushed sha: ref's commit, merge-base(sha, M), |B1..sha|.
+
+    Else why sha cannot be compared.
+    """
+    m = commit(repo, ref)
+    if not m:
+        return f"range-diff: {ref} does not resolve"
+    b1 = git(repo, "merge-base", sha, m)
+    if not b1:
+        return f"range-diff: no merge-base with {ref}"
+    if merge := _merges(repo, "range-diff", b1, sha):
+        return merge
+    n = len((git(repo, "rev-list", "--no-merges", f"{b1}..{sha}") or "").split())
+    return (m, b1, n) if n else f"range-diff: this commit is already on {ref}"
+
+
+def equivalent(  # noqa: PLR0913, PLR0917 — the check's six, why=, memo= and onto=
+    repo: StrPath,
+    planning: str,
+    sha: str,
+    remote: str,
+    main: str,
+    harness: str | None = None,
+    *,
+    why: list[str] | None = None,
+    memo: Memo | None = None,
+    onto: str | None = None,
+) -> tuple[str, str, int] | None:
+    """Return (G, G's log name, n) when sha is an identical-patch rebase of gated G.
+
+    G is the head of a passing log for harness whose subject is sha's (the newest
+    EQUIV_MAX of them, newest log first); with M the remote's main (onto when given,
+    else `refs/remotes/<remote>/<main>`), B0 = merge-base(G, M) and B1 =
+    merge-base(sha, M): B0 an ancestor of B1, no merge in B0..G or B1..sha, `git
+    range-diff B0..G B1..sha` pairing all n commits of each, in order, as `=`, and
+    each pair's full binary diff the same patch-id. Else None, why getting the reason
+    (for the newest G compared). memo, keyed by (G, sha, M), spares a second harness
+    label the git calls.
+    """
+    reasons: list[str] = [] if why is None else why
+    heads = _heads(planning, harness)
+    if not heads:
+        return None
+    subject = git(repo, "log", "-1", "--no-show-signature", "--format=%s", sha)
+    shown = git(
+        repo,
+        "log",
+        "--no-walk",
+        "--ignore-missing",
+        "--no-show-signature",
+        "--format=%H %s",
+        *(g for g, _ in heads),
+    )
+    subjects = dict(
+        ln.split(" ", 1)
+        for ln in (shown or "").splitlines()
+        if re.match(r"[0-9a-f]{40} ", ln)
+    )
+    kept = [(g, log) for g, log in heads if subject and subjects.get(g) == subject]
+    if not kept:
+        reasons.append(
+            "range-diff: no gated head in this repository has this commit's subject"
+        )
+        return None
+    pushed = _pushed(repo, sha, onto or f"refs/remotes/{remote}/{main}")
+    if isinstance(pushed, str):
+        reasons.append(pushed)
+        return None
+    m, b1, n = pushed
+    newest: str | None = None
+    for g, log in kept[:EQUIV_MAX]:
+        got = memo.get((g, sha, m)) if memo is not None else None
+        if got is None:
+            got = _pair(repo, g, log, (sha, m, b1, n))
+            if memo is not None:
+                memo[g, sha, m] = got
+        if isinstance(got, int):
+            return g, log, got
+        newest = newest or got
+    if newest:
+        reasons.append(newest)
+    if len(kept) > EQUIV_MAX:
+        reasons.append(
+            f"newest {EQUIV_MAX} of {len(kept)} subject matches checked (the cap)"
+        )
+    return None
+
+
 def covered(repo: StrPath, base: str, reviewed: str, slices: Sequence[str]) -> bool:
     """Return whether a review of base..reviewed counts, as a whole or by its slices.
 
@@ -418,6 +679,19 @@ def covered(repo: StrPath, base: str, reviewed: str, slices: Sequence[str]) -> b
     return commits(f"{base}..{reviewed}") <= seen
 
 
+def verdict_stamp(path: pathlib.Path) -> tuple[str, str] | None:
+    """Return (reviewed, base) of the verdict's `reviewed=… base=… blocking=0` stamp.
+
+    The stamp is a line within its first 10, full SHAs; None without one.
+    """
+    for ln in head_lines(path, 10):
+        if m := re.fullmatch(
+            r"reviewed=([0-9a-f]{40}) base=([0-9a-f]{40}) blocking=0\s*", ln
+        ):
+            return m[1], m[2]
+    return None
+
+
 def reviewed(
     repo: StrPath, planning: str, sha: str, remote: str, onto: str | None
 ) -> bool:
@@ -426,24 +700,10 @@ def reviewed(
     onto is the remote-tracking commit of the pushed branch, if any.
     """
     for v in sorted(pathlib.Path(planning, "reviews").glob("*-verdict.md")):
-        if not v.is_file():
+        if not v.is_file() or (stamp := verdict_stamp(v)) is None:
             continue
         head = head_lines(v, 10)
-        stamp = next(
-            (
-                m
-                for ln in head
-                if (
-                    m := re.fullmatch(
-                        r"reviewed=([0-9a-f]{40}) base=([0-9a-f]{40}) blocking=0\s*", ln
-                    )
-                )
-            ),
-            None,
-        )
-        if not stamp:
-            continue
-        r, b = stamp[1], stamp[2]
+        r, b = stamp
         if git(repo, "merge-base", "--is-ancestor", r, sha) is None:
             continue
         after = next((ln for ln in head if ln.startswith("after=")), "after=")
@@ -1744,6 +2004,12 @@ def rulings(marker: Mapping[str, object]) -> tuple[Ruling, ...] | None:
     return tuple(found)
 
 
+UNGATED = (
+    "[push_guard] {ref}: no gate log needed — the user ruled this branch ungated "
+    "({id}): CI is its gate, and it has not run on this commit yet."
+)
+
+
 def ruling_items(rs: Iterable[Ruling]) -> str:
     """Return rulings as one line: each label and its quote, cut at 80 characters."""
     return " · ".join(f'{r.label} "{r.quote[:80]}"' for r in rs)
@@ -1754,18 +2020,29 @@ class Route(NamedTuple):
 
     planning: str
     rung: str
-    harness: str
+    # the marker's CI harness, then each `final:` ruling's label: each one's log is
+    # needed
+    harness: tuple[str, ...]
     review: bool
     main: str | None
+    ungated: tuple[Ruling, ...] = ()
+    # the review the hold asks for, as its text names it
+    kind: str = "seven-sins review"
 
 
 class Sent(NamedTuple):
-    """A commit a push sends: from src to the remote's ref to, onto its known commit."""
+    """A commit a push sends: from src to the remote's ref to, onto its known commit.
+
+    theirs is the remote ref's SHA as git's pre-push input names it (all zeros when
+    the remote lacks the ref), None on the Bash path; onto is that commit when this
+    repository has it.
+    """
 
     src: str
     sha: str
     to: str
     onto: str | None = None
+    theirs: str | None = None
 
 
 def _held_form(p: Push) -> str | None:
@@ -1837,7 +2114,15 @@ class Guard:
         self.review_skip: bool = review_skip
         self.missing: list[str] = []
         self.no_harness: list[str] = []
+        self.failed_labels: list[str] = []  # the harness labels no_harness names
         self.unreviewed: list[str] = []
+        # the lines a push that goes out prints: what it was let through without
+        self.passes: list[str] = []
+        # each (repository, remote)'s branches no `ungated` ruling covers
+        # (None: a push to no configured remote, never exempt)
+        self.defaults: dict[tuple[str, str], frozenset[str] | None] = {}
+        self.equiv: Memo = {}  # equivalent()'s per-(G, C, M) results, for each label
+        self.rebase_of: dict[str, str] = {}  # each commit passed as a rebase: its G
         # pushes whose target the command does not let the guard read
         self.forms: list[str] = []
         self.blocked: Blocked | None = None  # the route of the push that failed
@@ -1854,7 +2139,8 @@ class Guard:
     def route(self, marker: str) -> Route | None:
         """Return what the route's marker says; None when it names no planning dir.
 
-        A marker that names none is recorded as a hold.
+        A marker that names none, or whose gate rulings cannot be read, is recorded as a
+        hold.
         """
         try:
             m = _json_object(pathlib.Path(marker).read_text(errors="replace"))
@@ -1868,16 +2154,30 @@ class Guard:
             )
             self.blocked = (marker, "<planning-dir>", "", "")
             return None
+        if (rs := rulings(m)) is None:
+            self.missing.append(
+                "the marker's gate_rulings cannot be read — re-run --activate"
+            )
+            self.blocked = (marker, planning, "", "")
+            return None
         args = m.get("args")
         args = cast("list[object]", args) if isinstance(args, list) else []
         given = args[args.index("--main") + 1] if "--main" in args[:-1] else None
         main = given if isinstance(given, str) else None
+        labels = [
+            str(m.get("ci_harness") or ""),
+            *(r.arg for r in rs if r.kind == "final"),
+        ]
+        sins = m.get("sins") == "on"
+        # any present `review` value is on: the asked pre-push pair
         return Route(
             planning,
             str(m.get("rung") or ""),
-            str(m.get("ci_harness") or ""),
-            m.get("sins") == "on" and not self.review_skip,
+            tuple(dict.fromkeys(label for label in labels if label)),
+            (sins or "review" in m) and not self.review_skip,
             main and main.removeprefix("refs/heads/"),
+            tuple(r for r in rs if r.kind == "ungated"),
+            "seven-sins review" if sins else "pre-push pair",
         )
 
     def pre_push(
@@ -1899,9 +2199,14 @@ class Guard:
                 self.missing.append(f"{local} = {sha[:12]} (not a commit)")
                 continue
             onto = commit(repo, theirs) if theirs.strip("0") else None
-            self.commit_ok(repo, route, remote, Sent(local, c, to, onto))
+            self.commit_ok(repo, route, remote, Sent(local, c, to, onto, theirs))
         if self.failures():
-            self.blocked = (marker, route.planning, route.rung, route.harness)
+            self.blocked = (
+                marker,
+                route.planning,
+                route.rung,
+                ", ".join(route.harness),
+            )
 
     def check(self, p: Push) -> None:
         """Check one push the command runs, and record the holds it meets.
@@ -1942,7 +2247,12 @@ class Guard:
             self.refspecs(p.dir, route, p)
         if self.failures() > had:
             # the message names the route of the push that failed
-            self.blocked = (marker, route.planning, route.rung, route.harness)
+            self.blocked = (
+                marker,
+                route.planning,
+                route.rung,
+                ", ".join(route.harness),
+            )
 
     def _positional(self, repo: str, args: Sequence[str]) -> list[str] | None:
         """Return a push's positional words; None to stop, with the hold it met if any.
@@ -2013,30 +2323,197 @@ class Guard:
             to = (branch or "") if to == "HEAD" else to
             self.commit_ok(repo, route, remote, Sent(src, sha, to))
 
-    def commit_ok(self, repo: str, route: Route, remote: str, sent: Sent) -> None:
-        """Record where a commit a push sends fails a check."""
+    def _protected(self, repo: str, remote: str) -> frozenset[str] | None:
+        """Return the casefolded branches no `ungated` ruling covers on remote.
+
+        The default branch, main, master and the recorded HEAD (local, no network) of
+        each remote remote names: the remote of that name, else each one whose url or
+        pushurl is remote (git hands its hook the URL a push names). None when remote
+        names no configured remote. Resolved once per repository and remote, under the
+        run's deadline.
+        """
+        if (repo, remote) in self.defaults:
+            return self.defaults[repo, remote]
+        urls = git(repo, "config", "--get-regexp", r"^remote\..*\.(url|pushurl)$") or ""
+        configured: dict[str, set[str]] = {}
+        for line in urls.splitlines():
+            key, _, url = line.partition(" ")
+            name = key.removeprefix("remote.").rpartition(".")[0]
+            configured.setdefault(name, set()).add(url.removeprefix("file://"))
+        found = (
+            [remote]
+            if remote in configured
+            else [
+                n
+                for n, us in configured.items()
+                if remote.removeprefix("file://") in us
+            ]
+        )
+        names = [common.default_branch(repo), "main", "master"]
+        for name in found:
+            prefix = f"refs/remotes/{name}/"
+            head = git(repo, "symbolic-ref", "--quiet", f"{prefix}HEAD")
+            if head and head.startswith(prefix):
+                names.append(head.removeprefix(prefix))
+        got = frozenset(n.casefold() for n in names) if found else None
+        self.defaults[repo, remote] = got
+        return got
+
+    def _mains(self, repo: str, remote: str, main: str) -> frozenset[str] | None:
+        """Return the casefolded branches a push to remote updates main through.
+
+        main and each protected branch (_protected()): a remote that stores refs
+        case-insensitively updates main from MAIN. None when remote names no
+        configured remote.
+        """
+        protected = self._protected(repo, remote)
+        return None if protected is None else protected | {main.casefold()}
+
+    def _ungated(
+        self, repo: str, route: Route, remote: str, to: str
+    ) -> Ruling | str | None:
+        """Return the `ungated` ruling that exempts a push to ref to, None if none does.
+
+        Only a `refs/heads/<b>` ref, b in no case the route's main or a protected
+        branch: a remote that stores refs case-insensitively updates main from MAIN. A
+        push to no configured remote is never exempt: then the hold's clause saying so.
+        """
+        branch = to.removeprefix("refs/heads/")
+        if not route.ungated or branch == to:
+            return None
+        ruled = next(
+            (
+                r
+                for r in route.ungated
+                if not r.arg or fnmatch.fnmatchcase(branch, r.arg)
+            ),
+            None,
+        )
+        if ruled is None:
+            return None
+        mains = self._mains(repo, remote, route.main or "")
+        if mains is None:
+            return "`ungated` covers only a push to a configured remote"
+        return None if branch.casefold() in mains else ruled
+
+    def _rebased(  # noqa: PLR0913 — the commit's check, and where its reasons go
+        self,
+        repo: str,
+        route: Route,
+        remote: str,
+        sent: Sent,
+        *,
+        harness: str | None,
+        why: list[str],
+    ) -> bool:
+        """Return whether the commit sent is an identical-patch rebase of a gated head.
+
+        A pass records the pass line; a failure's reasons go to why. A pre-push to main
+        or a protected branch, in any case (_mains()), compares against the remote's
+        real tip, from git's input: the tracking ref is one `git update-ref` away from
+        naming an ungated commit as the base. Every other push compares against the
+        tracking ref.
+        """
+        main = route.main or common.default_branch(repo)
+        planning, sha = route.planning, sent.sha
+        branch = sent.to.removeprefix("refs/heads/")
+        onto = None
+        if (
+            sent.theirs is not None
+            and branch != sent.to
+            and branch.casefold()
+            in (self._mains(repo, remote, main) or {main.casefold()})
+        ):
+            if not sent.theirs.strip("0"):
+                why.append(f"range-diff: the remote has no {main} to compare with")
+                return False
+            if sent.onto is None:
+                why.append("fetch first: the remote's main is not in this repository")
+                return False
+            onto = sent.onto
+        eq = equivalent(
+            repo,
+            planning,
+            sha,
+            remote,
+            main,
+            harness,
+            why=why,
+            memo=self.equiv,
+            onto=onto,
+        )
+        if eq is None:
+            return False
+        g, log, n = eq
+        line = REBASE.format(ref=sent.src, n=n, G12=g[:12], log=log)
+        if line not in self.passes:
+            self.passes.append(line)
+        _ = self.rebase_of.setdefault(sha, g)
+        return True
+
+    def _gated(
+        self, repo: str, route: Route, remote: str, sent: Sent, *, note: str = ""
+    ) -> bool:
+        """Return whether a commit passed the full gate and each harness it needs.
+
+        A commit with no log of its own passes a check as an identical-patch rebase of
+        a head that passed it (equivalent()). Each failure is recorded as a hold, the
+        gate's ending with note when one is given.
+        """
         # the branch push that starts the CI run cannot carry its log: the harness
         # guards every push but one to `refs/heads/<x>`, x not main — the remote reads a
         # bare name against its own refs, which may hold a tag of that name
         branch_ref = sent.to.startswith("refs/heads/")
         to = sent.to.removeprefix("refs/heads/")
         main = route.main
-        ci = route.harness and (main is None or not branch_ref or to == main)
+        ci = main is None or not branch_ref or to == main
         why: list[str] = []
         src, sha = sent.src, sent.sha
         tree = git(repo, "rev-parse", "--verify", "-q", f"{sha}^{{tree}}")
-        if not gated(route.planning, sha, why=why, tree=tree):
-            reason = (
-                "; ".join(why) or f"no gate log under {route.planning}/lanes/ names it"
-            )
+        rebase: list[str] = []
+        if not gated(route.planning, sha, why=why, tree=tree) and not self._rebased(
+            repo, route, remote, sent, harness=None, why=rebase
+        ):
+            own = why or [f"no gate log under {route.planning}/lanes/ names it"]
+            reason = "; ".join([*own, *rebase, *([note] if note else [])])
             self.missing.append(f"{src} = {sha[:12]} — {reason}")
-        elif ci and not gated(route.planning, sha, route.harness, tree=tree):
-            self.no_harness.append(f"{src} = {sha[:12]}")
-        elif route.review:
+            return False
+        failed = [
+            label
+            for label in (route.harness if ci else ())
+            if not gated(route.planning, sha, label, tree=tree)
+            and not self._rebased(repo, route, remote, sent, harness=label, why=[])
+        ]
+        for label in failed:
+            self.no_harness.append(f"{src} = {sha[:12]} ({label})")
+            if label not in self.failed_labels:
+                self.failed_labels.append(label)
+        return not failed
+
+    def commit_ok(self, repo: str, route: Route, remote: str, sent: Sent) -> None:
+        """Record where a commit a push sends fails a check, and what it passes by.
+
+        A push to a branch the user ruled `ungated` needs no gate or harness log; the
+        review check still applies. A review never carries across a rebase: a commit
+        that passed its gate as an identical-patch rebase needs a verdict on itself.
+        """
+        exempt = self._ungated(repo, route, remote, sent.to)
+        if isinstance(exempt, Ruling):
+            self.passes.append(UNGATED.format(ref=sent.to, id=exempt.id))
+        elif not self._gated(repo, route, remote, sent, note=exempt or ""):
+            return
+        if route.review:
+            src, sha, to = sent.src, sent.sha, sent.to.removeprefix("refs/heads/")
             onto = sent.onto or commit(repo, f"refs/remotes/{remote}/{to}")
             if not reviewed(repo, route.planning, sha, remote, onto):
                 tracking = f" (remote {remote}/{to} = {onto[:12]})" if onto else ""
-                self.unreviewed.append(f"{src} = {sha[:12]}{tracking}")
+                entry = f"{src} = {sha[:12]}{tracking}"
+                if g := self.rebase_of.get(sha):
+                    line = NOT_REVIEWED.format(
+                        src=src, sha12=sha[:12], G12=g[:12], kind=route.kind
+                    )
+                    entry += f"\n{line}"
+                self.unreviewed.append(entry)
 
     def report(self, blocked: Blocked) -> str:
         """Return the message of the push that failed, blocked naming its route."""
@@ -2081,6 +2558,10 @@ DSP_SKIP_PUSH_GUARD=1.""")
                 f"`{harness}` has not passed — BLOCKED (route: {marker}).\n"
             )
             out += [f"  not passed by the CI harness: {s}" for s in self.no_harness]
+            runs = "\n".join(
+                f"  {GATE} {planning} <name> --harness {label} -- '<the CI's command>'"
+                for label in self.failed_labels
+            )
             out.append(f"""
 CI runs a suite the local full gate does not (route_state.py --ci-harness), and a \
 commit green
@@ -2088,7 +2569,7 @@ locally went red there four times in one round. Run that suite on the exact comm
 a clean
 tree, through the gate runner, into a log that names it:
 
-  {GATE} {planning} <name> --harness {harness} -- '<the CI's command>'
+{runs}
 
 The push goes through once such a log ends `exit=0`. A suite only CI can run: push the \
 commit to
@@ -2105,11 +2586,13 @@ instruction: DSP_SKIP_PUSH_GUARD=1.""")
             )
             out += [f"  not reviewed: {s}" for s in self.unreviewed]
             out.append(f"""
-With the sins on (rung L's phase-end push, or a review the user asked for) a push \
-first gets the
-seven-sins review of what it sends (references/sins/lead.md, base = the remote's tip \
-after a
-`git fetch`); `route_state.py --activate --sins off` ends it once that push is out. \
+With the sins on (rung L's phase-end push, or a review the user asked for) or the \
+pair on (--review on)
+a push first gets the seven-sins review, or the pre-push pair (execution.md), of what \
+it sends
+(references/sins/lead.md, base = the remote's tip after a `git fetch`);
+`route_state.py --activate --sins off` (`--review off` for the pair) ends it once that \
+push is out.
 Its verdict,
 {planning}/reviews/<name>-verdict.md, opens with
 
@@ -2149,6 +2632,8 @@ def _pre_push() -> int:
             remote = sys.argv[2] if sys.argv[2:] else "origin"
             guard.pre_push(top, marker, remote, sys.stdin)
             if guard.blocked is None:
+                for line in guard.passes:
+                    print(line, file=sys.stderr)
                 return 0
             print(guard.report(guard.blocked), file=sys.stderr)
             return 1
@@ -2162,18 +2647,20 @@ def _pre_push() -> int:
         return 1
 
 
-def _ask(*, bypass: bool) -> None:
-    """Print the hook's ask for a push that names a bypass."""
+def _ask(*, bypass: bool, passes: Sequence[str] = ()) -> None:
+    """Print the hook's ask for a push that names a bypass, the pass lines after it."""
     what = "the push guard" if bypass else "the pre-push review"
+    ask = (
+        f"push_guard.py: this push skips {what} of the active decision-spec-plan "
+        "route. Approve only if you asked for that."
+    )
     print(
         json.dumps(
             {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "ask",
-                    "permissionDecisionReason": "push_guard.py: this push skips "
-                    f"{what} of the active decision-spec-plan route. Approve only if "
-                    "you asked for that.",
+                    "permissionDecisionReason": "\n".join((ask, *passes)),
                 }
             }
         )
@@ -2258,8 +2745,12 @@ def _bash_event(event: Mapping[str, object]) -> int:
     if guard is not None and guard.blocked is not None:
         print(guard.report(guard.blocked), file=sys.stderr)
         return 2
+    passes = guard.passes if guard is not None else []
     if names:
-        _ask(bypass=bypass)
+        _ask(bypass=bypass, passes=passes)
+    elif passes:
+        spec = {"hookEventName": "PreToolUse", "additionalContext": "\n".join(passes)}
+        print(json.dumps({"hookSpecificOutput": spec}))
     return 0
 
 

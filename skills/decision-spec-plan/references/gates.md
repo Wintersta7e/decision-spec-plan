@@ -17,7 +17,14 @@ the exact refs git sends, and `gate.py` writes the log itself.
 **Does not establish**: that the logged command was the project's *full* gate (the `cmd=` line
 records which command ran; nothing compares it with the CI's); that the log came from `gate.py` (a
 log written another way with the same lines passes); that CI on another OS or database agrees,
-unless the route named that suite with `--ci-harness`. A push from outside Claude Code (a
+unless the route named that suite with `--ci-harness`; that an `ungated` ruling spares every
+default branch — it never covers the route's main, the default branch, main, master or the pushed
+remote's recorded HEAD, in any case, but it misses an unrecorded remote default named other than
+main/master — record it with `git remote set-head <remote> -a`; and an exemption needs a configured
+remote (a push by URL counts as each remote whose url or pushurl it is); that a rebase passed as its
+gated head (every patch `=` and the same patch-id) still works on its new base, or, on a push to a
+branch other than main, that the remote's main is where the local tracking ref says — a push to
+main, master or the remote's recorded HEAD branch, in any case, checks the remote's real tip. A push from outside Claude Code (a
 terminal) is never checked. Git's pre-push hook checks every push where git runs it — the
 repository's own hooks directory (`--activate`) or a user-level `core.hooksPath` directory
 (`--install-pre-push`, on the user's answer). Where git runs no such hook (a project's hooks
