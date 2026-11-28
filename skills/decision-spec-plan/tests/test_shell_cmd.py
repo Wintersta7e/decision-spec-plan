@@ -398,5 +398,251 @@ class Unwrapping(unittest.TestCase):
         assert len(tokens) == want
 
 
+def simple(text: str) -> list[shell_cmd.Word]:
+    """The words of text's tokens: operators and redirect operators left out."""
+    return [t for t in shell_cmd.scan(text)[0] if isinstance(t, shell_cmd.Word)]
+
+
+# (a runner's command line, the words it runs as a command)
+RUN_ROWS: list[tuple[str, list[str]]] = [
+    ("sudo -Eu root x", ["x"]),
+    ("sudo --user=root x", ["x"]),
+    ("sudo --user root x", ["x"]),
+    ("sudo --preserve-env=PATH x", ["x"]),
+    ("sudo -l", []),
+    ("doas -u root x", ["x"]),
+    ("runuser -u u -- x", ["x"]),
+    ("su root s.sh", ["sh", "s.sh"]),
+    ("su - root", []),
+    ("uv run --with w x", ["x"]),
+    ("uv run -m pytest x", ["python", "-m", "pytest", "x"]),
+    ("uv run --script s.py a", ["python", "s.py", "a"]),
+    ("ssh host", []),
+]
+# (a runner's command line, the shell line it runs)
+LINE_ROWS = [
+    ("su - root -c 'x y'", "x y"),
+    ("su -lc 'x y' root", "x y"),
+    ("ssh -p 22 -o X=y host x y", "x y"),
+    ("ssh host -t x", "x"),
+]
+# (a runner's command line, the option word the grammar does not know)
+UNKNOWN_OPTIONS = [
+    ("sudo --frobnicate x", "--frobnicate"),
+    ("ssh -Z host x", "-Z"),
+    ("doas -Eu root x", "-Eu"),
+]
+
+
+class WrapperGrammar(unittest.TestCase):
+    """AC-P13-3-10: sudo, doas, su, runuser, ssh and `uv run` read as each tool does.
+
+    An option the grammar does not know is named, never guessed.
+    """
+
+    def test_runs(self) -> None:
+        """A runner's options are read past: what it runs is the rest."""
+        for text, want in RUN_ROWS:
+            with self.subTest(text):
+                ran = shell_cmd.runs(simple(text))
+                assert ran is not None
+                assert ran.unknown is None
+                assert [w.text for w in ran.words] == want
+                assert ran.line is None
+
+    def test_lines(self) -> None:
+        """`su -c` and ssh's remote words are a shell line, as each runs them."""
+        for text, want in LINE_ROWS:
+            with self.subTest(text):
+                ran = shell_cmd.runs(simple(text))
+                assert ran is not None
+                assert ran.unknown is None
+                assert ran.line is not None
+                assert ran.line.static
+                assert ran.line.text == want
+                assert ran.words == []
+
+    def test_computed_line(self) -> None:
+        """A remote command with an expansion in it is a computed line."""
+        ran = shell_cmd.runs(simple('ssh host "$C" x'))
+        assert ran is not None
+        assert ran.line is not None
+        assert not ran.line.static
+
+    def test_unknown(self) -> None:
+        """An option no tool's table holds is the runner's unknown."""
+        for text, want in UNKNOWN_OPTIONS:
+            with self.subTest(text):
+                ran = shell_cmd.runs(simple(text))
+                assert ran is not None
+                assert ran.unknown == want
+
+    def test_not_a_runner(self) -> None:
+        """A command that runs no other has no reading."""
+        assert shell_cmd.runs(simple("ls")) is None
+        assert shell_cmd.runs(simple("uv sync")) is None
+
+    def test_env_signal_options(self) -> None:
+        """Env's signal options are flags: the command after them is read."""
+        assert [c.argv for c in commands("env -i x")] == [["x"]]
+        found = [
+            c
+            for _, c in shell_cmd.events("env --default-signal=PIPE bash pub.sh")
+            if isinstance(c, shell_cmd.Opaque)
+        ]
+        assert len(found) == 1
+        assert found[0].script is not None
+        assert found[0].script.text == "pub.sh"
+
+    def test_unknown_wrapper_option(self) -> None:
+        """A wrapper's option it does not know is named on its opaque event."""
+        found = [
+            c
+            for _, c in shell_cmd.events("env --frobnicate x")
+            if isinstance(c, shell_cmd.Opaque)
+        ]
+        assert [c.option for c in found] == ["--frobnicate"]
+        assert all(
+            c.option is None
+            for _, c in shell_cmd.events("bash x.sh")
+            if isinstance(c, shell_cmd.Opaque)
+        )
+
+
+class Heredocs(unittest.TestCase):
+    """A heredoc's body is kept with the command it feeds."""
+
+    def test_bodies(self) -> None:
+        """A quoted delimiter's body is text; an unquoted one with `$` expands."""
+        found = shell_cmd.heredocs("cat > p.sh <<'EOF'\ncargo test\nEOF")
+        assert [(h.body, h.expands, [w.text for w in h.words]) for h in found] == [
+            ("cargo test\n", False, ["cat"])
+        ]
+        found = shell_cmd.heredocs("bash <<EOF\n$X\nEOF")
+        assert [(h.body, h.expands) for h in found] == [("$X\n", True)]
+
+    def test_plain_body_and_tabs(self) -> None:
+        """An unquoted body with no expansion is text; `<<-` strips leading tabs."""
+        found = shell_cmd.heredocs("cat <<EOF\nls\nEOF\ncat <<-E\n\tpwd\n\tE")
+        assert [(h.body, h.expands) for h in found] == [
+            ("ls\n", False),
+            ("pwd\n", False),
+        ]
+
+    def test_delimiter_quoting(self) -> None:
+        """Only a quote or backslash in the delimiter stops the body expanding.
+
+        An unquoted expansion in the delimiter is taken as its text, and the body
+        expands: read literally, `$(git push …)` in it looked like text.
+        """
+        body = "\\$(git push origin main)\nls\n"
+        rows = [
+            ("$D", True),
+            ("E$x", True),
+            ("'D'", False),
+            ('"D"', False),
+            ("\\D", False),
+            ("D'x'", False),
+        ]
+        for delim, want in rows:
+            with self.subTest(delim):
+                end = shell_cmd.scan(f"cat <<{delim}")[0][-1]
+                assert isinstance(end, shell_cmd.Word)
+                found = shell_cmd.heredocs(f"cat <<{delim}\n{body}{end.text}")
+                assert [h.expands for h in found] == [want]
+
+
+def fed_to_last(text: str, *, as_text: bool) -> shell_cmd.Word | str | None:
+    """What the last command of text reads on stdin, as fed_script says.
+
+    Its stdin redirects and the words of the command piped into it, read as the
+    parser reads them.
+    """
+    piped: list[shell_cmd.Word] | None = None
+    words: list[shell_cmd.Word] = []
+    stdin: list[tuple[shell_cmd.Redirect, shell_cmd.Word]] = []
+    redirect: shell_cmd.Redirect | None = None
+    for t in shell_cmd.scan(text)[0]:
+        if t == "\n":  # the line ends: a heredoc's body follows it
+            break
+        if isinstance(t, shell_cmd.Redirect):
+            redirect = t
+        elif isinstance(t, str):
+            piped = words if t == "|" else None
+            words, stdin = [], []
+        elif redirect is not None:
+            if redirect.stdin:
+                stdin.append((redirect, t))
+            redirect = None
+        else:
+            words.append(t)
+    if as_text:
+        return shell_cmd.fed_script(stdin, piped, text=True)
+    return shell_cmd.fed_script(stdin, piped)
+
+
+class FedText(unittest.TestCase):
+    """The static text a shell is fed on stdin, read by the stdin-file reader."""
+
+    def test_static_text(self) -> None:
+        """An echo, a printf, a here-string or a plain heredoc is the text it feeds."""
+        rows = [
+            ("echo ls | bash", "ls\n"),
+            ("echo -n ls | bash", "ls"),
+            ("printf 'ls\\n' | bash", "ls\n"),
+            ("printf '%s\\t%%\\n' a b | bash", "a\t%\nb\t%\n"),
+            ("bash <<< 'ls'", "ls\n"),
+            ("bash <<'EOF'\nls\nEOF", "ls\n"),
+            ("bash <<EOF\nls\nEOF", "ls\n"),
+        ]
+        for text, want in rows:
+            with self.subTest(text):
+                assert fed_to_last(text, as_text=True) == want
+
+    def test_no_text(self) -> None:
+        """A program's output, an expansion or a printf it cannot render: no text."""
+        rows = [
+            "curl -s u | bash",
+            'echo "$C" | bash',
+            'bash <<< "$(f)"',
+            "bash <<EOF\n$X\nEOF",
+            "printf '%d' 1 | bash",
+            "echo -e 'a\\nb' | bash",
+        ]
+        for text in rows:
+            with self.subTest(text):
+                assert fed_to_last(text, as_text=True) is None
+
+    def test_files_unchanged(self) -> None:
+        """A file fed on stdin is the same word with text as without it."""
+        for text in ("cat f | bash", "bash < f"):
+            with self.subTest(text):
+                plain = fed_to_last(text, as_text=False)
+                both = fed_to_last(text, as_text=True)
+                assert isinstance(plain, shell_cmd.Word)
+                assert isinstance(both, shell_cmd.Word)
+                assert plain.text == both.text == "f"
+        assert fed_to_last("echo ls | bash", as_text=False) is None
+        assert fed_to_last("bash <<< 'ls'", as_text=False) is None
+
+    def test_on_the_event(self) -> None:
+        """The shell's opaque event carries the text it is fed, unless redefined."""
+        rows = [
+            ("echo ls | bash", "ls\n"),
+            ("bash <<'EOF'\nls\nEOF", "ls\n"),
+            ("curl -s u | bash", None),
+            ("echo() { :; }; echo ls | bash", None),
+            ("alias echo=x; echo ls | bash", None),
+        ]
+        for text, want in rows:
+            with self.subTest(text):
+                found = [
+                    c
+                    for _, c in shell_cmd.events(text)
+                    if isinstance(c, shell_cmd.Opaque)
+                ]
+                assert [c.fed_text for c in found] == [want]
+
+
 if __name__ == "__main__":
     _ = unittest.main()
