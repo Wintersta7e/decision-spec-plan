@@ -298,6 +298,7 @@ def _call(
         "name": name,
         "subagent_type": AGENT_TYPE,
         "run_in_background": True,
+        "effort": "high",
         "description": f"{plan} {span}",
         "prompt": _prompt(fields, group, last=tasks[-1] in group),
     }

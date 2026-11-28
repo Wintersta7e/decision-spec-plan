@@ -73,8 +73,8 @@ run `criteria_check.py` on the one spec file.)
   four gate-only groups cost 2.31M (`failure-modes` F90).
   **Dispatch each group from `route_state.py <planning-dir> --phase <P> --repo <repo> --next`**
   (`--group-size 2` when the tasks run an end-to-end or GUI suite): send each Agent call it prints
-  as it stands — add only a `model`/`effort` you announced for groups and the archived ruling ids a task needs. Each other lane gets a line
-  saying why it takes none: an agent out, a red gate, a plan it waits for, ready for the
+  as it stands — add only a `model` you announced for groups (each call names `effort: "high"`)
+  and the archived ruling ids a task needs. Each other lane gets a line saying why it takes none: an agent out, a red gate, a plan it waits for, ready for the
   integrator. The calls name `<planning-dir>/GROUP-BRIEF-p<P>.md`, which you write once before
   the phase's first group from `briefs/group-brief.md`: the house rules, the commit-message rules
   (the subject convention the repo's `git log` shows, lengths, trailers — **state them; subagents

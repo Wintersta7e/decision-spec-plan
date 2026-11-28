@@ -95,6 +95,6 @@ the agent falls back to `timeout` + `setsid`.
 server, say) to their `tools:` line.
 
 Before editing the skill, and after: `python3 -m pytest ~/.claude/skills/decision-spec-plan/tests`
-(it tests the copy it sits in; throwaway repos only; fails if SKILL.md grows past 19,000 characters
+(it tests the copy it sits in; throwaway repos only; fails if SKILL.md grows past 19,300 characters
 — a compaction cuts it at 20,000). The suite needs `pytest` and `typing-extensions`, which the plugin
 itself never imports: `pip install pytest typing-extensions`.

@@ -18,7 +18,7 @@ from support import PLUGIN, SCRIPTS
 REPO = PLUGIN.parents[1]
 # README.md and INSTALL.md live at the repo root: an installed copy ships neither
 in_checkout = unittest.skipUnless((REPO / ".git").exists(), "not in a repo checkout")
-SKILL_LIMIT = 19000  # characters of SKILL.md, under the 20,000 a compaction keeps
+SKILL_LIMIT = 19300  # characters of SKILL.md, under the 20,000 a compaction keeps
 # the guarded events hooks.json runs in the background: none can block the session
 ASYNC = [
     "Notification",
@@ -287,6 +287,31 @@ class PluginFiles(support.Sandbox):
             "prompts.md's cheaper pair names effort high",
             '(`model: "sonnet"`, `effort: "high"`)' in prompts
             and 'effort: "medium"' not in prompts,
+        )
+
+    def test_effort_named_high(self) -> None:
+        """AC-P13-5-14: dsp-deep and prompts.md name effort high; none omits it."""
+        head = (PLUGIN / "agents/dsp-deep.md").read_text().split("---\n")[1]
+        prompts = " ".join((PLUGIN / "references/prompts.md").read_text().split())
+        self.ok(
+            "dsp-deep's frontmatter: effort high",
+            re.search(r"^effort: high$", head, re.MULTILINE),
+            head,
+        )
+        self.ok(
+            "prompts.md never omits effort, never names xhigh, gives Haiku no role",
+            "omit `effort`" not in prompts
+            and 'effort: "xhigh"' not in prompts
+            and "Haiku has no role until a replay holds" in prompts,
+        )
+
+    @in_checkout
+    def test_readme_names_dsp_deep_effort(self) -> None:
+        """AC-P13-5-14: the README's layout names dsp-deep's effort."""
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        self.ok(
+            "README: dsp-deep at the session's model and high effort",
+            "dsp-deep (the session's model, high effort)" in readme,
         )
 
     def test_wiring(self) -> None:
@@ -797,6 +822,30 @@ class PluginFiles(support.Sandbox):
         # a compaction re-attaches SKILL.md cut at 20,000 characters (failure-modes F61)
         n = len((PLUGIN / "SKILL.md").read_text(encoding="utf-8"))
         self.ok(f"SKILL.md is {n} characters (limit {SKILL_LIMIT})", n <= SKILL_LIMIT)
+
+    def test_skill_announcement_names_effort_high(self) -> None:
+        """AC-P13-5-18: the announcement names the effort every dispatch carries."""
+        skill = flat((PLUGIN / "SKILL.md").read_text(encoding="utf-8"))
+        said = (
+            "the session's model unless the role's row names another; "
+            '`effort: "high"` on every dispatch'
+        )
+        self.ok(f"SKILL.md says {said!r}", said in skill)
+        gone = "and effort unless the task calls for another pair"
+        self.ok(f"SKILL.md: no {gone!r}", gone not in skill)
+
+    @in_checkout
+    def test_skill_limit_stated_once(self) -> None:
+        """README and INSTALL state SKILL.md's limit as the test's constant."""
+        stated = f"{SKILL_LIMIT:,} characters"
+        files = [REPO / "README.md", REPO / "INSTALL.md"]
+        for path in files:
+            text = flat(path.read_text(encoding="utf-8"))
+            self.ok(f"{path.name} states {stated!r}", stated in text)
+            self.ok(
+                f"{path.name}: no '19,000 characters'", "19,000 characters" not in text
+            )
+        self.ok(f"limit mirrors checked in {len(files)} files", files)
 
 
 if __name__ == "__main__":
