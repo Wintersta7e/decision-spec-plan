@@ -71,7 +71,8 @@ glob or a computed path. It reads what a command says, not why.
 ## When a hook itself fails
 
 A check that fails lets the call through: a broken install must not stop every session's tool
-calls, so no hook carries `onFailure: "block"`. While a route is active, a check whose pass would
+calls, so no hook carries `onFailure: "block"` — at an accepted cost: a hook that crashes or times
+out lets the call through unchecked. While a route is active, a check whose pass would
 let a push, an outward action or a find-only agent's write through holds instead: the Bash hook
 blocks a push-shaped command it failed to read, an outward check that throws refuses an agent's
 command and asks the lead (F81), and the pre-push hook holds a route's pushes when

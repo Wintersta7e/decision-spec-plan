@@ -18,7 +18,10 @@ from support import PLUGIN, SCRIPTS
 REPO = PLUGIN.parents[1]
 # README.md and INSTALL.md live at the repo root: an installed copy ships neither
 in_checkout = unittest.skipUnless((REPO / ".git").exists(), "not in a repo checkout")
-SKILL_LIMIT = 19300  # characters of SKILL.md, under the 20,000 a compaction keeps
+# characters of SKILL.md. A compaction re-attaches a skill body "capped at 5,000 tokens
+# per skill", and the file is above that (about 2.7 characters a token): "truncation
+# keeps the start of the file", and the SessionStart hook's re-read restores the rest
+SKILL_LIMIT = 19300
 # the guarded events hooks.json runs in the background: none can block the session
 ASYNC = [
     "Notification",
@@ -30,7 +33,13 @@ ASYNC = [
 
 # one command of a hooks.json entry; the functional form, as `async` is a keyword
 _Hook = TypedDict(
-    "_Hook", {"command": str, "async": NotRequired[bool], "shell": NotRequired[str]}
+    "_Hook",
+    {
+        "command": str,
+        "async": NotRequired[bool],
+        "shell": NotRequired[str],
+        "onFailure": NotRequired[str],
+    },
 )
 
 
@@ -818,8 +827,8 @@ class PluginFiles(support.Sandbox):
             )
 
     def test_skill_fits_a_compaction(self) -> None:
-        """SKILL.md stays under the size a compaction re-attaches."""
-        # a compaction re-attaches SKILL.md cut at 20,000 characters (failure-modes F61)
+        """SKILL.md stays under its limit (SKILL_LIMIT says what a compaction keeps)."""
+        # failure-modes F61: the limit keeps the file near the 5,000-token re-attach cap
         n = len((PLUGIN / "SKILL.md").read_text(encoding="utf-8"))
         self.ok(f"SKILL.md is {n} characters (limit {SKILL_LIMIT})", n <= SKILL_LIMIT)
 
@@ -836,16 +845,55 @@ class PluginFiles(support.Sandbox):
 
     @in_checkout
     def test_skill_limit_stated_once(self) -> None:
-        """README and INSTALL state SKILL.md's limit as the test's constant."""
+        """README, INSTALL and F61 state SKILL.md's limit as the test's constant.
+
+        INSTALL and F61 also state the real cap: a compaction re-attaches a skill body
+        capped at 5,000 tokens, never a cut at 20,000 characters.
+        """
         stated = f"{SKILL_LIMIT:,} characters"
-        files = [REPO / "README.md", REPO / "INSTALL.md"]
-        for path in files:
-            text = flat(path.read_text(encoding="utf-8"))
-            self.ok(f"{path.name} states {stated!r}", stated in text)
-            self.ok(
-                f"{path.name}: no '19,000 characters'", "19,000 characters" not in text
-            )
-        self.ok(f"limit mirrors checked in {len(files)} files", files)
+        fm = PLUGIN / "references/failure-modes.md"
+        f61 = next(
+            (
+                ln
+                for ln in fm.read_text(encoding="utf-8").splitlines()
+                if "| F61 |" in ln
+            ),
+            "",
+        )
+        texts = {
+            "README.md": (REPO / "README.md").read_text(encoding="utf-8"),
+            "INSTALL.md": (REPO / "INSTALL.md").read_text(encoding="utf-8"),
+            "F61": f61.rstrip(" |").rpartition(" | ")[2],  # its fix cell
+        }
+        for name, raw in texts.items():
+            text = flat(raw)
+            self.ok(f"{name} states {stated!r}", stated in text)
+            self.ok(f"{name}: no '19,000 characters'", "19,000 characters" not in text)
+            if name != "README.md":
+                cap = "5,000 tokens"
+                self.ok(f"{name} states {cap!r}", cap in text)
+                self.ok(f"{name}: no 'at 20,000'", "at 20,000" not in text)
+        self.ok(f"limit mirrors checked in {len(texts)} texts", texts)
+
+    def test_a_failing_hook_lets_the_call_through(self) -> None:
+        """No hooks.json entry carries `onFailure`: a hook that fails passes the call.
+
+        A broken install would otherwise hold every Bash, Agent, file-edit and
+        SendMessage call in every session.
+        """
+        hooks = cast(
+            "_HooksFile", json.loads((PLUGIN / "hooks/hooks.json").read_text())
+        )["hooks"]
+        seen = 0
+        for event, entries in hooks.items():
+            for entry in entries:
+                matcher = entry.get("matcher") or ""
+                for h in entry["hooks"]:
+                    seen += 1
+                    self.ok(
+                        f"{event} {matcher}: no onFailure", h.get("onFailure") is None
+                    )
+        self.ok(f"{seen} hooks read", seen > 0)
 
     def test_outward_text_is_one_rule(self) -> None:
         """AC-P13-4-21: one rule for the text the user's team reads, in tasks.md."""
