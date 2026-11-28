@@ -256,7 +256,7 @@ kind `skip:<check>` (the plans leave it out), `final:<check>` (it runs once, thr
 or the default branch). `--gate-unrule GR<n>` drops one the user withdraws. They last until `--end`,
 win over the project's own rules for the route, the hook prints them each turn, and every plan and
 push ask names them. **Why:** one ruling was given again in the next session of the same work, and
-twelve bypasses went to one standing permission (`failure-modes` F‹rulings›).
+twelve bypasses went to one standing permission (`failure-modes` F112).
 
 **Every gate run — yours included — goes through `gate.py`**, its log read by its last `exit=` line and a grep
 for failing tests, never piped through `tail` or `head` (`failure-modes` F31): one lead piped 22
@@ -264,6 +264,23 @@ gates through `tail`, and one hid the lint error of a red commit. A gate log is 
 log the guard refuses is rerun. **Why:** a lead pushed main twice ungated and both CI runs went
 red, unnoticed for hours (`failure-modes` F56) — CI confirms a state proven green here; it never
 discovers one. On a branch the user ruled `ungated`, CI is the gate; main still needs a log.
+
+**Below L, a review the user asks for may be the pre-push pair** (`prompts.md`, the pre-push pair) in place of the
+seven sins below — the user picks; `route_state.py <planning-dir> --phase <P> --activate --review on` first,
+`--review off` once that push is out. It never runs unasked. When the request names neither, ask once:
+"Review with the pre-push pair (two seats, ≈2M) or the full seven sins?" Once the commit to push is gated, a state seat (races, superseded requests, what
+survives each operation) and a product seat (each touched page's whole accessibility, what each new or changed test
+proves, what the user sees on every failure path, the project's lint rules on the changed lines) each read the whole
+branch against its base — over 30 commits, per slice as `sins/lead.md` cuts them — with the documents' exclusions as
+claims (§1e heading 5), and report every severity. You write `<planning-dir>/reviews/p<P>-push<n>-verdict.md` with
+the sins' stamp lines (`sins/lead.md` §4): `blocking` counts the new findings neither fixed nor waived by the user —
+a medium or low may instead be declined with its reason. Fixes go to fresh task groups; each fix round's delta — a
+red CI's fix too — goes to a fresh fix-regression check (§8b) and its commits join `after=`; never message a seat
+that has returned, and a seat stopped past 150k context is re-dispatched to continue from its report — the hook
+refuses the message. A delta touching a file no seat read gets a fresh pair over the whole branch. Three rounds at
+most, then the user: waive, one more, or rethink the change. The next push is reviewed whole again. **Why:** a round
+passed its review, every gate and CI, then a human reviewer found seven defects, three in the plan's own exclusions;
+its later reviews had read only their newest commits (`failure-modes` F113).
 
 **At L, review before the phase's last push; at any rung, before a push the user asks a review of**
 (`sins/lead.md`, code mode; `route_state.py <planning-dir> --phase <P> --activate --sins on` first
@@ -282,7 +299,10 @@ first-proposed fix that would have crashed at every launch (`failure-modes` F70)
 
 **Outward actions are the user's, each time.** A push, a PR closed or merged, a branch deleted, an
 issue closed, a release: ask for each when it happens — an earlier answer authorizes only what its
-option named. While a route is active the hook asks the user before each outward action it
+option named. A push's ask also names what its gate left out: each `skip:` ruling in force, a
+branch ruled `ungated` (its CI has not run), a head that passes as an identical-patch rebase (that
+tree was never gated: a change on the new base can still break it), a rebased head whose review
+must run again, and a standing `verdict-unrouted` flag. While a route is active the hook asks the user before each outward action it
 recognises, refuses one it cannot read until you restate it, and refuses both to every route agent
 (`gates.md`). **Why:** a lead closed nine dependency-update PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer
 (`failure-modes` F81).

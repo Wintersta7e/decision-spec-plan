@@ -36,6 +36,9 @@ user's machine) hold beside these.
   wave, each refused by the project's own hook).
 - ‹ADAPT: house rules — formatter hooks, the install or codegen step after a pull, test data,
   public-repo hygiene, and the project's rules on which suites run locally.›
+- **Naming and language:** ‹ADAPT: the names, language and register of new code, comments and test
+  texts — the project's current convention, stated even where a touched file follows an older one: a
+  group copies the names around it otherwise.›
 
 ## When your tasks include the plan's last
 

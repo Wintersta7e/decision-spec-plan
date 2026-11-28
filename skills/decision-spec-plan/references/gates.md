@@ -10,8 +10,11 @@ deliberate one could.
 **Establishes**: every commit a push sends has a gate log under `<planning-dir>/lanes/` whose first
 `sha=` line (within its first 20 lines) names that commit with `dirty=0`, and whose last `exit=`
 line is `exit=0`; with `--ci-harness <label>`, a second such log names the harness (except a push
-to a non-main branch, which starts the CI run); with `--sins on`, a seven-sins verdict with
-`blocking=0` covers the commits since the remote's tip. The check runs in git's pre-push hook, on
+to a non-main branch, which starts the CI run); with `--sins on` or `--review on`, a seven-sins or pair verdict with
+`blocking=0` covers the commits since the remote's tip. A commit with no log of its own passes when
+`git range-diff` pairs it in order as `=` with a gated head over merge-free ranges; a push to a
+branch ruled `ungated` needs no log (never main or the default branch, a tag or a delete); a
+`final:` check's log is needed on a push to main. The check runs in git's pre-push hook, on
 the exact refs git sends, and `gate.py` writes the log itself.
 
 **Does not establish**: that the logged command was the project's *full* gate (the `cmd=` line
@@ -24,7 +27,8 @@ main/master — record it with `git remote set-head <remote> -a`; and an exempti
 remote (a push by URL counts as each remote whose url or pushurl it is); that a rebase passed as its
 gated head (every patch `=` and the same patch-id) still works on its new base, or, on a push to a
 branch other than main, that the remote's main is where the local tracking ref says — a push to
-main, master or the remote's recorded HEAD branch, in any case, checks the remote's real tip. A push from outside Claude Code (a
+main, master or the remote's recorded HEAD branch, in any case, checks the remote's real tip; that CI ran before an `ungated` branch push; that a quote means
+the ruling it records; that a verdict came from the kind of review the marker names. A push from outside Claude Code (a
 terminal) is never checked. Git's pre-push hook checks every push where git runs it — the
 repository's own hooks directory (`--activate`) or a user-level `core.hooksPath` directory
 (`--install-pre-push`, on the user's answer). Where git runs no such hook (a project's hooks

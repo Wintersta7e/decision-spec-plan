@@ -56,7 +56,7 @@ checkers, read `references/bootstrap.md` first and build the minimum before stag
 | `scripts/plan_lint.py` · `scope_check.py` · `criteria_check.py` | Stage 2 and 4 gates |
 | `scripts/usage_report.py` | Every gate: the round's cost so far, per agent |
 | `scripts/route_state.py` | `--activate` (The route), `--budget` (Quota); its `--hook` is the in-flight block's state |
-| `scripts/gate.py` · `push_guard.py` | Run every gate through `gate.py`; the guard (git's pre-push hook) blocks a push no full gate passed |
+| `scripts/gate.py` · `push_guard.py` | Run every gate through `gate.py`; the guard (git's pre-push hook) blocks a push no full gate passed, but for Stage 5's exceptions |
 | `scripts/apply_markers.py` | Stage 1 markers: inserts the markers agent's JSON list |
 | `scripts/decision_check.py` | Stage 1 and the §1e review: SETTLED sources, requirement dimensions, finding dispositions; `--verifier` (`prompts.md` §1f) |
 
@@ -194,9 +194,9 @@ exits 0 — every criterion maps to a task and a test file — and you read ever
 its SHAs first-hand; no lane merges a file outside its plan (`scope_check.py --diff`) or a test it
 dropped, skipped or weakened unruled (`test_check.py`; at S, you run
 both before the push). Every outward action (push, PR, release) is asked for when it happens (F81), and a
-push sends only commits a full gate passed (`push_guard.py`). The seven sins review only really
+push sends only commits a full gate passed (`push_guard.py`) — except a check the user ruled skipped, a branch ruled `ungated` (CI, not yet run, is its gate), and an identical-patch rebase, never its review. The seven sins review only really
 large work: at L, the phase's last push; at any rung, a push the user asks a review of — `--sins on`
-before it, `off` after; past 30 commits, slice by slice (`sins/lead.md`, code mode; F70, F95).
+before it, `off` after (below L the user may pick two seats: `--review on`); past 30 commits, slice by slice (`sins/lead.md`, code mode; F70, F95).
 
 ## Lead mechanics
 

@@ -77,7 +77,8 @@ The route's working vocabulary, in reading order. Ids in `code` are the literal 
   **`gate.py`** with the commit (`sha=`), whether the tree was clean (`dirty=`), the command, its
   output and its status (`exit=`). Never written or edited by hand.
 - **Push guard** — `push_guard.py`, run as git's pre-push hook (installed by `--activate`): it holds
-  a push of any commit without a passing gate log (and, where configured, a CI-harness log and a
+  a push of any commit without a passing gate log (or an identical-patch rebase of a gated one; a
+  branch ruled `ungated` needs none) (and, where configured, a CI-harness log and a
   pre-push review). A Bash hook holds `--no-verify`, and checks every push command where the
   repository's hooks live elsewhere.
 - **CI harness** — a suite only CI runs (another database, another OS). With `--ci-harness`, every

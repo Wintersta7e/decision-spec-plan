@@ -17,19 +17,21 @@ the conversion from older figures: Sources, below.
 | Harvester | 0.9M | $3.60 | J, 2026-10-21..27 |
 | Decision agent | 0.8M | $3.20 | J |
 | Harvester or decision agent on the mechanical tier (Sonnet) | 0.3M | $1.20 | B, 2026-09-24..10-03 |
-| Framing, seam or S review, as an agent (the second model costs no Claude usage) | 0.6M | $2.40 | J (35 agents); H's S review agent the same |
+| Framing or seam review, as an agent (the second model costs no Claude usage) | 0.6M | $2.40 | J (35 agents) |
+| S review (`prompts.md` §1e), as an agent | 0.9M | $3.60 | route readings, two machines, v1.5.0, 2026-11-26 (J and H: 0.6M) |
 | Supersede markers · register folder | 0.2M · 0.4M | $0.80 · $1.60 | J |
 | Spec author · reconciler · plan author | 1.2M · 1.1M · 1.5M | $4.80 · $4.40 · $6.00 | J |
 | Stage 5 task group (`execution.md`) | 1.0M (p90 1.8M, max 3.2M) | $4.00 (p90 $7.20) | J, 210 groups |
 | Wave integrator | 0.6M | $2.40 | J |
 | Lead, Stage 5 | 0.2–0.4M per task group dispatched | $0.80–1.60 | F, 2026-10-14 |
 | Lead, one rung M or L run | 5–35M; ≈0.5M per agent dispatched, 32% of all cost | $20–140 | B; J |
-| Claim-only verifier (`prompts.md` §1f) | ~0.6M as a `dsp-deep` agent; 0 on the second model | ~$2.40 | unmeasured: the S review agent's figure |
+| Claim-only verifier (`prompts.md` §1f) | ~0.6M as a `dsp-deep` agent; 0 on the second model | ~$2.40 | unmeasured: J's review-agent figure |
 | Hunter (`prompts.md` §8) · a hunt of 5 hunters | ≈0.8M in 17–21 min · ≈4.0M | ≈$3.20 · ≈$16.00 | P11 benchmark, 2026-11-12 |
 | The suspects check (`prompts.md` §8c), one per hunt | ≈1.1M, +11–16 min after the hunters | ≈$4.40 | P11 benchmark, 2026-11-12 |
-| Hunter with the brief's three measured sections (`failure-modes` F111) · a hunt of 5 hunters | ≈1.0M in 8–15 min · ≈4.8M | ≈$4.00 · ≈$19.20 | live trial, one project, 2026-11-19 |
-| The suspects check after a hunt of 5 with those sections | ≈0.5–0.6M, +7–10 min after the last hunter | ≈$2.00–2.40 | live trial, one project, 2026-11-19 |
-| The fix-regression check (`prompts.md` §8b), one per fix round | ~0.6M | ~$2.40 | unmeasured: the claim-only verifier's figure |
+| Hunter with the brief's three measured sections (`failure-modes` F111) · a hunt of 5 hunters | ≈1.2M · ≈6.0M | ≈$4.80 · ≈$24.00 | route readings, v1.5.0, 2026-11-26; live trial 1.0M · 4.8M, one project, 2026-11-19 |
+| The suspects check after a hunt of 5 with those sections | ≈0.9–1.3M, +7–10 min after the last hunter | ≈$3.60–5.20 | route readings, v1.5.0, 2026-11-26; live trial 0.5–0.6M, one project, 2026-11-19 |
+| The fix-regression check (`prompts.md` §8b), one per fix round, a hunt's or a pre-push review's | ≈1.1–1.4M | ≈$4.40–5.60 | route readings, v1.5.0, 2026-11-26 |
+| Pre-push pair (`prompts.md`, `execution.md`), one round per slice | ≈2.0M (2 × ≈1.0M) | ≈$8.00 | unmeasured: two seats at the review-agent figure |
 | Rung S review of a merge request, no harvester | ≈2.6M (0.9–5.8M) | ≈$10.40 | J |
 | Rung S review, all | 4.2M (1.6–10.8M); with a harvester 4.9–8.0M (`failure-modes` F87) | $16.80 | I, 2026-10-07..20 |
 | **Rung S build, with execution** | **5.0M in 72 min** — lead 1.8M, 7 agents 3.1M | **$20.32** | **r5 clean room, 2026-11-02** |
