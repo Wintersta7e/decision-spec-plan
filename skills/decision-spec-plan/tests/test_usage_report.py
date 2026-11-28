@@ -374,6 +374,31 @@ class UsageReport(support.Route):
             and support.grep(out, "^agent .*claude-sonnet-5-5 *-  *agent-ay$"),
             out,
         )
+        self.ok(
+            "AC-P13-5-17: a mid-run change and no effort are not at high",
+            support.grep(out, "^effort 2 of 2 agents not at high: agent-ax, agent-ay$"),
+            out,
+        )
+        for session, efforts in (("u4", ("medium", "", "high")), ("u5", ("high",) * 3)):
+            self.append(udir / f"{session}.jsonl", erec(-30, f"{session}l", "high"))
+            (udir / session / "subagents").mkdir(parents=True)
+            for i, effort in enumerate(efforts):
+                self.append(
+                    udir / session / "subagents" / f"agent-a{i}.jsonl",
+                    *(erec(-20 + k, f"{session}{i}{k}", effort) for k in range(3 - i)),
+                )
+        out = self.usage("u4", "--project-dir", udir, "--top", "1").out
+        self.ok(
+            "AC-P13-5-17: every agent counted, --top 1 or not, named in printed order",
+            support.grep(out, "^effort 2 of 3 agents not at high: agent-a0, agent-a1$"),
+            out,
+        )
+        out = self.usage("u5", "--project-dir", udir).out
+        self.ok(
+            "every agent at high: none named",
+            support.grep(out, "^effort 0 of 3 agents not at high$"),
+            out,
+        )
 
     def task_groups(self) -> None:
         """--groups: a task group's context at its first edit, its peak and tasks.
@@ -877,6 +902,77 @@ class ContextStop(support.Sandbox):
                 for m in (usage_report, agent)
             ),
         )
+
+
+def mrec(offset: float, request: str, model: str, usage: dict[str, int]) -> str:
+    """An assistant turn of model (none when empty) with usage."""
+    message: dict[str, object] = {"id": request, "content": [], "usage": usage}
+    if model:
+        message["model"] = model
+    r = {"type": "assistant", "timestamp": ts(offset), "requestId": request}
+    return jline({**r, "message": message})
+
+
+class ModelIdentity(support.Sandbox):
+    """Each model family's price, and every name priced as Opus without a match."""
+
+    def test_model_identity(self) -> None:
+        """AC-P13-5-15: Opus and Fable priced by family; an unknown name is named."""
+        pdir = self.HOME / ".claude/projects/m"
+        (pdir / "wr/subagents").mkdir(parents=True)
+        reads = {"cache_read_input_tokens": 10_000_000}
+        million = {"cache_read_input_tokens": 1_000_000}
+        self.append(pdir / "op.jsonl", mrec(-50, "o1", "claude-opus-5-5", reads))
+        self.append(pdir / "fr.jsonl", mrec(-50, "f1", "claude-fable-5-2", reads))
+        self.append(
+            pdir / "fi.jsonl",
+            mrec(-50, "f2", "claude-fable-5-2", {"input_tokens": 100_000}),
+        )
+        # an unknown name totalled over the lead and its agents; a turn with no
+        # tokens is no request priced
+        self.append(pdir / "wr.jsonl", mrec(-50, "w1", "claude-wren-1", million))
+        self.append(
+            pdir / "wr/subagents/agent-aw.jsonl",
+            mrec(-40, "w2", "claude-wren-1", million),
+            mrec(-30, "w3", "claude-wren-1", {"output_tokens": 0}),
+        )
+        self.append(pdir / "no.jsonl", mrec(-50, "n1", "", million))
+        for session, total, unknown in (
+            ("op", "0.5M", None),
+            ("fr", "0.5M", None),
+            ("fi", "0.2M", None),
+            ("wr", "0.1M", "claude-wren-1 priced as Opus: 2 requests"),
+            ("no", "0.1M", "- priced as Opus: 1 requests"),
+        ):
+            out = self.py(UR, session, "--project-dir", pdir, merge=True).out
+            named = [ln for ln in out.split("\n") if ln.startswith("unknown model")]
+            self.ok(
+                f"{session}: total {total}, unknown model {unknown}",
+                support.grep(out, f"^total {total} ")
+                and named == ([f"unknown model {unknown}"] if unknown else []),
+                out,
+            )
+
+    def test_rates_named_in_costs(self) -> None:
+        """AC-P13-5-16: costs.md's rates sentence names every family's price."""
+        import usage_report  # imported lazily by the budget (TID253)
+
+        costs = support.PLUGIN / "references/costs.md"
+        text = costs.read_text(encoding="utf-8")
+        start = text.index("**Rates.**")
+        para = text[start : text.find("\n\n", start)].replace("\n", " ")
+        checked = 0
+        for family, factor, _read in usage_report.MODELS:
+            name = family.capitalize()
+            self.ok(
+                f"costs.md's rates name {name} at x{factor:g}",
+                f"Units are {name} " in para
+                if factor == 1.0
+                else re.search(rf"{name} \d+\.\d+ ×{factor:g}\b", para) is not None,
+                para,
+            )
+            checked += 1
+        self.ok(f"families checked against costs.md: {checked}", checked > 0)
 
 
 if __name__ == "__main__":

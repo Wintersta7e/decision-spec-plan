@@ -9,8 +9,10 @@ role's tier can be judged afterwards. Units are Opus 5.5 input tokens — 1M uni
 about $4 at API prices (read 2026-10-17): 5-minute cache write x1.25, 1-hour cache write
 x2, output x5, cache read x0.05; Sonnet 5.5 costs x0.5 of that with the same cache-read
 share, Haiku 5.5 x0.025 (x0.125 for a prompt over 100k tokens) with cache reads at x0.1
-of its input. Before 2026-10-17 the units read cache at x0.1 and Sonnet at x0.6
-(costs.md has the conversion). Output is a lower bound: transcripts store thinking
+of its input, Fable 5.2 x2 with cache reads at x0.025 of its input (read 2026-11-03); a
+model no family names is priced as Opus and named on an `unknown model` line. Before
+2026-10-17 the units read cache at x0.1 and Sonnet at x0.6 (costs.md has the
+conversion). Output is a lower bound: transcripts store thinking
 redacted and streamed snapshots undercount it.
 
 Usage:
@@ -31,6 +33,8 @@ the repository is `--repo`'s, else the one the lead's route was activated for
 none of their 28 and 118. A worktree removed from inside the checkout still counts; one
 removed from beside it does not, as nothing it recorded tells it from another clone
 named alike.
+After the agent lines, `effort <k> of <n> agents not at high` counts every agent whose
+requests ran at anything but `high` alone, and names them.
 `--groups` adds a line per `exec-` agent: a task group (`exec-<plan-id>-g<n>`) shows its
 context at its first edit, its peak, the plan tasks it finished (its dispatch's `Your
 tasks:` list against its last checkpoint's `Next task:`), the context each task added
@@ -55,9 +59,14 @@ from dsp_route import transcript
 from dsp_route.common import CONTEXT_STOP, NEXT
 
 WEIGHTS = {"input": 1.0, "write_5m": 1.25, "write_1h": 2.0, "output": 5.0}
-# (model family, price against Opus 5.5, cache read against the model's input); Opus
-# otherwise.
-MODELS = (("haiku", 0.025, 0.1), ("sonnet", 0.5, 0.05))
+# (model family, price against Opus 5.5, cache read against the model's input); a model
+# no family names is priced at OPUS, the fallback, and named in the report
+MODELS = (
+    ("haiku", 0.025, 0.1),
+    ("sonnet", 0.5, 0.05),
+    ("fable", 2.0, 0.025),
+    ("opus", 1.0, 0.05),
+)
 OPUS = (1.0, 0.05)
 HAIKU_LONG = 100_000
 CACHE_LIFE = 300  # seconds: the default prompt-cache lifetime
@@ -82,6 +91,9 @@ class Row(TypedDict):
     effort: str
     first: str | None
     last: str | None
+    # requests with tokens priced as Opus because no family names their model ("-":
+    # none recorded)
+    unknown: dict[str, int]
 
 
 class Agent(Row):
@@ -129,16 +141,22 @@ class Args(argparse.Namespace):
     repo: pathlib.Path | None = None
 
 
+def family(model: str | None) -> tuple[str, float, float] | None:
+    """Return the MODELS row whose family the model's name holds, None for no match."""
+    return next((row for row in MODELS if row[0] in (model or "")), None)
+
+
 def rates(model: str | None, prompt: int) -> tuple[float, float]:
     """Return (price factor, cache-read weight) of one request.
 
-    A Haiku prompt over 100k costs 5x.
+    A Haiku prompt over 100k costs 5x; a model no family names is priced as Opus.
     """
-    for family, factor, read in MODELS:
-        if family in (model or ""):
-            long = family == "haiku" and prompt > HAIKU_LONG
-            return (factor * 5 if long else factor), read
-    return OPUS
+    row = family(model)
+    if row is None:
+        return OPUS
+    name, factor, read = row
+    long = name == "haiku" and prompt > HAIKU_LONG
+    return (factor * 5 if long else factor), read
 
 
 def scan(path: pathlib.Path, since: str | None, until: str | None = None) -> Row:
@@ -148,6 +166,7 @@ def scan(path: pathlib.Path, since: str | None, until: str | None = None) -> Row
     contexts: list[int] = []
     model = None
     efforts: list[str] = []
+    unknown: dict[str, int] = {}
     first = last = None
     for q in transcript.requests(path, since, until):
         stamp = q["stamp"]
@@ -158,6 +177,8 @@ def scan(path: pathlib.Path, since: str | None, until: str | None = None) -> Row
         last = stamp or last
         fresh, write_all, write_1h = q["fresh"], q["write_all"], q["write_1h"]
         read, out = q["read"], q["out"]
+        if fresh + write_all + read + out > 0 and family(model) is None:
+            unknown[model or "-"] = unknown.get(model or "-", 0) + 1
         factor, read_weight = rates(model, fresh + write_all + read)
         writes = factor * (
             WEIGHTS["write_5m"] * (write_all - write_1h)
@@ -189,6 +210,7 @@ def scan(path: pathlib.Path, since: str | None, until: str | None = None) -> Row
         "effort": "/".join(efforts) or "-",
         "first": first,
         "last": last,
+        "unknown": unknown,
     }
 
 
@@ -327,6 +349,18 @@ def subagents(
     return agents
 
 
+def unknown_lines(rows: Sequence[Row]) -> list[str]:
+    """Return a line per model no family matched, its requests over rows, by name."""
+    unknown: dict[str, int] = {}
+    for row in rows:
+        for name, n in row["unknown"].items():
+            unknown[name] = unknown.get(name, 0) + n
+    return [
+        f"unknown model {name} priced as Opus: {unknown[name]} requests"
+        for name in sorted(unknown)
+    ]
+
+
 def describe(row: Row) -> str:
     """Return a row's units, turns and mean and peak context, flagged LONG if so."""
     turns = len(row["contexts"])
@@ -435,13 +469,20 @@ def main() -> int:
         f"{sdk_units / 1e6:.1f}M"
     )
     print(f"lead   {describe(lead)}  effort {lead['effort']}")
-    for row in sorted(agents, key=lambda a: -a["units"])[: args.top]:
+    ordered = sorted(agents, key=lambda a: -a["units"])
+    for row in ordered[: args.top]:
         print(
             f"agent  {describe(row)}  {str(row['model'])[:18]:18s}  "
             f"{row['effort']:11s}  {row['label'][:60]}"
         )
     if len(agents) > args.top:
         print(f"... {len(agents) - args.top} more agents")
+    # every dispatch names effort high: a mid-run change or none is a dispatch error
+    off = [a["name"] or a["label"] for a in ordered if a["effort"] != "high"]
+    print(
+        f"effort {len(off)} of {len(agents)} agents not at high"
+        + (f": {', '.join(off)}" if off else "")
+    )
     if args.groups:
         print(
             "\n".join(group_lines(agents, args.since, args.until))
@@ -461,6 +502,8 @@ def main() -> int:
             "started through the Agent SDK in this project and its worktrees "
             "(entrypoint sdk-*)"
         )
+    for line in unknown_lines((lead, *agents, *sdk)):
+        print(line)
     print(
         f"LONG = more than {LONG_TURNS} turns or a mean context above "
         f"{LONG_CONTEXT // 1000}k per turn"

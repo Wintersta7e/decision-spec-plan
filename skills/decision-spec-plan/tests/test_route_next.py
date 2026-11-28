@@ -142,6 +142,13 @@ class Next(_Next):
             and r.out.count("ETA exec-p1-0") == len(calls),
             r.out,
         )
+        high = [n for n, c in calls.items() if c.get("effort") == "high"]
+        print(f"calls naming effort high: {len(high)} of {len(calls)}")  # noqa: T201
+        self.ok(
+            "AC-P13-5-14: every call names effort high",
+            calls and len(high) == len(calls),
+            r.out,
+        )
         self.ok("a lane waiting on a plan", "p1-03: waits for p1-01" in r.out, r.out)
         self.ok(
             "a checkpoint with no Next task line",

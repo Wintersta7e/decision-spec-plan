@@ -64,12 +64,12 @@ and record each review's in the handoff.
 ## Sources
 
 **Rates.** Units are Opus 5.5 input tokens: cache read ×0.05, 5-minute cache write ×1.25, 1-hour ×2,
-output ×5; Sonnet 5.5 ×0.5 of that, Haiku 5.5 ×0.025 (`usage_report.py`). Every run set below was
-measured in the older units (cache read ×0.1, Sonnet ×0.6) and is converted by its role's ratio of
-new to old units, measured on 324 local route agents and 17 leads (2026-10-17): task group 0.59,
-integrator 0.60, harvester 0.62, sin reviewer 0.64, decision agent 0.65, plan author 0.66, spec
-author and register folder 0.68, lead 0.69, reconciler 0.72, framing or seam review 0.74, markers
-0.93; a mechanical (Sonnet) role ×0.83 more. The `failure-modes` evidence stays in the older units.
+output ×5; Sonnet 5.5 ×0.5 of that, Haiku 5.5 ×0.025, Fable 5.2 ×2 (cache read ×0.025 of its
+input; `usage_report.py`). Every run set below was measured in the older units (cache read ×0.1,
+Sonnet ×0.6) and is converted by its role's ratio of new to old units, measured on 324 local route
+agents and 17 leads (2026-10-17): task group 0.59, integrator 0.60, harvester 0.62, sin reviewer
+0.64, decision agent 0.65, plan author 0.66, spec author and register folder 0.68, lead 0.69,
+reconciler 0.72, framing or seam review 0.74, markers 0.93; a mechanical (Sonnet) role ×0.83 more. The `failure-modes` evidence stays in the older units.
 Run sets H, G and the r5 clean room were measured in today's units.
 
 **Run sets, per role** (converted):

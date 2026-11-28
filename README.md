@@ -307,8 +307,8 @@ Developed and tested on Linux (WSL2). macOS and native Windows are untested.
 
 ```
 skills/decision-spec-plan/
-├── SKILL.md              the lead's instructions (kept under 19,000 characters)
-├── agents/               dsp-deep (the session's model) and dsp-mechanical (Sonnet, high effort)
+├── SKILL.md              the lead's instructions (kept under 19,300 characters)
+├── agents/               dsp-deep (the session's model, high effort) and dsp-mechanical (Sonnet, high effort)
 ├── references/           briefs, prompts, templates, costs, execution, the failure-mode log
 ├── scripts/              hooks, stage checkers and the dsp_monitor server (Python, standard library only), with its one HTML page
 ├── hooks/hooks.json      hook wiring

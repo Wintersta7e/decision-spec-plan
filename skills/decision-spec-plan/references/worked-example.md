@@ -15,7 +15,7 @@ any question: "take your recommended option and record it as a default". No push
 ## The announcement and `--activate`
 
 From the handoff: "rung S; ~10M units (lead ~3M, S review 0.6M, 5 groups × 1.0M, lead
-0.3M/group); 1¾–2 h. Models: all `dsp-deep`, Opus 5.5, session effort." Each figure is a
+0.3M/group); 1¾–2 h. Models: all `dsp-deep`, Opus 5.5, effort high." Each figure is a
 `costs.md` median (S review agent 0.6M, task group 1.0M, lead 0.2–0.4M per group), about $40 at $4
 a unit. The prompt was the go-ahead, so the lead registered the route at once:
 

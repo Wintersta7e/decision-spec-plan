@@ -30,8 +30,8 @@ verification** (a ruling on an unverified claim propagates into every plan).
 **Any task fits** (a bug, a bug hunt, a question): `tasks.md` gives each its shape. Route the task the user named, never the nearest stage.
 
 **Say which, why, the headcount, the models and the cost** — agents per stage, summed; the model
-and effort you picked for each role, with a one-line reason (`prompts.md` header: the session's model
-and effort unless the task calls for another pair); each stage's wall-clock and each role's cost per `references/costs.md`, summed — never an
+and effort you picked for each role, with a one-line reason (`prompts.md` header: the session's model unless the role's row names another;
+`effort: "high"` on every dispatch); each stage's wall-clock and each role's cost per `references/costs.md`, summed — never an
 estimate. **Name every other active route on the account** (`--activate` lists them; Quota, below).
 **At M and L, wait for the user's go-ahead before the first dispatch** — once, not per stage; the
 answer may stop the round, cut a role, or change a role's model or effort (`failure-modes` F45,

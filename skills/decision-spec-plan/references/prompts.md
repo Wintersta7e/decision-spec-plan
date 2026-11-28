@@ -4,34 +4,36 @@ Every dispatch is `run_in_background: true`, all independent ones in **one messa
 message; a spawn that returns "Lock file is already being held" never started, so dispatch it again
 (`failure-modes` F65). **You pick each dispatch's model and effort** by what it must get right:
 `subagent_type: "decision-spec-plan:dsp-deep"` (`<skill-dir>/agents/dsp-deep.md`, a restricted tool list; the plugin qualifies the name) with the Agent
-call's `model` (omitted: the session's) and `effort`. Announce each role's pair with a one-line reason beside the rung and
+call's `model` (omitted: the session's) and `effort: "high"`. Announce each role's pair with a one-line reason beside the rung and
 headcount (SKILL.md, "Pick a rung"); the user may overrule any before the first dispatch. The second
 model keeps its own configuration.
 
 | Role | Default | The cheaper pair (`model: "sonnet"`, `effort: "high"`) |
 |---|---|---|
-| Framing, seam, S and docs reviews as an agent; the seven-sins reviewers | the session's model and effort | never: a Sonnet docs review passed a commit message that a deep review rated Major (F88) |
-| Decision agents | the session's model and effort | only a narrow docs or convention decision that cites no code fact and places no other decision's output: a Sonnet placement ruling (which commit holds what) drew a seam blocker and was rewritten (F88) |
-| Spec and design harvesters; supersede markers; the register folder | the session's model and effort | allowed with a reason, and you check the output against its inputs: live runs did as well as deep peers (F88), one replay dropped items (F45) |
-| Code harvester, spec authors, reconcilers, plan authors, Stage 5 task groups, integrators | the session's model and effort | never measured on Sonnet |
-| A bug hunt's `hunt-` seats: hunters (§8), the fix-regression check (§8b), the suspects check (§8c) | the session's model and effort | never: unmeasured |
+| Framing, seam, S and docs reviews as an agent; the seven-sins reviewers | the session's model | never: a Sonnet docs review passed a commit message that a deep review rated Major (F88) |
+| Decision agents | the session's model | only a narrow docs or convention decision that cites no code fact and places no other decision's output: a Sonnet placement ruling (which commit holds what) drew a seam blocker and was rewritten (F88) |
+| Spec and design harvesters; supersede markers; the register folder | the session's model | allowed with a reason, and you check the output against its inputs: live runs did as well as deep peers (F88), one replay dropped items (F45) |
+| Code harvester, spec authors, reconcilers, plan authors, Stage 5 task groups, integrators | the session's model | never measured on Sonnet |
+| A bug hunt's `hunt-` seats: hunters (§8), the fix-regression check (§8b), the suspects check (§8c) | the session's model | never: unmeasured |
 
-**Effort.** By default omit `effort`: the dispatch takes the session's `/effort` and follows it when
-the user changes it mid-run (measured: a task group went from `xhigh` to `high` with its lead).
-Depart from the default wherever the task calls for it, with a one-line reason in the announcement:
-`effort: "xhigh"` for a role whose call is hard to get right (a concurrency or distributed-state
-decision, conflicting hypotheses, a cross-component seam), less for the cheaper rows above. Every
-measured run used `xhigh` for every role, so a session at `high` is itself unmeasured (run set I):
-record each agent's model and effort with its cost in the handoff (`usage_report.py` prints both). A Workflow script picks
-the pair with `agentType: 'decision-spec-plan:dsp-deep'` (the session's model and effort) or `'decision-spec-plan:dsp-mechanical'`
+Haiku has no role until a replay holds.
+
+**Effort.** Every dispatch names `effort: "high"` — every role, every model, the calls `--next`
+prints, the cheaper pair; never omitted, never `xhigh`. An omitted effort follows the session only
+on the session's model: a dispatch on another model without one ran at medium. A named effort does
+not follow a mid-run `/effort` change. Every `costs.md` run set was measured at `xhigh`, so a route
+at `high` is priced on unmeasured figures (run set I): record each agent's model and effort with
+its cost in the handoff (`usage_report.py` prints both); an agent whose effort is not `high` is a
+dispatch error: name it in the handoff. A Workflow script picks
+the pair with `agentType: 'decision-spec-plan:dsp-deep'` (the session's model, effort high) or `'decision-spec-plan:dsp-mechanical'`
 (Sonnet, high) in the `agent()` options. **Why `dsp-deep` is a named agent:** `general-purpose` carries every tool schema and the skill listing, so its first turn started
 at 29.5k tokens against 15.1k for `dsp-deep` (same headless session, same prompt, 2026-10-06;
 40.8k for `general-purpose` from an interactive session; another machine: 55.9k against 40.9k), and every later turn re-sends the difference. A role that needs a
 tool outside the list (a browser MCP) is dispatched as `general-purpose`.
 
-**Why the default is the session's model.** Every recorded run used it, and a written model alias can resolve to another version or a smaller context window than the session's.
+**Why the default is the session's model.** Every measured route run used it, and a written model alias can resolve to another version or a smaller context window than the session's.
 **Three roles were replayed on `sonnet` against a session-model control over one finished phase
-(2026-09-29); none held.** Markers: 66 of the original's 77 (file, ruling) pairs to the control's
+(2026-09-29) at the effort of the time (medium by a later reading); none held.** Markers: 66 of the original's 77 (file, ruling) pairs to the control's
 73, and one sequencing ruling missing from all five files that carried it. Design harvester: 14 of
 the decision round's 20 open questions fully covered to the control's 20, missing one that became a
 spec cluster. Register fold: the checker's table copied exactly, but 38 of 45 moved criteria to the
@@ -44,6 +46,12 @@ the cheaper tier **and on the session setting as a control** — inputs drift, a
 from the next (the control reproduced 88% of the original's markers); compare at the unit the next
 stage reads (ruling per file, criterion, open question), never raw counts and never an agent's own
 tally (one reported 242 markers and wrote 230); print both counts and every difference.
+
+A replay runs three arms — `sonnet`, `haiku` and the session's model as the control — each at
+`effort: "high"`, 2 runs each. A candidate holds when each of its runs covers at least the weaker
+control run's units, misses no unit both control runs carry, and reports a tally equal to its file.
+Two runs per arm detect only a loss larger than the controls' spread; print that spread with every
+result.
 
 Before dispatching on a copied brief, compare its unmarked text with the template's and print two
 counts: lines rewritten because false for this project (each named), and unmarked paragraphs
