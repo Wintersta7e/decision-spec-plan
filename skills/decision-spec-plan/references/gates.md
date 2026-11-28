@@ -54,7 +54,7 @@ glob or a computed path. It reads what a command says, not why.
 | Hold | Limit |
 |---|---|
 | A Stage 5 wave's dispatches wait for a recorded budget and the user's answer | Headless (`claude -p`) has no user, so it holds nothing: cap the run with `--max-budget-usd` |
-| `gh` writes (merge, close, release, repo, `gh api` writes) and remote branch deletes ask the user; agents may not run them | Only the commands it names |
+| `gh` writes (merge, close, release, repo, `gh api` writes; `gh pr create`, `gh issue comment`, `gh repo create`, `gh workflow run`), `glab mr merge`, `glab release create` and remote branch deletes ask the user; agents may not run them | Only the commands it names |
 | A command that may set a bypass (`DSP_SKIP_PUSH_GUARD`, `DSP_SKIP_REVIEW`) asks the user, naming the one it skips; an agent's is blocked. Naming it in a search, a log query, a commit message or a comment is no bypass | Reads assignments, setter builtins, aliases and NAME=value words, quotes removed: a bypass in a file the command writes as a heredoc and sources, a name assembled from pieces, held in a `for` list or set by arithmetic (`(( NAME = 1 ))`) reaches git's hook unseen. Where git's hook is installed, a review skip is asked before the hook checks the gate; the hook still holds an ungated commit |
 | An agent ending its turn while its own background job runs is sent back, twice per job at most | Reads the agent's transcript |
 | A task group past 200k context is told to finish and return | Reads the agent's transcript |
@@ -62,11 +62,17 @@ glob or a computed path. It reads what a command says, not why.
 
 ## When a hook itself fails
 
-Every check that throws lets the call through: a broken install must not stop every session's
-tool calls, so no hook carries `onFailure: "block"`. The one exception is the push: while a route is
-active, the Bash hook blocks a push-shaped command it failed to read, and the pre-push hook holds a
-route's pushes when the guard it calls is gone (the plugin moved or was removed: re-run
-`--activate`).
+A check that fails lets the call through: a broken install must not stop every session's tool
+calls, so no hook carries `onFailure: "block"`. While a route is active, a check whose pass would
+let a push, an outward action or a find-only agent's write through holds instead: the Bash hook
+blocks a push-shaped command it failed to read, and the pre-push hook holds a route's pushes when
+the guard it calls is gone (the plugin moved or was removed: re-run `--activate`). Every git call of
+one hook run shares a 30 s deadline (`HOOK_GIT_SECONDS`), so a hung git never stalls a tool call:
+past it the Bash hook blocks the command, the pre-push hook holds the push, and
+`route_state.py --hook` refuses a review comment, a hand-written gate log and a `hunt-` agent's call
+and holds the outward check (an agent refused, the lead asked), each naming the timeout. A check
+that only reports, or holds for the route's discipline, passes at the deadline as on any other
+failure.
 
 ## What depends on Claude Code internals
 

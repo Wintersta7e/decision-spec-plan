@@ -18,8 +18,7 @@ Shapes held past the inert forms (F81):
 Not held, known gaps (a backstop, not a sandbox): a computed command name (`$S`, `$PY -m
   pytest`); wrapper options the runner tables do not parse (`sudo -Eu`, `sudo --user`,
   `env --default-signal=`); `su -c` and `ssh` bodies; a `git -c alias.*=!…`; a script
-  the reader cannot open (a missing path) and `source "$F"`; `gh pr create`/`issue
-  create`.
+  the reader cannot open (a missing path) and `source "$F"`; `gh issue create`.
 """
 
 import functools
@@ -34,13 +33,15 @@ from .common import as_dict
 
 # Outward actions on the hosted repository: the lead asks the user each time and a route
 # agent never runs one (F81). Each noun and verb may have any options between them, as
-# gh accepts. A false match only asks.
+# gh and glab accept. A false match only asks.
 GH_ACTIONS = {
-    "pr": {"close", "merge"},
-    "issue": {"close", "delete"},
+    "pr": {"close", "create", "merge"},
+    "issue": {"close", "comment", "delete"},
     "release": {"create", "delete", "edit", "upload"},
-    "repo": {"delete", "archive", "rename"},
+    "repo": {"archive", "create", "delete", "rename"},
+    "workflow": {"run"},
 }
+GLAB_ACTIONS = {"mr": {"merge"}, "release": {"create"}}
 # How much of an action and of its command a hold quotes.
 EXCERPT = 120
 # The commands that post a review comment or note: each tool's noun and verbs, and the
@@ -211,28 +212,32 @@ def _positional(rest: Sequence[str]) -> list[str]:
     return verb
 
 
-def _gh_outward(cmd: shell_cmd.Cmd) -> bool:
-    """Return whether cmd, a `gh` command, acts on the hosted repository."""
+def _forge_action(cmd: shell_cmd.Cmd, actions: Mapping[str, set[str]]) -> bool:
+    """Return whether cmd, a `gh` or `glab` command, runs a noun and verb of actions."""
     rest = cmd.argv[1:]
-    if "--delete-branch" in rest:
-        return True
-    verb = _positional(rest)
     if cmd.loose:
         # words read from text the reader could not follow: a noun with its verb
         # anywhere after
         last = {w: i for i, w in enumerate(rest)}
-        if any(
-            w in GH_ACTIONS and any(last.get(v, -1) > i for v in GH_ACTIONS[w])
+        return any(
+            w in actions and any(last.get(v, -1) > i for v in actions[w])
             for i, w in enumerate(rest)
-        ):
-            return True
-    elif verb[:1] != ["api"]:
-        return len(verb) > 1 and verb[1] in GH_ACTIONS.get(verb[0], ())
-    return "api" in rest and _gh_api(rest, verb)
+        )
+    verb = _positional(rest)
+    return len(verb) > 1 and verb[1] in actions.get(verb[0], ())
+
+
+def _gh_outward(cmd: shell_cmd.Cmd) -> bool:
+    """Return whether cmd, a `gh` command, acts on the hosted repository."""
+    rest = cmd.argv[1:]
+    if "--delete-branch" in rest or _forge_action(cmd, GH_ACTIONS):
+        return True
+    verb = _positional(rest)
+    return (cmd.loose or verb[:1] == ["api"]) and "api" in rest and _gh_api(rest, verb)
 
 
 def outward_cmd(cmd: shell_cmd.Cmd) -> bool:
-    """Return whether cmd, from a `gh`, `git` or publisher's word on, acts outward.
+    """Return whether cmd, a `gh`, `glab`, `git` or publisher's command, acts outward.
 
     A computed body (Body) may be any command. Loose, a publisher's words have no inert
     subcommand: every computed word may be the verb.
@@ -253,6 +258,8 @@ def outward_cmd(cmd: shell_cmd.Cmd) -> bool:
         )
     if cmd.name == "gh":
         return _gh_outward(cmd)
+    if cmd.name == "glab":
+        return _forge_action(cmd, GLAB_ACTIONS)
     # remote refs deleted by `git push`: --delete, -d (alone or grouped), --prune,
     # --mirror, or a refspec with no source (`:<ref>`, `+:<ref>`)
     g = shell_cmd.git_args(cmd)

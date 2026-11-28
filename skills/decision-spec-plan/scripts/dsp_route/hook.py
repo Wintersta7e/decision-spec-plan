@@ -17,6 +17,7 @@ import time
 from collections.abc import Mapping
 from typing import cast
 
+from . import common
 from .common import (
     EDITS,
     EXEC,
@@ -165,18 +166,48 @@ def _outward_hold(event: Mapping[str, object], entry: RegistryEntry) -> int | No
 
 
 def _review(event: Mapping[str, object], entry: RegistryEntry) -> int | None:
-    """Return the deny of a review post the route holds, else None (F104)."""
-    from .holds import review_hold, unrecorded_review
+    """Return the deny of a review post the route holds, else None (F104).
+
+    A check stopped at the deadline holds the post, for the lead and an agent alike;
+    one that failed otherwise passes it.
+    """
     from .outward import review_post
 
-    if not (post := checked(review_post, event, entry)):
+    post, error = failed_closed(review_post, event, entry)
+    if error == common.timed_out():
+        command = (as_dict(event.get("tool_input")) or {}).get("command")
+        return _unfinished(" ".join(str(command or event.get("tool_name")).split()))
+    if not post:
         return None
+    return _review_held(post, entry)
+
+
+def _review_held(post: tuple[str, bool], entry: RegistryEntry) -> int | None:
+    """Return the deny of review_post's post while the route holds it (F104)."""
+    from .holds import review_hold, unrecorded_review
+
     act, shaped = post
-    if held := checked(review_hold, entry):
+    held, error = failed_closed(review_hold, entry)
+    if error == common.timed_out():
+        return _unfinished(act)
+    if held:
         return deny(f"`{act}` posts a review comment; {held}")
-    if shaped and (why := checked(unrecorded_review, entry)):
-        return deny(f"`{act}` posts a review; {why}")
-    return None
+    if not shaped:
+        return None
+    why, error = failed_closed(unrecorded_review, entry)
+    if error == common.timed_out():
+        return _unfinished(act)
+    return deny(f"`{act}` posts a review; {why}") if why else None
+
+
+def _unfinished(act: str) -> int:
+    """Deny the review post act, its check stopped at the deadline (TD4); 0."""
+    from .outward import EXCERPT
+
+    return deny(
+        f"`{act[:EXCERPT]}` posts a review comment; its check did not finish "
+        f"({common.timed_out()}), so it cannot pass the post — retry it (F104)."
+    )
 
 
 def _pre_tool_use(
@@ -187,7 +218,10 @@ def _pre_tool_use(
 
     if (refused := _review(event, entry)) is not None:
         return refused
-    if how := checked(gate_log_edit, event):
+    how, error = failed_closed(gate_log_edit, event)
+    if error == common.timed_out():
+        how = f"this call may write a gate log, and its check did not finish ({error})"
+    if how:
         return deny(
             f"{how}: a gate log holds only what the gate printed — it is the evidence "
             "a push and a lane return are judged on. Re-run the gate through the "
@@ -575,6 +609,12 @@ def hook() -> int:
         if line := checked(unloaded, event):
             emit(name, line)
             return 0
-    if not session or _switched_off(name, event) or not entry_path.exists():
-        return 0
-    return _registered(name, event, session, entry_path, t0)
+    if session and not _switched_off(name, event) and entry_path.exists():
+        # every git call of the run shares one deadline; one that reaches here was
+        # outside every check (the report): it passes, as a failing report does
+        with (
+            contextlib.suppress(common.GitDeadlineError),
+            common.git_deadline(common.HOOK_GIT_SECONDS),
+        ):
+            return _registered(name, event, session, entry_path, t0)
+    return 0

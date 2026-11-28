@@ -247,6 +247,48 @@ def tool(name: str, command: str = "", agent: str = "") -> str:
     return ev("PreToolUse", "s1", f'"tool_name":"{name}","tool_input":{inp}{who}')
 
 
+# Each publishes to the hosted repository: asked of the lead, refused to an agent. No
+# word holds a regex metacharacter but `.`, so each is its own pattern.
+FORGE_WRITES = (
+    "gh pr create --title x --body y",
+    "gh -R o/r issue comment 5 --body ok",
+    "gh repo create o/new --private",
+    "gh workflow run ci.yml --ref main",
+    "glab mr merge 5 --squash",
+    "glab release create v1.0",
+)
+# ...and none of these does
+FORGE_READS = (
+    "gh pr view 5",
+    "gh issue list --label comment",
+    "gh repo view o/r",
+    "gh workflow list",
+    "glab mr view 5",
+    "glab release list",
+)
+
+
+class ForgeHolds(support.Route):
+    """Six forge write subcommands held by the outward check (AC-P13-2-13)."""
+
+    def test_forge_holds(self) -> None:
+        """Each write asks the lead and denies an agent; each read passes."""
+        rows = 0
+        for command in FORGE_WRITES:
+            _ = self.hook(
+                f"ask:`{command}`.*the user approves it here", tool("Bash", command)
+            )
+            _ = self.hook(
+                f"deny:`{command}`.*a route agent never runs one",
+                tool("Bash", command, "aexec-x-1"),
+            )
+            rows += 2
+        for command in FORGE_READS:
+            _ = self.hook("silent", tool("Bash", command))
+            rows += 1
+        self.ok(f"{rows} forge rows", rows == 6 + 6 + 6)
+
+
 # Each posts a review comment or note to GitHub or GitLab.
 POSTS = (
     "gh pr comment 5 --body ok",

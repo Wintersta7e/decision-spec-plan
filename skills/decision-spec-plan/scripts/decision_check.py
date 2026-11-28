@@ -68,8 +68,6 @@ Exit 0 when every check holds, 1 with each failure listed, 2 when the index is m
 import argparse
 import pathlib
 import re
-import shutil
-import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
@@ -441,13 +439,13 @@ def dispositions(
 
 
 def changed_files(repo: str, span: str) -> tuple[list[str] | None, str]:
-    """Return the files `git diff --name-only <span>` lists in repo, or None and why."""
-    r = subprocess.run(
-        [shutil.which("git") or "git", "-C", repo, "diff", "--name-only", "-z", span],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    """Return the files `git diff --name-only <span>` lists in repo, or None and why.
+
+    Under the hook's deadline a git that outlives it raises `GitDeadlineError`.
+    """
+    from dsp_route import common  # noqa: PLC0415 — the CLI loads it only on this path
+
+    r = common.run_git(repo, "diff", "--name-only", "-z", span)
     if r.returncode:
         return None, (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[0]
     return [f for f in r.stdout.split("\0") if f], ""
