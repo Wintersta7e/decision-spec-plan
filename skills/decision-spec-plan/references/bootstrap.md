@@ -52,7 +52,7 @@ These are what every brief's "defect patterns" paragraph cites. `failure-modes.m
   differ.
 - **An unwired-producer audit** for the project's languages, before any phase is registered: list
   every new public function/type/command and check each has a caller outside tests. With symbol
-  tooling (an LSP, Serena, `ast-grep`) this is a short script; without it, a manual pass over the
+  tooling (an LSP or `ast-grep`) this is a short script; without it, a manual pass over the
   diff. Six uncalled producers once sat behind all-green suites.
 - **A full-gate script** that runs every suite and writes every result file the acceptance bar
   reads, so nobody hand-captures a partial run.
