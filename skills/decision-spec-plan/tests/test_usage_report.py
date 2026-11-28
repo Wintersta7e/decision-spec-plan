@@ -102,11 +102,67 @@ def grec(
     return jline(turn)
 
 
-def tool(tool_id: str, name: str, command: str = "") -> list[dict[str, object]]:
-    """The content of a turn that calls tool name with command."""
-    return [
-        {"type": "tool_use", "id": tool_id, "name": name, "input": {"command": command}}
-    ]
+def tool(
+    tool_id: str, name: str, command: str = "", args: dict[str, object] | None = None
+) -> list[dict[str, object]]:
+    """The content of a turn that calls tool name with command, or with args."""
+    given = args if args is not None else {"command": command}
+    return [{"type": "tool_use", "id": tool_id, "name": name, "input": given}]
+
+
+def ckpt(
+    tool_id: str,
+    text: str,
+    name: str = "Write",
+    path: str = "lanes/p1-01-checkpoint.md",
+) -> list[dict[str, object]]:
+    """The content of a turn that writes text to a checkpoint with Write or Edit."""
+    key = "content" if name == "Write" else "new_string"
+    return tool(tool_id, name, args={"file_path": path, key: text})
+
+
+def urec(offset: float, text: str) -> str:
+    """A user record of text: the dispatch prompt, first in an agent's transcript."""
+    return jline(
+        {
+            "type": "user",
+            "timestamp": ts(offset),
+            "message": {"role": "user", "content": text},
+        }
+    )
+
+
+def denied(offset: float, tool_id: str) -> str:
+    """The tool result of a call a hook denied."""
+    return jline(
+        {
+            "type": "user",
+            "timestamp": ts(offset),
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tool_id,
+                        "is_error": True,
+                        "content": "PreToolUse:Bash hook error: denied",
+                    }
+                ],
+            },
+        }
+    )
+
+
+def compact(offset: float) -> str:
+    """The summary record a compaction writes."""
+    return jline(
+        {
+            "type": "user",
+            "timestamp": ts(offset),
+            "isCompactSummary": True,
+            "message": {"role": "user", "content": "This session is being continued"},
+        }
+    )
 
 
 def endturn(offset: float) -> str:
@@ -144,11 +200,16 @@ def auq(offset: float, question: str) -> str:
     )
 
 
-FIT_READS_NO_SDK = """import sys; sys.path.insert(0, sys.argv[1])
+FIT_READS_NO_SDK = """import pathlib, sys; sys.path.insert(0, sys.argv[1])
 from dsp_route import budget, transcript
 def read(*a): raise SystemExit("sdk sessions read")
 transcript.sdk_transcripts = read
-print(budget.measured_fit("g1")[1])"""
+marker = pathlib.Path(sys.argv[2])
+print(budget.measured_fit(marker, None)["tasks"])
+print(budget.measured_fit(marker, "p1-01")["source"])
+print(budget.measured_fit(pathlib.Path(sys.argv[3]), None)["line"])"""
+# a call of the re module, in source text
+RE_CALL = re.compile(r"\bre\.\w+\(")
 
 # the budget hold's spend of a route's leads, in millions
 SPEND = """import pathlib, sys; sys.path.insert(0, sys.argv[1])
@@ -315,10 +376,10 @@ class UsageReport(support.Route):
         )
 
     def task_groups(self) -> None:
-        """--groups: a task group's context at its first edit, its peak and commits.
+        """--groups: a task group's context at its first edit, its peak and tasks.
 
-        It also prints how many commits fit under the 200k stop (F60, F75); an
-        integrator is not a task group.
+        It also prints how many tasks fit under the 200k stop (F60, F75); any other
+        exec- agent is listed with no task count (AC-P13-5-10).
         """
         gproj = self.HOME / ".claude/projects/g"
         g1 = gproj / "g1/subagents"
@@ -327,19 +388,23 @@ class UsageReport(support.Route):
         commit = tool("t2", "Bash", "git add a && git commit -m x")
         self.append(
             g1 / "agent-e1.jsonl",
+            urec(-610, "You are task group exec-p1-01-g1. Your tasks: 1, 2."),
             grec(-600, "e1", 30000),
             grec(-500, "e2", 80000, tool("t1", "Edit")),
             grec(-400, "e3", 120000, commit),
             grec(-400, "e3", 120000, commit),  # a streamed copy
             grec(-300, "e4", 160000, tool("t3", "Bash", "git -C /w commit -m y")),
+            grec(-250, "e6", 170000, ckpt("t8", "Next task: 3\nFinal SHA: 1a2b3c\n")),
             grec(-240, "e5", 190000, tool("t4", "Bash", "git log")),
         )
         _ = self.write(
             g1 / "agent-e1.meta.json",
-            '{"name":"exec-p1-01-a","agentType":"dsp-deep"}\n',
+            '{"name":"exec-p1-01-g1","agentType":"dsp-deep"}\n',
         )
+        # an integrator, its dispatch naming a task: listed, outside every median
         self.append(
             g1 / "agent-e2.jsonl",
+            urec(-210, "You are the wave integrator. Your tasks: 1."),
             grec(-200, "w1", 50000, tool("t5", "Write")),
             grec(-100, "w2", 60000, tool("t6", "Bash", "git commit -m m")),
         )
@@ -351,18 +416,28 @@ class UsageReport(support.Route):
             "usage_report --groups",
             support.grep(
                 out,
-                "^group  exec-p1-01-a .*first-edit=  80k  peak= 190k  commits= 2  "
-                "per-commit=  55k +6 min",
+                "^group  exec-p1-01-g1 .*first-edit=  80k  peak= 190k  tasks= 2  "
+                "per-task=  55k  compacted=0 +6 min",
                 E=True,
             )
             and support.grep(
                 out,
-                "^groups 1: median 6 min, 0.0M; first edit at 80k, "
-                "+55k context per commit: "
-                "about 2 commits fit under 200k",
+                "^group  exec-wave1 .*first-edit=  50k  peak=  60k  tasks=-  "
+                "per-task=    -  compacted=0 ",
             )
-            and not support.grep(out, "exec-wave1"),
+            and support.grep(
+                out,
+                "^groups 1: median 6 min, 0.0M; first edit at 80k, "
+                "+55k context per task: about 2 tasks fit under 200k; "
+                "0 of 1 groups finished no task (0 peaked past 200k, 0 compacted)$",
+            ),
             out,
+        )
+        r = self.usage("g1", "--project-dir", gproj, "--groups", "3")
+        self.ok(
+            "usage_report --groups takes no count",
+            r.code == USAGE_ERROR and support.grep(r.out, "unrecognized arguments: 3"),
+            r.out,
         )
         # a turn after a gap past the cache's 5 minutes that writes the whole prompt
         # again: a 10-minute wait loop cost 38.0M of one window's agent spend so (F92)
@@ -376,13 +451,13 @@ class UsageReport(support.Route):
         )
         _ = self.write(
             g1 / "agent-e3.meta.json",
-            '{"name":"exec-p1-02-a","agentType":"dsp-deep"}\n',
+            '{"name":"exec-p1-02-g1","agentType":"dsp-deep"}\n',
         )
         out = self.usage("g1", "--project-dir", gproj, "--groups").out
         self.ok(
             "usage_report counts the cache rewrites after a gap past 5 minutes",
-            support.grep(out, "^group  exec-p1-02-a .* rewrites=1$")
-            and support.grep(out, "^group  exec-p1-01-a .* rewrites=0$")
+            support.grep(out, "^group  exec-p1-02-g1 .* rewrites=1$")
+            and support.grep(out, "^group  exec-p1-01-g1 .* rewrites=0$")
             and support.grep(
                 out, "^cache +0.1M  1 agent turns wrote the whole prompt", E=True
             ),
@@ -408,26 +483,204 @@ class UsageReport(support.Route):
 
         out = budget("wg", "--estimate", "5", "--groups", "3", "--tasks", "9")
         self.ok(
-            "--budget prints the project's measured group fit "
+            "--budget prints the route's measured group fit "
             "and the groups the tasks need",
-            support.grep(out, "about 2 commits fit under 200k")
+            support.grep(
+                out, "^measured fit: about 2 tasks a group (this route's 1 group)$"
+            )
             and support.grep(out, "9 tasks need at least 5 task groups, not 3"),
             out,
         )
         out = budget("wg2", "--estimate", "5", "--groups", "6", "--tasks", "9")
         self.ok(
             "--budget with enough groups only prints the fit",
-            support.grep(out, "about 2 commits fit")
+            support.grep(out, "about 2 tasks a group")
             and not support.grep(out, "need at least"),
             out,
         )
+        # AC-P13-5-4: --budget's N is the report's N, from one fit function
+        report = self.usage(
+            "g1", "--project-dir", self.HOME / ".claude/projects/g", "--groups"
+        )
+        mine = re.findall(r"about (\d+) tasks a group", out)
+        theirs = re.findall(r"about (\d+) tasks? fits?", report.out)
+        self.ok(
+            f"--budget's fit {mine} is usage_report's {theirs}",
+            mine and mine == theirs,
+            report.out,
+        )
+        source = (support.SCRIPTS / "dsp_route/budget.py").read_text(encoding="utf-8")
+        parsed = len(RE_CALL.findall(source)) + source.count('"about ')
+        self.ok(
+            f"budget.py parses no printed fit: {parsed} re calls or about literals",
+            parsed == 0,
+        )
+        # a second route in the project, with no group yet, is sized on the first's
+        _ = self.write(tmp / "gm7.json", json.dumps(m))
+        reg7 = self.HOME / ".claude/dsp-routes/g7.json"
+        _ = self.write(reg7, jline({"marker": str(tmp / "gm7.json")}) + "\n")
+        self.append(self.HOME / ".claude/projects/g/g7.jsonl", grec(-50, "l7", 1000))
         # the fit reads task groups only: a scan of every hook session per transcript
         # took 54 s
         out = self.run_(
-            [support.PY, "-c", FIT_READS_NO_SDK, support.SCRIPTS], merge=True
+            [
+                support.PY,
+                "-c",
+                FIT_READS_NO_SDK,
+                support.SCRIPTS,
+                tmp / "gm.json",
+                tmp / "gm7.json",
+            ],
+            merge=True,
         ).out
-        self.ok("--budget's fit never reads the hook sessions", out == "2", out)
-        reg.unlink()
+        self.ok(
+            "--budget's fit never reads the hook sessions; a lane's fit is its own, a "
+            "new route's the earlier groups'",
+            out
+            == "2\nthis lane's 1 group\nmeasured fit: about 2 tasks a group (prior: "
+            "newest 1 group of earlier routes)",
+            out,
+        )
+        self.rm(reg, reg7, self.HOME / ".claude/projects/g/g7.jsonl")
+
+    def groups_of(self, project: str, agents: dict[str, list[str]]) -> str:
+        """usage_report.py --groups on a lead whose subagents are {name: records}."""
+        proj = self.HOME / ".claude/projects" / project
+        sub = proj / project / "subagents"
+        sub.mkdir(parents=True)
+        self.append(proj / f"{project}.jsonl", grec(-900, f"{project}l", 1000))
+        for i, (name, records) in enumerate(agents.items()):
+            self.append(sub / f"agent-{project}{i}.jsonl", *records)
+            meta = jline({"name": name, "agentType": "dsp-deep"})
+            _ = self.write(sub / f"agent-{project}{i}.meta.json", meta + "\n")
+        return self.usage(project, "--project-dir", proj, "--groups").out
+
+    def test_task_count_ignores_commit_calls(self) -> None:
+        """AC-P13-5-1: a denied commit, an amend pair and a script count no task."""
+        out = self.groups_of(
+            "c1",
+            {
+                "exec-p1-03-g1": [
+                    urec(-700, "Plan: plans/p1-03.md. Your tasks: 3, 4, 5. Go."),
+                    grec(-690, "c1a", 30000, tool("c1", "Edit", args={})),
+                    grec(-680, "c1b", 40000, tool("c2", "Bash", "git commit -m x")),
+                    denied(-679, "c2"),
+                    grec(-670, "c1c", 50000, tool("c3", "Bash", "git commit -m a")),
+                    grec(
+                        -660,
+                        "c1d",
+                        60000,
+                        tool("c4", "Bash", "git commit --amend --no-edit"),
+                    ),
+                    grec(
+                        -650,
+                        "c1e",
+                        70000,
+                        tool("c5", "Bash", "python3 - <<'EOF'\ngit commit -m s\nEOF"),
+                    ),
+                    grec(-640, "c1f", 90000, ckpt("c6", "Next task: 4\n")),
+                    grec(-630, "c1g", 100000, ckpt("c7", "Next task: 5", "Edit")),
+                    grec(
+                        -620,
+                        "c1h",
+                        110000,
+                        ckpt("c8", "notes\n", path="lanes/notes-checkpoint.md"),
+                    ),
+                ]
+            },
+        )
+        self.ok(
+            "usage_report --groups counts plan tasks, not commit calls",
+            support.grep(
+                out,
+                "^group  exec-p1-03-g1 .*first-edit=  30k  peak= 110k  tasks= 2  "
+                "per-task=  40k  compacted=0 ",
+            ),
+            out,
+        )
+
+    def test_task_count_reads_the_dispatch_list(self) -> None:
+        """AC-P13-5-2: tasks run out of order, `none`, and a dispatch with no list."""
+
+        def group(n: int, dispatch: str, *records: str) -> list[str]:
+            edit = grec(-690, f"d{n}a", 30000, tool(f"d{n}", "Edit", args={}))
+            return [urec(-700, dispatch), edit, *records]
+
+        def next_task(n: int, value: str) -> str:
+            return grec(-600, f"d{n}b", 50000, ckpt(f"d{n}c", f"Next task: {value}"))
+
+        out = self.groups_of(
+            "d1",
+            {
+                "exec-p1-04-g1": group(1, "Your tasks: 5, 3, 4.", next_task(1, "4")),
+                "exec-p1-04-g2": group(2, "Your tasks: 5, 3, 4.", next_task(2, "None")),
+                "exec-p1-04-g3": group(3, "Run tasks 3 to 5.", next_task(3, "none")),
+                "exec-p1-04-g4": group(4, "Your tasks: 3, 5.", next_task(4, "4")),
+                "exec-x-fixes": group(5, "Your tasks: 3.", next_task(5, "none")),
+            },
+        )
+        self.ok(
+            "usage_report --groups counts the dispatch's tasks before the next one",
+            support.grep(out, "^group  exec-p1-04-g1 .* tasks= 2  ")
+            and support.grep(out, "^group  exec-p1-04-g2 .* tasks= 3  ")
+            and support.grep(out, "^group  exec-p1-04-g3 .* tasks=-  ")
+            and support.grep(out, "^group  exec-p1-04-g4 .* tasks= 1  ")
+            and support.grep(out, "^group  exec-x-fixes .* tasks=-  ")
+            and support.grep(out, "^groups 3: "),
+            out,
+        )
+
+    def test_groups_that_finished_no_task(self) -> None:
+        """AC-P13-5-3: no-task, compacted and past-the-stop groups are counted."""
+
+        def group(n: int, peak: int, *records: str) -> list[str]:
+            edit = grec(-690, f"f{n}a", 40000, tool(f"f{n}", "Edit", args={}))
+            top = grec(-680, f"f{n}b", peak)
+            return [urec(-700, "Your tasks: 1, 2."), edit, top, *records]
+
+        out = self.groups_of(
+            "f1",
+            {
+                "exec-p1-05-g1": group(1, 90000),
+                "exec-p1-05-g2": group(
+                    2,
+                    150000,
+                    compact(-670),
+                    grec(-660, "f2c", 60000, ckpt("f2d", "Next task: 2")),
+                ),
+            },
+        )
+        self.ok(
+            "usage_report --groups counts the groups that finished no task",
+            support.grep(out, "^group  exec-p1-05-g1 .* tasks= 0  per-task=    -  ")
+            and support.grep(out, "^group  exec-p1-05-g2 .* tasks= 1 .* compacted=1 ")
+            and support.grep(
+                out,
+                "; first edit at 40k, +110k context per task: about 1 task fits under "
+                "200k; 1 of 2 groups finished no task (0 peaked past 200k, 1 "
+                "compacted)$",
+            ),
+            out,
+        )
+        out = self.groups_of(
+            "f2",
+            {
+                "exec-p1-06-g1": group(
+                    3, 210000, grec(-660, "f3c", 80000, ckpt("f3d", "Next task: 2"))
+                ),
+                "exec-p1-06-g2": group(
+                    4, 100000, grec(-660, "f4c", 80000, ckpt("f4d", "Next task: none"))
+                ),
+            },
+        )
+        self.ok(
+            "usage_report --groups: every group finished a task",
+            support.grep(
+                out,
+                "; 0 of 2 groups finished no task (1 peaked past 200k, 0 compacted)$",
+            ),
+            out,
+        )
 
 
 class HookSessions(support.Sandbox):

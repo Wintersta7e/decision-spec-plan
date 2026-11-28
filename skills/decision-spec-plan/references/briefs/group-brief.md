@@ -21,7 +21,8 @@ user's machine) hold beside these.
 
 1. Your dispatch's checkpoint, when it names one: its orientation map names the files and symbols
    your tasks touch and the test commands that cover them — open those before you explore.
-2. Your plan's tasks, the ones your dispatch names, and the plan's header and gate table.
+2. Your plan's tasks, the ones your dispatch names, and the plan's header and gate table — your
+   dispatch gives their line ranges; read those, the rest only where a task points to it.
 3. The rulings file your dispatch names, whole, and from the archive only the ids it names.
 
 ## Each task

@@ -19,9 +19,9 @@ run `criteria_check.py` on the one spec file.)
 - **One budget a route, recorded at the go-ahead** (at S, with the plan): the figure of the rung
   announcement — the lead, every review and agent of the stages left, Stage 5 priced per
   `costs.md` — as `python3 <skill-dir>/scripts/route_state.py --budget "<route>" --estimate <M>
-  [--groups <n> --tasks <t>]`, `<n>` the `exec-` agents, `<t>` the plan tasks their groups carry;
-  with both, it prints the commits that fit a group on this project's measured groups and the
-  groups `<t>` needs. It lives in `<planning-dir>/route-budget.json`, so a new lead session of
+  [--agents <n> --tasks <t>]`, `<n>` the `exec-` agents, `<t>` the plan tasks their groups carry;
+  with both, it prints the plan tasks that fit a group on the measured groups (`usage_report.py
+  --groups`): the route's, else the newest earlier ones; and the groups `<t>` needs. It lives in `<planning-dir>/route-budget.json`, so a new lead session of
   the route keeps it and its answer. Ask the user in the sentence it prints (`user-questions.md`)
   — one question: an AskUserQuestion answered earlier in the turn that records the figure counts
   (F93); at S, tell them the first figure and go on. The hook holds every `exec-` dispatch until
@@ -57,13 +57,11 @@ run `criteria_check.py` on the one spec file.)
 - Dispatch the lane's execution agents **one task group at a time**, sequentially in the lane's
   worktree: a group is about 100 turns — **size it by what its tasks run, not by their count**: up to
   ~5 consecutive tasks that stay on one side of the stack, **2** when a task's steps run an
-  end-to-end or GUI suite or change both sides of a process boundary (`failure-modes` F60). Once the
-  lane or an earlier route of the project has groups, **size by their measure instead**:
-  `usage_report.py --groups` prints each group's context at its first edit and per commit, and how
-  many commits fit between the median first edit and the 200k stop — that many tasks a group (one
-  fix round's groups first edited at a median 122k and fit 2; another route's added 67k a commit and
-  fit 1, F60). A ruling that adds work counts as a task: a group already at size gets it in the next
-  group's dispatch.
+  end-to-end or GUI suite or change both sides of a process boundary (`failure-modes` F60).
+  `--next` sizes each group by its measure — plan tasks finished per group, the lane's groups first,
+  then the route's, then earlier routes' newest — and `--group-size` only caps it; a lane whose last
+  group finished no task gets one. A ruling that adds work counts as a task: a group already at size
+  gets it in the next group's dispatch.
   **The lane's last group runs the plan's final gate task**: the gates its plan's table marks
   `group`, on the SHA it reports, into `<planning-dir>/lanes/<plan-id>-gate.log` (the format under
   *Push only gated commits*), a red fixed under `dsp-deep`'s no-progress rule; the integrator
@@ -74,9 +72,8 @@ run `criteria_check.py` on the one spec file.)
   **Why:** a local three-database gate cost 12.12M and 553 agent-minutes and never completed;
   four gate-only groups cost 2.31M (`failure-modes` F90).
   **Dispatch each group from `route_state.py <planning-dir> --phase <P> --repo <repo> --next`**
-  (`--group-size 2` when the tasks run an end-to-end or GUI suite, or the fit `usage_report.py
-  --groups` printed): send each Agent call it prints as it stands — add only a `model`/`effort`
-  you announced for groups and the archived ruling ids a task needs. Each other lane gets a line
+  (`--group-size 2` when the tasks run an end-to-end or GUI suite): send each Agent call it prints
+  as it stands — add only a `model`/`effort` you announced for groups and the archived ruling ids a task needs. Each other lane gets a line
   saying why it takes none: an agent out, a red gate, a plan it waits for, ready for the
   integrator. The calls name `<planning-dir>/GROUP-BRIEF-p<P>.md`, which you write once before
   the phase's first group from `briefs/group-brief.md`: the house rules, the commit-message rules
@@ -114,9 +111,9 @@ run `criteria_check.py` on the one spec file.)
   across groups by message ran 314–719 turns and cost 23–46M each (`failure-modes` F46). `dsp-deep`
   enforces the one-group limit itself, and ends its group at the first task boundary after a
   compaction or once its context passes 200k tokens (the hook tells it; F75) — a group that does
-  either has outgrown its size: size the lane's next groups smaller; the route's budget asks
-  nothing new until its spend passes 125%. `dsp-deep` with the model and effort announced for task
-  groups (`prompts.md` header).
+  either has outgrown its size: size the lane's next groups smaller — `--next` does; the route's
+  budget asks nothing new until its spend passes 125%. `dsp-deep` with the model and effort
+  announced for task groups (`prompts.md` header).
 - **Rulings reach a running lane through its file, never by message alone.** Append each ruling,
   verbatim with its id, to `<planning-dir>/lanes/<plan-id>-rulings.md` — append-only; a correction is
   a new entry naming the one it replaces — then `SendMessage` one line naming the id **to a group

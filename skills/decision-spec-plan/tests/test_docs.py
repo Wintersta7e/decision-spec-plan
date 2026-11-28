@@ -261,6 +261,17 @@ class PluginFiles(support.Sandbox):
             "dsp-mechanical carries dsp-deep's role rules", deep != "" and deep == mech
         )
 
+    def test_first_commit_floor(self) -> None:
+        """AC-P13-5-13: a stop never ends a group before its first task commit."""
+        for name in ("dsp-deep.md", "dsp-mechanical.md"):
+            text = " ".join((PLUGIN / "agents" / name).read_text().split())
+            self.ok(
+                f"{name}: the dispatch's tasks, and no stop before one is committed",
+                "(the consecutive plan tasks your dispatch names)" in text
+                and "a stop never ends a group before one task is committed" in text
+                and "(up to ~5 consecutive plan tasks)" not in text,
+            )
+
     def test_mechanical_tier_at_high_effort(self) -> None:
         """dsp-mechanical runs Sonnet at high effort; prompts.md's cheaper pair too."""
         head = (PLUGIN / "agents/dsp-mechanical.md").read_text().split("---\n")[1]

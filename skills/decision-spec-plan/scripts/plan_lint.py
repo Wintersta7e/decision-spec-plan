@@ -54,27 +54,39 @@ def cells(line: str) -> list[str]:
     return [c.strip().strip("`*").strip() for c in line.strip().strip("|").split("|")]
 
 
-def gates(text: str) -> list[Gate] | None:
-    """[(gate, minutes or None, runs)] of the plan's gate table, or None without one."""
+def gate_lines(text: str) -> tuple[int, int] | None:
+    """Return the gate table's first and last line (1-based), or None without one.
+
+    From the header row whose cells hold gate, minutes and runs to the last `|` line
+    after it.
+    """
     lines = text.split("\n")
     for i, line in enumerate(lines):
-        head = [c.lower() for c in cells(line)]
-        if not (
-            line.lstrip().startswith("|") and {"gate", "minutes", "runs"} <= set(head)
-        ):
-            continue
-        g, m, r = (head.index(k) for k in ("gate", "minutes", "runs"))
-        out: list[Gate] = []
-        for row in lines[i + 1 :]:
-            if not row.lstrip().startswith("|"):
-                break
-            c = cells(row) + [""] * len(head)
-            if not "".join(c).strip("-: "):
-                continue  # the separator row
-            n = re.fullmatch(r"~?(\d+(?:\.\d+)?)\s*(?:min\w*)?", c[m])
-            out.append((c[g], float(n[1]) if n else None, c[r].lower()))
-        return out
+        head = {c.lower() for c in cells(line)}
+        if line.lstrip().startswith("|") and {"gate", "minutes", "runs"} <= head:
+            end = i
+            while end + 1 < len(lines) and lines[end + 1].lstrip().startswith("|"):
+                end += 1
+            return i + 1, end + 1
     return None
+
+
+def gates(text: str) -> list[Gate] | None:
+    """[(gate, minutes or None, runs)] of the plan's gate table, or None without one."""
+    found = gate_lines(text)
+    if found is None:
+        return None
+    header, *rows = text.split("\n")[found[0] - 1 : found[1]]
+    head = [c.lower() for c in cells(header)]
+    g, m, r = (head.index(k) for k in ("gate", "minutes", "runs"))
+    out: list[Gate] = []
+    for row in rows:
+        c = cells(row) + [""] * len(head)
+        if not "".join(c).strip("-: "):
+            continue  # the separator row
+        n = re.fullmatch(r"~?(\d+(?:\.\d+)?)\s*(?:min\w*)?", c[m])
+        out.append((c[g], float(n[1]) if n else None, c[r].lower()))
+    return out
 
 
 def gate_problems(text: str, group_minutes: float) -> list[str]:

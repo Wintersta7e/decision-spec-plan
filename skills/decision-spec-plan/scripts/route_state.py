@@ -26,7 +26,7 @@ Usage:
     route_state.py <planning-dir> --phase P [--repo DIR] --install-pre-push
     route_state.py <planning-dir> --phase P --repo DIR --next [--group-size N]
     route_state.py <planning-dir> --phase P --repo DIR --end
-    route_state.py --budget LABEL --estimate M [--groups N --tasks T] [--phase P]
+    route_state.py --budget LABEL --estimate M [--agents N --tasks T] [--phase P]
         [--repo R] [--base pin|catch-up|merge]
     route_state.py --fingerprint REPO
 
@@ -62,12 +62,12 @@ directory, on the user's answer; it prints no report.
 plan) that can take a task group now, the Agent call to send as it stands: its name
 (`exec-<plan-id>-g<k>`), the phase's group brief (`<planning-dir>/GROUP-BRIEF-p<P>.md`;
 no call while it is missing or keeps an ADAPT slot), the plan, the group's tasks (from
-the checkpoint's `Next task:` line, `--group-size` of them), the worktree, checkpoint
-and rulings file, and the ETA. Every other lane gets why it takes none: merged, a plan
-it waits for (every open plan of an earlier wave too), an `exec-` agent of it out
-(unfinished, its transcript written in the last 30 min), a red or running gate, a green
-one at `Next task: none` for the integrator (F48, F102); a green lane with a task left
-gets its next group's call.
+the checkpoint's `Next task:` line, sized by the measured fit, `--group-size` at most),
+the worktree, checkpoint and rulings file, and the ETA. Every other lane gets why it
+takes none: merged, a plan it waits for (every open plan of an earlier wave too), an
+`exec-` agent of it out (unfinished, its transcript written in the last 30 min), a red
+or running gate, a green one at `Next task: none` for the integrator (F48, F102); a
+green lane with a task left gets its next group's call.
 
 --fingerprint prints one sha256 over a repository's git state: HEAD, its refs, the stash
 count, `git status --porcelain=v1 --ignored -z`, its own config (the local and
