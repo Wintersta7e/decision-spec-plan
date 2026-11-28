@@ -49,6 +49,7 @@ import sys
 from typing import TypedDict
 
 from dsp_route import transcript
+from dsp_route.common import CONTEXT_STOP
 
 WEIGHTS = {"input": 1.0, "write_5m": 1.25, "write_1h": 2.0, "output": 5.0}
 # (model family, price against Opus 5.5, cache read against the model's input); Opus
@@ -61,9 +62,6 @@ LONG_TURNS = 150
 LONG_CONTEXT = 300_000
 EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 COMMIT = re.compile(r"\bgit\b(?:\s+-[Cc]\s+\S+)*\s+commit\b")
-# route_state.py's CONTEXT_STOP: a task group past it finishes its task and returns
-# (F75).
-CONTEXT_STOP = 200_000
 
 
 class Row(TypedDict):

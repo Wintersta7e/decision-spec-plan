@@ -17,6 +17,7 @@ from typing import TypedDict, cast
 from typing_extensions import override
 
 import support
+from dsp_route import common
 from support import RS, Result, crec, human, jline, peer, sent, ts, used
 
 UR = support.SCRIPTS / "usage_report.py"
@@ -592,6 +593,36 @@ class HookSessions(support.Sandbox):
                 out, "^total 4.0M = lead 2.0M + 0 agents 0.0M + 1 hook sessions 2.0M"
             ),
             out,
+        )
+
+
+class ContextStop(support.Sandbox):
+    """The 200k context stop the hook and the report read is one constant."""
+
+    def test_context_stop_has_one_owner(self) -> None:
+        """AC-P13-5-12: one CONTEXT_STOP assignment, in common.py, read by both."""
+        assign = re.compile(r"^\s*CONTEXT_STOP\s*(:\s*\w+\s*)?=(?!=)", re.MULTILINE)
+        paths = sorted(support.SCRIPTS.rglob("*.py"))
+        files = [
+            p.relative_to(support.SCRIPTS).as_posix()
+            for p in paths
+            if assign.search(p.read_text(encoding="utf-8"))
+        ]
+        n = len(files)
+        self.ok(
+            f"CONTEXT_STOP assignments: {n} in {files} of {len(paths)} files",
+            paths and n == 1 and files == ["dsp_route/common.py"],
+        )
+        import usage_report  # imported lazily by the budget (TID253)
+        from dsp_route import agent  # imported lazily by the hook (TID253)
+
+        self.ok(
+            "usage_report and agent read common's CONTEXT_STOP",
+            # their names imported from common, which the type checker keeps private
+            all(
+                vars(m)["CONTEXT_STOP"] is common.CONTEXT_STOP
+                for m in (usage_report, agent)
+            ),
         )
 
 
