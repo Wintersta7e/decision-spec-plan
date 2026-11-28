@@ -22,7 +22,7 @@ import pathlib
 import re
 import sys
 from collections.abc import Generator, Iterable, Iterator, Mapping
-from typing import Literal, NamedTuple, Self
+from typing import Literal, NamedTuple, Self, overload
 
 OPS = sorted(
     (
@@ -119,7 +119,18 @@ WRAPPERS: dict[str, set[str]] = {
 # long option; one that is no prefix of a known option makes the rest of the command
 # unreadable.
 FLAGS_LONG = {
-    "env": {"--ignore-environment", "--null", "--debug", "--help", "--version"},
+    "env": {
+        "--ignore-environment",
+        "--null",
+        "--debug",
+        "--help",
+        "--version",
+        # each takes an optional `=SIG` list, read by _option's long-name partition
+        "--default-signal",
+        "--ignore-signal",
+        "--block-signal",
+        "--list-signal-handling",
+    },
     "timeout": {
         "--preserve-status",
         "--foreground",
@@ -191,13 +202,17 @@ class Word:
     """One shell word.
 
     Its parts of ("lit", unquoted text), ("q", quoted text) or ("exp", the expansion's
-    source text), and the token lists of the command substitutions in it.
+    source text), and the token lists of the command substitutions in it. A heredoc's
+    delimiter word holds the heredoc's body (heredoc), and whether bash expands what
+    the body holds (expands).
     """
 
     def __init__(self) -> None:
         """Start an empty word."""
         self.parts: list[tuple[PartKind, str]] = []
         self.subs: list[list[Token]] = []
+        self.heredoc: str | None = None
+        self.expands: bool = False
 
     def add(self, kind: PartKind, s: str) -> None:
         """Append text of a kind, joined to a last part of that kind (not `exp`)."""
@@ -281,12 +296,14 @@ class Cmd:
     whether its words come in no known order (cut from text the reader cannot follow);
     via, the wrappers it runs through (`timeout`, `coproc`, `eval`), outermost first;
     fed, the file its stdin reads (fed_script), which a program that runs its input as
-    commands (`sudo bash < f`, `at now < f`) runs.
+    commands (`sudo bash < f`, `at now < f`) runs; fed_text, the static text its stdin
+    reads instead (`echo ls | sudo bash`).
     """
 
     loose: bool = False
     via: tuple[str, ...] = ()
     fed: "Word | None" = None
+    fed_text: str | None = None
 
     def __init__(
         self, assigns: list[Assign], words: list[Word], after: str | None = None
@@ -316,7 +333,9 @@ class Opaque(str):
     after it; words, those of a computed `eval` or `bash -c` string; assigns, the
     (name, Word) prefixes it runs with (`GIT_DIR=x bash deploy.sh`); held, whether it
     may push whatever its words say; fed_to, the shell that reads script on its stdin
-    (`bash < x`), else empty.
+    (`bash < x`), else empty; fed_text, the static text a shell reads on stdin instead
+    (`echo ls | bash`, `bash <<'EOF'`), else None; option, the wrapper option word the
+    reader does not know (`env --frobnicate`), else None.
     """
 
     __slots__: tuple[str, ...] = ("__dict__",)
@@ -326,6 +345,8 @@ class Opaque(str):
     assigns: list[Assign]
     held: bool
     fed_to: str
+    fed_text: str | None
+    option: str | None
 
     def __new__(  # noqa: PLR0913 - one keyword per field
         cls,
@@ -345,6 +366,8 @@ class Opaque(str):
         self.assigns = list(assigns)
         self.held = False
         self.fed_to = fed_to
+        self.fed_text = None
+        self.option = None
         return self
 
 
@@ -355,6 +378,9 @@ Event = (
 )
 
 SCRIPT_MAX = 1_000_000
+# Text that may define a function or an alias, anywhere: the static text an `echo` or
+# `printf` feeds a shell is then not read (fed_text).
+REDEFINES = re.compile(r"\(\s*\)|\b(?:alias|function)\b")
 # A `#!` line that runs a shell: `#!/bin/bash`, `#!/usr/bin/env -S bash -e`.
 SHELL_SHEBANG = re.compile(r"#!\s*\S*/(?:env\s+(?:-\S*\s+)*)?(?:ba|da|k|z)?sh\b")
 
@@ -429,23 +455,98 @@ def lone_fed(tokens: list[Token]) -> bool:
     )
 
 
+def _printed(words: list[Word]) -> str | None:
+    r"""Return what a static `echo` or `printf` writes, None when it cannot say.
+
+    echo's `-n`, `-e` and `-E` read (an escape under `-e` is not rendered); a printf
+    format rendered only for `%s`, `%%`, `\n` and `\t`, reused while arguments remain.
+    """
+    if not words or not all(w.static and not w.subs for w in words):
+        return None
+    name, args = words[0].text, [w.text for w in words[1:]]
+    if name == "echo":
+        flags = ""
+        while args and re.fullmatch(r"-[neE]+", args[0]):
+            flags += args.pop(0)
+        text = " ".join(args)
+        if "e" in flags and "\\" in text:
+            return None
+        return text if "n" in flags else text + "\n"
+    if name != "printf" or not args or args[0].startswith("-"):
+        return None
+    return _printf(args[0], args[1:])
+
+
+def _printf(fmt: str, args: list[str]) -> str | None:
+    r"""Return what `printf fmt args…` writes, None past `%s`, `%%`, `\n` and `\t`."""
+    pieces = re.split(r"(%s|%%|\\n|\\t)", fmt)
+    if any("%" in p or "\\" in p for p in pieces[::2]):
+        return None
+    out: list[str] = []
+    fills = {"%%": "%", "\\n": "\n", "\\t": "\t"}
+    while True:
+        for i, p in enumerate(pieces):
+            if i % 2 == 0:
+                out.append(p)
+            else:
+                out.append((args.pop(0) if args else "") if p == "%s" else fills[p])
+        if not args or "%s" not in pieces[1::2]:
+            return "".join(out)
+
+
+def _fed_text(op: Redirect, word: Word) -> str | None:
+    """Return the static text a here-string or heredoc feeds, None when it expands."""
+    if op == "<<<":
+        return word.text + "\n" if word.static and not word.subs else None
+    if op in ("<<", "<<-") and not word.expands:
+        return word.heredoc
+    return None
+
+
+@overload
 def fed_script(
-    stdin: list[tuple[Redirect, Word]], piped: list[Word] | None
-) -> Word | None:
+    stdin: list[tuple[Redirect, Word]],
+    piped: list[Word] | None,
+    *,
+    text: Literal[False] = False,
+) -> Word | None: ...
+
+
+@overload
+def fed_script(
+    stdin: list[tuple[Redirect, Word]],
+    piped: list[Word] | None,
+    *,
+    text: Literal[True],
+) -> Word | str | None: ...
+
+
+def fed_script(
+    stdin: list[tuple[Redirect, Word]],
+    piped: list[Word] | None,
+    *,
+    text: bool = False,
+) -> Word | str | None:
     """Return the static file a shell reads its program from on stdin, or None.
 
     stdin, the shell's redirects of descriptor 0 and their targets: its one `<`, else
     with none the operand of exactly `cat FILE` piped into it (piped None where the
     `cat` may be another). Never `-` or a device. Both readers of a command take it from
     events(): the push guard walks the file as the script it is, and the outward check
-    reads the same file, so the two agree on it.
+    reads the same file, so the two agree on it. With text, the static text fed instead
+    is returned too: a static `echo` or `printf` piped in (_printed), or its one
+    here-string or heredoc with no expansion (_fed_text).
     """
     if len(stdin) == 1 and stdin[0][0] == "<":
         file = stdin[0][1]
-    elif not stdin and piped and len(piped) == 2:  # noqa: PLR2004 - `cat FILE`
+    elif len(stdin) == 1 and text:
+        return _fed_text(*stdin[0])
+    elif not stdin and piped and len(piped) == 2 and piped[0].text == "cat":  # noqa: PLR2004 - `cat FILE`
         cat, file = piped
-        if not (cat.static and cat.text == "cat") or file.text.startswith("-"):
+        if not cat.static or file.text.startswith("-"):
             return None
+    elif not stdin and piped and text:
+        return _printed(piped)
     else:
         return None
     if not file.static or file.text == "-" or file.text.startswith(("/dev/", "/proc/")):
@@ -579,7 +680,7 @@ class _Scanner:
         self.tokens: list[Token] = []
         self.word: Word | None = None
         self.depth: int = 0
-        self.heredocs: list[tuple[str, bool]] = []
+        self.heredocs: list[tuple[Word, bool]] = []
         self.delimiter_next: str | None = None
         # compound commands open (`{`, `if`, `case`, `do`), and whether the next word is
         # a command's first, where such a word is a keyword
@@ -598,7 +699,7 @@ class _Scanner:
         if word is None:
             return
         if self.delimiter_next:
-            self.heredocs.append((word.text, self.delimiter_next == "<<-"))
+            self.heredocs.append((word, self.delimiter_next == "<<-"))
             self.delimiter_next = None
         if self.first and word.static:
             t = word.text
@@ -684,17 +785,28 @@ class _Scanner:
     def heredoc_bodies(self, i: int) -> int:
         """Skip each pending heredoc's body from text[i]; the index after the last.
 
-        A body runs to its delimiter line: text, not commands.
+        A body runs to its delimiter line: text, not commands. It is kept on its
+        delimiter word (`<<-` lines without their leading tabs), which expands when no
+        part of the delimiter is quoted (a quote or backslash: a `q` part) and the
+        delimiter holds an expansion, which bash takes as its text, or the body holds a
+        `$`, backtick or backslash.
         """
         text, n = self.text, self.n
         for delim, tabs in self.heredocs:
+            lines: list[str] = []
             while i < n:
                 j = text.find("\n", i)
                 j = n if j < 0 else j
-                line = text[i:j]
+                line = text[i:j].lstrip("\t") if tabs else text[i:j]
                 i = j + 1
-                if (line.lstrip("\t") if tabs else line) == delim:
+                if line == delim.text:
                     break
+                lines.append(line + "\n")
+            delim.heredoc = "".join(lines)
+            kinds = {k for k, _ in delim.parts}
+            delim.expands = "q" not in kinds and (
+                "exp" in kinds or bool(re.search(r"[$`\\]", delim.heredoc))
+            )
         self.heredocs = []
         return i
 
@@ -879,7 +991,9 @@ def _stopped(
     if stop.opt == "?":
         # it may take the next word as its value or not: the command is unknown
         what = f"`{name}` with an option {rest[0].text} the reader does not know"
-        yield "opaque", Opaque(what, words=rest, assigns=assigns)
+        opaque = Opaque(what, words=rest, assigns=assigns)
+        opaque.option = rest[0].text
+        yield "opaque", opaque
     elif stop.opt in ("-S", "--split-string"):
         yield from _split_string(stop.value, stop.after, assigns)
     else:
@@ -917,12 +1031,15 @@ def _wrapped(
 
 
 def _shell(
-    name: str, words: list[Word], assigns: list[Assign], fed: Word | None
+    name: str, words: list[Word], assigns: list[Assign], fed: Word | str | None
 ) -> Iterator[Event]:
     """Return the events of a shell run on a `-c` string, a script or stdin.
 
-    fed is the file its stdin reads (fed_script), which it runs as its script.
+    fed is the file its stdin reads (fed_script), which it runs as its script, or the
+    static text its stdin reads, kept on the opaque stdin event as fed_text.
     """
+    fed_text = fed if isinstance(fed, str) else None
+    fed = fed if isinstance(fed, Word) else None
     i = 1
     shell_c = shell_s = False
     while i < len(words) and words[i].text[:1] in "-+" and words[i].text != "--":
@@ -942,7 +1059,9 @@ def _shell(
         yield "opaque", Opaque(what, fed, assigns=assigns, fed_to=name)
     elif shell_c or shell_s or i >= len(words) or words[i].text == "-":
         what = f"`{name}` running a computed string or stdin"
-        yield "opaque", Opaque(what, words=words[i:], assigns=assigns)
+        opaque = Opaque(what, words=words[i:], assigns=assigns)
+        opaque.fed_text = None if shell_c else fed_text
+        yield "opaque", opaque
     else:
         what = f"`{name}` running a script"
         yield "opaque", Opaque(what, words[i], assigns=assigns)
@@ -1010,7 +1129,7 @@ def _aliased(
 
 def _command(
     words: list[Word],
-    fed: Word | None = None,
+    fed: Word | str | None = None,
     aliases: dict[str, Word] | None = None,
 ) -> Iterator[Event]:
     """Return the events of the words of one simple command.
@@ -1029,7 +1148,7 @@ def _command(
 
 def _unwrapped(
     words: list[Word],
-    fed: Word | None,
+    fed: Word | str | None,
     aliases: dict[str, Word] | None,
     via: list[str],
 ) -> Iterator[Event]:
@@ -1072,7 +1191,8 @@ def _unwrapped(
             return
         break
     cmd = Cmd(assigns, words)
-    cmd.fed = fed
+    cmd.fed = fed if isinstance(fed, Word) else None
+    cmd.fed_text = fed if isinstance(fed, str) else None
     yield "cmd", cmd
 
 
@@ -1106,7 +1226,10 @@ def _nesting(words: list[Word]) -> int:
 
 
 def _command_events(
-    words: list[Word], last: str | None, fed: Word | None, aliases: dict[str, Word]
+    words: list[Word],
+    last: str | None,
+    fed: Word | str | None,
+    aliases: dict[str, Word],
 ) -> list[Event]:
     """Return the events of a simple command's words, after the operator last.
 
@@ -1137,7 +1260,7 @@ def _fed_events(
     """
     # a group's or loop's stdin is set after its body: `cat f | { bash; } <<< x`
     whole = words and words[0].text not in KEYWORDS
-    fed = fed_script(stdin, piped if whole else None)
+    fed = fed_script(stdin, piped if whole else None, text=True)
     return _command_events(words, last, fed, aliases)
 
 
@@ -1210,6 +1333,11 @@ def events(text: str, *, pipes: bool = True) -> list[Event]:
     """
     tokens = scan(text)[0]
     found = _parse(tokens)
+    if REDEFINES.search(text):
+        # a function or alias may make `echo` or `printf` print anything
+        for _, c in found:
+            if c is not None:
+                c.fed_text = None
     if pipes and lone_fed(tokens):
         return found
     out: list[Event] = []
@@ -1330,3 +1458,304 @@ def git_args(cmd: Cmd) -> tuple[GitOptions, str | None, list[Word]] | None:
     if i >= len(words):
         return opts, "", []
     return opts, words[i].text if words[i].static else None, words[i + 1 :]
+
+
+class Heredoc(NamedTuple):
+    """A heredoc: the words of the command it feeds, its body, whether it expands."""
+
+    words: list[Word]
+    body: str
+    expands: bool
+
+
+def heredocs(text: str) -> list[Heredoc]:
+    """Return each heredoc of text, with the words of the command it is a redirect of.
+
+    `$( )` and `bash -c` strings included as words() reads them; a redirect's target
+    is no word of the command (`cat > p.sh <<'EOF'` feeds `cat`).
+    """
+    out: list[Heredoc] = []
+
+    def collect(tokens: list[Token], text: str) -> None:
+        before: list[Word] = []
+        op: str | None = None
+        for t in tokens:
+            if isinstance(t, str):
+                if t in REDIRECTS:
+                    op = t
+                else:
+                    before = []
+                continue
+            if op:
+                if op in ("<<", "<<-") and t.heredoc is not None:
+                    out.append(Heredoc(list(before), t.heredoc, t.expands))
+                op = None
+            else:
+                before.append(t)
+            for sub in t.subs:
+                collect(sub, text)
+            if t.static and t.text != text and SYNTAX.search(t.text):
+                collect(scan(t.text)[0], t.text)
+
+    collect(scan(text)[0], text)
+    return out
+
+
+def _options(*names: str) -> frozenset[str]:
+    """Return the option names given, as one frozenset."""
+    return frozenset(names)
+
+
+# The runners' options, as each tool's manual gives them: (valued, flags). A valued
+# option takes the rest of its word or the next word; a long one also `--opt=value`.
+_SU_VALUED = (
+    *("-c", "--command", "--session-command", "-g", "--group", "-G"),
+    *("--supp-group", "-s", "--shell", "-w", "--whitelist-environment"),
+)
+_SU_FLAGS = (
+    *("-", "-l", "--login", "-m", "-p", "--preserve-environment", "-f"),
+    *("--fast", "-P", "--pty", "-h", "--help", "-V", "--version"),
+)
+RUN_AS_OPTIONS: Mapping[str, tuple[frozenset[str], frozenset[str]]] = {
+    "sudo": (
+        _options(
+            *("-C", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-U", "-u"),
+            *("--chdir", "--close-from", "--command-timeout", "--group", "--host"),
+            *("--other-user", "--prompt", "--chroot", "--role", "--type", "--user"),
+        ),
+        _options(
+            *("-A", "-B", "-b", "-E", "-e", "-H", "-i", "-K", "-k", "-l", "-N", "-n"),
+            *("-P", "-S", "-s", "-V", "-v", "--askpass", "--background", "--bell"),
+            *("--edit", "--help", "--login", "--list", "--non-interactive"),
+            *("--preserve-groups", "--preserve-env", "--remove-timestamp"),
+            *("--reset-timestamp", "--set-home", "--shell", "--stdin", "--validate"),
+            "--version",
+        ),
+    ),
+    "doas": (_options("-C", "-u"), _options("-L", "-n", "-s")),
+    "su": (_options(*_SU_VALUED), _options(*_SU_FLAGS)),
+    "runuser": (_options(*_SU_VALUED, "-u", "--user"), _options(*_SU_FLAGS)),
+    "ssh": (
+        _options(*(f"-{c}" for c in "BbcDEeFIiJLlmOopQRSWw")),
+        _options(*(f"-{c}" for c in "46AaCfGgKkMNnqsTtVvXxYy")),
+    ),
+    # `uv run --help`, uv 0.13.9
+    "uv": (
+        _options(
+            *("--extra", "--no-extra", "--group", "--no-group", "--only-group"),
+            *("--no-editable-package", "--env-file", "-w", "--with"),
+            *("--with-editable", "--with-requirements", "--package"),
+            *("--python-platform", "--index", "--default-index", "-i"),
+            *("--index-url", "--extra-index-url", "-f", "--find-links"),
+            *("--index-strategy", "--keyring-provider", "-P", "--upgrade-package"),
+            *("--upgrade-group", "--resolution", "--prerelease"),
+            *("--prerelease-package", "--fork-strategy", "--exclude-newer"),
+            *("--exclude-newer-package", "--no-sources-package"),
+            *("--reinstall-package", "--link-mode", "-C", "--config-setting"),
+            *("--config-settings-package", "--no-build-isolation-package"),
+            *("--no-build-package", "--no-binary-package", "--cache-dir"),
+            *("--refresh-package", "-p", "--python", "--color"),
+            *("--allow-insecure-host", "--directory", "--project", "--config-file"),
+        ),
+        _options(
+            *("--all-extras", "--no-dev", "--only-dev", "--no-default-groups"),
+            *("--all-groups", "-m", "--module", "--no-editable", "--exact"),
+            *("--no-env-file", "--isolated", "--active", "--no-sync", "--locked"),
+            *("--frozen", "-s", "--script", "--gui-script", "--all-packages"),
+            *("--no-project", "--no-index", "-U", "--upgrade", "--no-sources"),
+            *("--reinstall", "--compile-bytecode", "--no-build-isolation"),
+            *("--no-build", "--no-binary", "--require-build-hashes"),
+            *("--no-require-build-hashes", "-n", "--no-cache", "--refresh"),
+            *("--managed-python", "--no-managed-python", "--no-python-downloads"),
+            *("-q", "--quiet", "-v", "--verbose", "--system-certs", "--offline"),
+            *("--no-progress", "--no-config", "-h", "--help"),
+        ),
+    ),
+}
+
+
+class Runs(NamedTuple):
+    """What a runner runs: its words as a command, or a shell line, or nothing.
+
+    program, the runner's name; words, the command it runs (empty: none); line, the
+    word whose text it runs as a shell line (`su -c`, ssh's remote command), computed
+    where any word it joins is; unknown, the option word its table does not know, after
+    which nothing it runs can be read.
+    """
+
+    program: str
+    words: list[Word]
+    line: Word | None
+    unknown: str | None
+
+
+Options = list[tuple[str, Word | None]]
+
+
+def _long(
+    w: Word, after: Word | None, known: tuple[frozenset[str], frozenset[str]]
+) -> tuple[str, Word | None, int] | None:
+    """Read a long option word: (option, value, words used), None when unknown.
+
+    Any unique prefix of a known option is that option, as getopt_long reads it.
+    """
+    valued, flags = known
+    name, eq, _ = w.text.partition("=")
+    hits = [name] if name in valued | flags else []
+    hits = hits or [
+        o for o in valued | flags if o.startswith("--") and o.startswith(name)
+    ]
+    if len(hits) != 1:
+        return None
+    if hits[0] not in valued:
+        return hits[0], None, 1
+    if eq:
+        return hits[0], _tail(w, len(name) + 1), 1
+    return hits[0], after, 2
+
+
+def _cluster(
+    w: Word, after: Word | None, known: tuple[frozenset[str], frozenset[str]]
+) -> tuple[Options, int] | None:
+    """Read a short option cluster (`-Eu root`): its options and words used, or None.
+
+    Each character is a flag until a valued one, which takes the rest of the word or
+    the next word; a character in neither set makes the cluster unknown.
+    """
+    valued, flags = known
+    t = w.text
+    opts: Options = []
+    for k in range(1, len(t)):
+        o = f"-{t[k]}"
+        if o in valued:
+            if k + 1 < len(t):
+                return [*opts, (o, _tail(w, k + 1))], 1
+            return [*opts, (o, after)], 2
+        if o not in flags:
+            return None
+        opts.append((o, None))
+    return opts, 1
+
+
+def _getopt(
+    words: list[Word],
+    known: tuple[frozenset[str], frozenset[str]],
+    *,
+    permute: bool = False,
+) -> tuple[Options, list[Word], str | None]:
+    """Return a runner's options, its operands, and the option word it does not know.
+
+    The options end at the first operand, or with permute (GNU getopt's order) only at
+    `--`; a computed word that may be an option, or one no table holds, is unknown, and
+    the words from it on are the operands.
+    """
+    opts: Options = []
+    operands: list[Word] = []
+    i = 0
+    while i < len(words):
+        w, t = words[i], words[i].text
+        after = words[i + 1] if i + 1 < len(words) else None
+        if t == "--":
+            return opts, operands + words[i + 1 :], None
+        if not t.startswith("-") or (t == "-" and t not in known[1]):
+            if not permute:
+                return opts, words[i:], None
+            operands.append(w)
+            i += 1
+            continue
+        if t in known[1]:
+            read: tuple[Options, int] | None = ([(t, None)], 1)
+        elif not w.static:
+            read = None
+        elif t.startswith("--"):
+            one = _long(w, after, known)
+            read = ([(one[0], one[1])], one[2]) if one else None
+        else:
+            read = _cluster(w, after, known)
+        if read is None:
+            return opts, operands + words[i:], t
+        opts += read[0]
+        i += read[1]
+    return opts, operands, None
+
+
+def _joined(words: list[Word]) -> Word | None:
+    """Return words joined by one space as one word, computed if any is, or None."""
+    if not words:
+        return None
+    out = Word()
+    for k, w in enumerate(words):
+        if k:
+            out.add("q", " ")
+        for kind, s in w.parts:
+            out.add(kind, s)
+        out.subs += w.subs
+    return out
+
+
+def _value(opts: Options, *names: str) -> Word | None:
+    """Return the value of the last of the options names that has one, else None."""
+    return next((v for o, v in reversed(opts) if o in names and v is not None), None)
+
+
+def _su(
+    program: str, rest: list[Word], known: tuple[frozenset[str], frozenset[str]]
+) -> Runs:
+    """Read `su` or `runuser` after its name.
+
+    `-c` (or `--command`, `--session-command`) is the shell line; the first operand
+    is the user, any after it the shell's arguments, among which su reads its options
+    too (`su - root -c x`); runuser `-u` runs its operands as the command.
+    """
+    opts, operands, unknown = _getopt(rest, known)
+    if unknown is None and program == "runuser" and _value(opts, "-u", "--user"):
+        return Runs(program, operands, None, None)
+    if unknown is None and operands:
+        more, operands, unknown = _getopt(operands[1:], known, permute=True)
+        opts += more
+    if unknown is not None:
+        return Runs(program, [], None, unknown)
+    line = _value(opts, "-c", "--command", "--session-command")
+    if line is not None:
+        return Runs(program, [], line, None)
+    shell = _value(opts, "-s", "--shell") or literal("sh")
+    return Runs(program, [shell, *operands] if operands else [], None, None)
+
+
+def runs(words: list[Word]) -> Runs | None:
+    """Return what a runner command (RUN_AS_OPTIONS) runs, None for any other command.
+
+    `sudo`, `doas` and `uv run` run their operands; `su`/`runuser` a `-c` line or a
+    shell (_su); ssh the words after its host and any options there, joined as one
+    line, as ssh sends them. `uv run -m M` and `--script F` run python. An option the
+    runner's table does not hold sets unknown: the reader once guessed sudo's options
+    and passed `sudo -Eu root bash pub.sh` unread.
+    """
+    if not words:
+        return None
+    program = words[0].text.rpartition("/")[2]
+    rest = words[1:]
+    if program == "uv":
+        if not rest or rest[0].text != "run":
+            return None
+        rest = rest[1:]
+    if program not in RUN_AS_OPTIONS:
+        return None
+    known = RUN_AS_OPTIONS[program]
+    if program in ("su", "runuser"):
+        return _su(program, rest, known)
+    opts, operands, unknown = _getopt(rest, known)
+    if unknown is None and program == "ssh" and operands:
+        # ssh reads its options after the host too
+        _, operands, unknown = _getopt(operands[1:], known)
+        line = _joined(operands)
+    else:
+        line = None
+    if unknown is not None or program == "ssh":
+        return Runs(program, [], None if unknown else line, unknown)
+    given = {o for o, _ in opts}
+    if program == "uv" and operands and given & {"-m", "--module"}:
+        operands = [literal("python"), literal("-m"), *operands]
+    elif program == "uv" and operands and given & {"-s", "--script"}:
+        operands = [literal("python"), *operands]
+    return Runs(program, operands, None, None)
