@@ -103,18 +103,14 @@ changed after the agent last read it (F59). In a session with no active route it
 `dsp-deep` or `dsp-mechanical` dispatch until the route is activated (F79). On a route
 activated with `--rung S` it refuses the lead's dispatch of an agent whose name or
 description says harvest: at S the lead harvests itself (F87). While a route is active
-it asks the user before the lead's publish to a package or image registry
-(`npm publish`, `cargo publish`, `twine upload`, `docker push` and the like),
-`gh pr close|create|merge`, `gh issue close|comment|delete`,
-`gh release create|delete|edit|upload`, `gh repo archive|create|delete|rename`,
-`gh workflow run`, `glab mr merge`, `glab release create`, a `gh api` write,
-`--delete-branch` or a remote branch delete by `git push`, and refuses them inside a
-route agent (F81). It refuses a hand-written gate log (`lanes/*gate*.log`) to the lead
-and its agents alike: Write or Edit on one, `sed -i` on one, `echo`/`printf`/heredoc
-text or a literal `exit=<n>` redirected into one (F97). A check that fails lets the
-call through, except a safety check whose git passes the deadline: it holds
-(references/gates.md). Registered for SubagentStop and TeammateIdle, it sends an agent
-that ends its turn while its own
+it asks the user before the lead's outward actions, refuses one it cannot read to the
+lead and agents alike, and refuses outward actions inside a route agent
+(`references/gates.md`, F81). It refuses a hand-written gate log (`lanes/*gate*.log`)
+to the lead and its agents alike: Write or Edit on one, `sed -i` on one,
+`echo`/`printf`/heredoc text or a literal `exit=<n>` redirected into one (F97). A check
+that fails lets the call through, except a safety check whose git passes the deadline:
+it holds (references/gates.md). Registered for SubagentStop and TeammateIdle, it sends
+an agent that ends its turn while its own
 background shell or monitor runs back to wait on it, twice at most per job: nothing
 wakes it when the job ends (F92). It holds the lead's `exec-` dispatch while
 `decision_check.py` fails on the phase — one whose index did not exist at its first

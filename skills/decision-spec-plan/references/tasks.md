@@ -30,15 +30,20 @@ A review of a change, at S, rests its verdict on what it read and ran (F104):
 4. The verdict says unfinished while any file is Not read or no probe has run;
    `decision_check.py` fails the index otherwise, and the hook refuses posting the review's
    comments while it fails.
-5. Post the review as one structured comment, never several.
 
 **Text the user's team reads** — a review, an MR description, a ticket, a note — follows that
-project's rules, not the route's: its template or contributing file, the format the user named, and
-the team's own terms, kept in the language the team writes them in, in a plain register. Before
-drafting, find those rules or the user's earlier posts of that kind; write the text to a file, then
-post it. **Why:** in five sessions users corrected posted text five times — several comments for
-one review, a table they had asked for, a ticket in the wrong format, a translated term, a tone
-that read as generated (F106).
+project's rules, not the route's. Before drafting, find them; for each point the first source that
+rules it wins: the format the user named in this route, the project's written rules (its PR, MR or
+issue template, contributing file, CLAUDE.md or AGENTS.md), the user's earlier posts of that kind on
+that project. They fix the shape (one structured comment or one thread per finding), the template,
+and the team's own terms, kept in the language the team writes them in, in a plain register. Write
+the text to a file. The ask before you post it names its shape and the source that ruled it — or,
+where none did, that a review posts as one structured comment by default — so the user can redirect
+this post; a line after the post only records it. No check reads its shape or register. **Why:** in
+five sessions users corrected posted text five times — several comments for one review, a table
+they had asked for, a ticket in the wrong format, a translated term, a tone that read as generated;
+elsewhere four reviews posted one thread per finding, as that team's rule asked, and were approved
+(F106).
 
 Every shape keeps the route's verification:
 - each code claim is re-verified before a ruling;

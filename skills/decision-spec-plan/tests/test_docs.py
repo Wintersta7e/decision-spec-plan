@@ -847,6 +847,71 @@ class PluginFiles(support.Sandbox):
             )
         self.ok(f"limit mirrors checked in {len(files)} files", files)
 
+    def test_outward_text_is_one_rule(self) -> None:
+        """AC-P13-4-21: one rule for the text the user's team reads, in tasks.md."""
+        tasks = (PLUGIN / "references/tasks.md").read_text(encoding="utf-8")
+        start = tasks.find("**Text the user's team reads**")
+        para = flat(tasks[start : tasks.find("\n\n", start)]) if start >= 0 else ""
+        self.ok("tasks.md lacks never several", "never several" not in tasks)
+        default = "a review posts as one structured comment"
+        self.ok(
+            f"tasks.md names {default!r} exactly once",
+            flat(tasks).count(default) == 1,
+        )
+        for said in (
+            "the format the user named",
+            "earlier posts",
+            "one thread per finding",
+            "The ask before you post it names its shape",
+        ):
+            self.ok(f"the outward-text paragraph names {said!r}", said in para, para)
+        modes = (PLUGIN / "references/failure-modes.md").read_text(encoding="utf-8")
+        row = next((ln for ln in modes.splitlines() if ln.startswith("| F106 |")), "")
+        self.ok(f"the F106 row lacks {default!r}", row and default not in row, row)
+        self.ok("the F106 row cites `tasks.md`", "`tasks.md`" in row, row)
+
+    def test_outward_and_fit_texts(self) -> None:
+        """AC-P13-3-20 (the --help leg): the outward texts name the unknown deny."""
+        helped = flat(self.py("route_state.py", "--help").out)
+        said = [
+            s
+            for s in re.split(r"(?<=\.) ", helped)
+            if "refuses one it cannot read" in s
+        ]
+        self.ok(
+            "route_state.py --help names references/gates.md for the unknown deny",
+            any("references/gates.md" in s for s in said),
+            said,
+        )
+        execution = flat(
+            (PLUGIN / "references/execution.md").read_text(encoding="utf-8")
+        )
+        self.ok(
+            "execution.md: refuses one it cannot read until you restate it",
+            "refuses one it cannot read until you restate it" in execution,
+        )
+        self.ok(
+            "execution.md lists no gh release verbs",
+            "gh release create|delete|edit|upload" not in execution,
+        )
+        modes = (PLUGIN / "references/failure-modes.md").read_text(encoding="utf-8")
+        rows = {
+            ln.split(" | ")[0]: ln for ln in modes.splitlines() if ln.startswith("| F")
+        }
+        for rid, held, gone in (
+            ("| F81", "the classes and limits are in `gates.md`", None),
+            ("| F60", "÷ context per task finished", "÷ context per commit"),
+            (
+                "| F45",
+                '`effort: "high"` on every dispatch',
+                "the session's model and effort by default",
+            ),
+        ):
+            row = rows.get(rid, "")
+            self.ok(f"{rid} | holds {held!r}", held in row, row)
+            if gone:
+                self.ok(f"{rid} | lacks {gone!r}", row and gone not in row, row)
+
 
 if __name__ == "__main__":
     _ = unittest.main()

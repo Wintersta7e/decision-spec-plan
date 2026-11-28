@@ -263,12 +263,9 @@ first-proposed fix that would have crashed at every launch (`failure-modes` F70)
 
 **Outward actions are the user's, each time.** A push, a PR closed or merged, a branch deleted, an
 issue closed, a release: ask for each when it happens — an earlier answer authorizes only what its
-option named. While a route is active the hook asks the user before your `gh pr close|create|merge`,
-`gh issue close|comment|delete`, `gh release create|delete|edit|upload`,
-`gh repo archive|create|delete|rename`, `gh workflow run`, `glab mr merge`, `glab release create`, a
-`gh api` write, `--delete-branch` or a remote branch delete by `git push`, and refuses them to every
-route agent. **Why:** a lead closed nine
-dependency-update PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer
+option named. While a route is active the hook asks the user before each outward action it
+recognises, refuses one it cannot read until you restate it, and refuses both to every route agent
+(`gates.md`). **Why:** a lead closed nine dependency-update PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer
 (`failure-modes` F81).
 
 **CI**, after you push (an outward action — yours and the user's): one background blocking watch
