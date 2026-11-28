@@ -1704,6 +1704,51 @@ def walk(
     return _Walk(command, cwd, depth, state).walk()
 
 
+class Ruling(NamedTuple):
+    """A gate ruling the user gave and the lead recorded (`--gate-rule`), in force."""
+
+    id: str
+    kind: str
+    arg: str
+    quote: str
+    said: str
+    at: str
+
+    @property
+    def label(self) -> str:
+        """Return the ruling as the hooks print it: `GR1 skip:ruff`, `GR2 ungated`."""
+        return f"{self.id} {self.kind}" + (f":{self.arg}" if self.arg else "")
+
+
+RULING_KINDS = ("skip", "final", "ungated")
+
+
+def rulings(marker: Mapping[str, object]) -> tuple[Ruling, ...] | None:
+    """Return the marker's gate rulings in force; None when the field cannot be read.
+
+    The only parser of `gate_rulings`: an entry that does not parse, or was dropped,
+    grants nothing; a field present but not a list holds every push of the route.
+    """
+    entries = marker.get("gate_rulings", [])
+    if not isinstance(entries, list):
+        return None
+    found: list[Ruling] = []
+    for item in cast("list[object]", entries):
+        if not isinstance(item, dict) or "dropped" in item:
+            continue
+        entry = cast("dict[str, object]", item)
+        values = [entry.get(f) for f in Ruling._fields]
+        strings = [v for v in values if isinstance(v, str)]
+        if len(strings) == len(values) and entry.get("kind") in RULING_KINDS:
+            found.append(Ruling._make(strings))
+    return tuple(found)
+
+
+def ruling_items(rs: Iterable[Ruling]) -> str:
+    """Return rulings as one line: each label and its quote, cut at 80 characters."""
+    return " · ".join(f'{r.label} "{r.quote[:80]}"' for r in rs)
+
+
 class Route(NamedTuple):
     """What a route's marker says about its pushes."""
 

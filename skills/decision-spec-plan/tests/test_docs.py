@@ -912,6 +912,36 @@ class PluginFiles(support.Sandbox):
             if gone:
                 self.ok(f"{rid} | lacks {gone!r}", row and gone not in row, row)
 
+    def test_rulings_reach_the_plans(self) -> None:
+        """AC-P13-4-20 (the plans' leg): plans, F90 and execution.md name rulings."""
+        brief = flat(
+            (PLUGIN / "references/briefs/plan-brief.md").read_text(encoding="utf-8")
+        )
+        self.ok(
+            "plan-brief.md quotes each ruling the route records, `GR<n>`",
+            "Quote beside it every gate ruling the route records (`GR<n>`" in brief,
+        )
+        modes = (PLUGIN / "references/failure-modes.md").read_text(encoding="utf-8")
+        row = next((ln for ln in modes.splitlines() if ln.startswith("| F90 |")), "")
+        self.ok(
+            "the F90 row names the route's recorded ruling",
+            "the route's recorded ruling" in row,
+            row,
+        )
+        execution = flat(
+            (PLUGIN / "references/execution.md").read_text(encoding="utf-8")
+        )
+        self.ok(
+            "execution.md records a ruling with `--gate-rule <kind> --quote`",
+            "--gate-rule <kind> --quote" in execution,
+        )
+
+    def test_published_interface(self) -> None:
+        """AC-P13-4-23: --help names the flags that record the user's gate rulings."""
+        helped = self.py("route_state.py", "--help").out
+        for flag in ("--gate-rule", "--quote", "--gate-unrule"):
+            self.ok(f"route_state.py --help names {flag}", f"{flag} " in helped)
+
 
 if __name__ == "__main__":
     _ = unittest.main()

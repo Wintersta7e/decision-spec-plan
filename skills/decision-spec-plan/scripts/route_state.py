@@ -22,7 +22,8 @@ moved or merged into the base, a ref gone (F91).
 Usage:
     route_state.py <planning-dir> --phase P [--repo DIR] [--main BRANCH]
         [--sections 38-48 | 38-] [--spec-dir DIR] [--all]
-        [--activate [--rung S|M|L] [--ci-harness LABEL] [--sins on|off]]
+        [--activate [--rung S|M|L] [--ci-harness LABEL] [--sins on|off]
+            [--gate-rule KIND[:ARG] --quote WORDS | --gate-unrule GR<n>]]
     route_state.py <planning-dir> --phase P [--repo DIR] --install-pre-push
     route_state.py <planning-dir> --phase P --repo DIR --next [--group-size N]
     route_state.py <planning-dir> --phase P --repo DIR --end
@@ -144,11 +145,15 @@ and PreToolUse matcher `AskUserQuestion`. They record the session's events under
 """
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 # loaded on every path, the hook's too
 from dsp_route.common import RouteArgs, default_branch, parser
+
+# A --gate-rule value: a check is a gate.py harness label.
+RULING = re.compile(r"(?:skip|final):[A-Za-z0-9._-]+|ungated(?::.+)?")
 
 
 def install_pre_push(a: RouteArgs) -> int:
@@ -169,12 +174,32 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         ap.error("--install-pre-push takes no --activate, --end or --next")
     if a.next and (a.activate or a.end):
         ap.error("--next takes no --activate or --end")
-    flags = {"--rung": a.rung, "--sins": a.sins, "--ci-harness": a.ci_harness}
+    flags = {
+        "--rung": a.rung,
+        "--sins": a.sins,
+        "--ci-harness": a.ci_harness,
+        "--gate-rule": a.gate_rule,
+        "--quote": a.quote,
+        "--gate-unrule": a.gate_unrule,
+    }
     if not a.next and (given := [f for f, v in flags.items() if v]) and not a.activate:
         # dropped in silence, a lead believed the route had them (live)
         ap.error(f"{', '.join(given)} take effect only with --activate")
     if a.end and a.activate:
         ap.error("--end takes no --activate")
+    if a.gate_rule and a.gate_unrule:
+        ap.error("--gate-rule takes no --gate-unrule")
+    if a.gate_rule and not a.quote:
+        ap.error("--gate-rule needs --quote with the user's words")
+    if a.quote and not (a.gate_rule or a.sins == "off"):
+        ap.error("--quote goes with --gate-rule or --sins off")
+    if a.gate_rule and not RULING.fullmatch(a.gate_rule):
+        ap.error(
+            f"--gate-rule {a.gate_rule}: give skip:<check>, final:<check>, ungated or "
+            "ungated:<branch-glob> (a check: letters, digits, '.', '_', '-')"
+        )
+    if a.gate_unrule and not re.fullmatch(r"GR\d+", a.gate_unrule):
+        ap.error(f"--gate-unrule {a.gate_unrule}: give a ruling's id, GR<n>")
 
 
 def main() -> int:

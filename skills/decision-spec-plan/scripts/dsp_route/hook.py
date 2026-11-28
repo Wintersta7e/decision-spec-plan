@@ -258,15 +258,35 @@ def _pre_tool_use(
     if (held := _outward_hold(event, entry)) is not None:
         return held
     if event.get("agent_id"):
-        from .agent import agent_pre
-
-        return checked(agent_pre, event, session, entry) or 0
+        return _agent_pre_tool_use(event, session, entry)
     if event.get("tool_name") in (*EDITS, "Bash"):
         from .lead_edits import edit_hold
 
         if held := checked(edit_hold, event, session, entry):
             return deny(held)
     return _lead_dispatch(event, session, entry)
+
+
+def _agent_pre_tool_use(
+    event: Mapping[str, object], session: str, entry: RegistryEntry
+) -> int:
+    """Run the PreToolUse checks of a route agent's call.
+
+    The route's marker is the lead's: an agent's call that would write it is refused,
+    and a check that fails refuses the call too.
+    """
+    from .holds import marker_write
+
+    hit, error = failed_closed(marker_write, event)
+    if hit or error:
+        return deny(
+            "the route's marker is the lead's: an agent never activates, ends or rules "
+            "on the route, nor edits its marker — name what you need in your return "
+            "(execution.md)."
+        )
+    from .agent import agent_pre
+
+    return checked(agent_pre, event, session, entry) or 0
 
 
 def _post_tool_use_line(
@@ -408,11 +428,12 @@ def _inject_state(
     except (OSError, ValueError, KeyError):
         return 0
     from .inject import budget_line, skill_changes
-    from .report import report
+    from .report import report, rulings_line
 
+    extra = [*budget_line(a.planning_dir, marker, a.phase), *rulings_line(marker)]
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        _ = report(a, fresh=False, extra=budget_line(a.planning_dir, marker, a.phase))
+        _ = report(a, fresh=False, extra=extra)
     text = buf.getvalue().rstrip()
     body = text.partition("\n")[2]
     last = path.with_name(f"{path.stem}.{session}.last")

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """--activate: record a round's arguments where the hooks and push_guard.py see them."""
 
+import fnmatch
 import json
 import os
 import pathlib
@@ -10,13 +11,16 @@ import shlex
 import sys
 import time
 from collections.abc import Mapping
+from typing import cast
 
+from . import common
 from .common import (
     ABSENT_RETRY_S,
     LEDGER_CHECKS,
     MARKER,
     REGISTRY,
     SCRIPT,
+    GitDeadlineError,
     PreviousRoute,
     RegistryEntry,
     RouteArgs,
@@ -25,14 +29,17 @@ from .common import (
     as_dict,
     as_list,
     checked,
+    default_branch,
+    git_deadline,
     load_json,
     marker_path,
     parse_json,
     route_args,
     routes,
+    timed_out,
     write_atomic,
 )
-from .transcript import session_transcripts, shape_line
+from .transcript import now, session_transcripts, shape_line, user_words
 
 RUNNER = re.compile(r"\b(?:windows|macos)-(?:latest|\d[\w.-]*)\b")
 # How many routes a session left its entry keeps: the way back to a route that
@@ -107,6 +114,130 @@ def _kept_fields(
         marker["ci_none"] = True  # the answer: the local gate covers what CI runs
     if (a.sins or old.get("sins")) == "on":
         marker["sins"] = "on"
+    # the user's rulings on checks last until --end (execution.md)
+    if isinstance(kept := old.get("gate_rulings"), list):
+        marker["gate_rulings"] = list(cast("list[object]", kept))
+    elif "gate_rulings" in old:
+        print(
+            "gate rulings could not be read and were dropped: record each again from "
+            "the user's words"
+        )
+
+
+QUOTE_MISSING = (
+    "{flag}: that quote is not in the user's own words this turn — a prompt they typed "
+    "or the answer they selected, never a question or an option you wrote. Ask them, "
+    "then record their words verbatim (execution.md)."
+)
+
+
+def _whole(text: str) -> str:
+    """Return text with whitespace runs as one space and no closing `.` or `!`."""
+    return " ".join(text.split()).rstrip(".!")
+
+
+def _said(quote: str, session: str) -> str | None:
+    """Return when the user said quote in the lead's current turn, else None.
+
+    The quote is the whole prompt they typed or the whole answer they selected, never
+    part of one: "skip lint" cut from "don't skip lint", or a line of a question that
+    offers it, would record the opposite of their words. A prompt that ends in `?` is a
+    question, never a ruling. Whitespace runs count as one space; case
+    counts.
+    """
+    want = _whole(quote)
+    for text, stamp in reversed(user_words(session)):
+        said = _whole(text)
+        if want and want == said and not said.endswith("?"):
+            return stamp
+    return None
+
+
+def _rule(a: RouteArgs, marker: dict[str, object], main: str, repo: StrPath) -> int:
+    """Append the user's ruling `--gate-rule` names to marker; 2 when it is refused."""
+    import push_guard  # only a ruling needs it: the hook runs on every tool call
+
+    flag = "--gate-rule"
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not session:
+        print(
+            f"{flag}: CLAUDE_CODE_SESSION_ID is unset, so the user's words cannot be "
+            "read; nothing was recorded."
+        )
+        return 2
+    quote = a.quote or ""
+    said = _said(quote, session)
+    if said is None:
+        print(QUOTE_MISSING.format(flag=flag))
+        return 2
+    kind, _, arg = (a.gate_rule or "").partition(":")
+    if kind == "ungated" and arg.startswith("refs/"):
+        print(
+            f"{flag} {a.gate_rule}: give a branch glob, not a ref: `ungated` covers "
+            "branches only"
+        )
+        return 2
+    if kind == "ungated" and arg:
+        for branch in (main, default_branch(repo)):
+            if fnmatch.fnmatchcase(branch, arg):
+                print(
+                    f"{flag} ungated:{arg}: it matches {branch}, the route's main or "
+                    "the default branch, and `ungated` never covers either "
+                    "(failure-modes F56)."
+                )
+                return 2
+    for r in push_guard.rulings(marker) or ():
+        if (r.kind, r.arg) == (kind, arg):
+            print(f"gate ruling already in force: {r.label}")
+            return 0
+    entries = cast("list[object]", marker.setdefault("gate_rulings", []))
+    rid = f"GR{1 + len(entries)}"
+    entries.append(
+        {"id": rid, "kind": kind, "arg": arg, "quote": quote, "said": said, "at": now()}
+    )
+    print(f'gate ruling recorded: {rid} {a.gate_rule} — "{quote}"')
+    return 0
+
+
+def _unrule(a: RouteArgs, marker: dict[str, object]) -> int:
+    """Mark dropped the ruling `--gate-unrule` names; 2 when none in force has it."""
+    import push_guard  # only a ruling needs it: the hook runs on every tool call
+
+    active = {r.id: r for r in push_guard.rulings(marker) or ()}
+    rid = a.gate_unrule or ""
+    if rid not in active:
+        print(
+            f"--gate-unrule {rid}: no ruling in force has that id; in force: "
+            f"{', '.join(active) or 'none'}"
+        )
+        return 2
+    for item in cast("list[object]", marker["gate_rulings"]):
+        entry = as_dict(item)
+        if entry is not None and entry.get("id") == rid and "dropped" not in entry:
+            entry["dropped"] = now()
+    print(f"gate ruling dropped: {active[rid].label}")
+    return 0
+
+
+def _gate_ruling(
+    a: RouteArgs, marker: dict[str, object], main: str, repo: StrPath
+) -> int:
+    """Record or drop the gate ruling the arguments name; the exit code, 2 refused.
+
+    It runs before the marker is written, so a refusal leaves the old one as it was,
+    and its git runs under the hooks' deadline: a hung git refuses, never records.
+    """
+    if not (a.gate_rule or a.gate_unrule):
+        return 0
+    flag = "--gate-rule" if a.gate_rule else "--gate-unrule"
+    try:
+        with git_deadline(common.HOOK_GIT_SECONDS):
+            if a.gate_rule:
+                return _rule(a, marker, main, repo)
+            return _unrule(a, marker)
+    except GitDeadlineError:
+        print(f"{flag}: {timed_out()}; nothing was recorded.")
+        return 2
 
 
 def _bound(value: object) -> dict[str, int]:
@@ -159,6 +290,18 @@ def _print_guards(marker: Mapping[str, object], repo_arg: str | None) -> list[st
             "sins on: push_guard.py also holds every push until a seven-sins verdict "
             "covers it (references/sins/lead.md; `--sins off` clears it)"
         )
+    import push_guard  # only --activate needs it: the hook runs on every tool call
+
+    for r in push_guard.rulings(marker) or ():
+        effect = {
+            "skip": f"the plans leave {r.arg} out and quote it; push_guard.py reads "
+            "no skip",
+            "final": f"a push to main also needs a gate log with harness={r.arg} on "
+            "that commit",
+            "ungated": f"a push to a branch matching {r.arg or 'any name'} — never "
+            "main or the default branch — needs no gate log; CI is its gate",
+        }[r.kind]
+        print(f'gate ruling {r.label}: {effect} — "{r.quote}"')
     unanswered = "ci_harness" not in marker and "ci_none" not in marker
     foreign = foreign_runners(repo_arg) if unanswered and repo_arg else []
     if foreign:
@@ -373,6 +516,8 @@ def activate(a: RouteArgs, main: str) -> int:
         "activated": time.time(),
     }
     _kept_fields(a, old, marker, same_phase=same_phase)
+    if code := _gate_ruling(a, marker, args[4], repo):
+        return code
     _identity(old, marker)
     ledger = _ledger(a, old, planning)
     marker["ledger"] = ledger
