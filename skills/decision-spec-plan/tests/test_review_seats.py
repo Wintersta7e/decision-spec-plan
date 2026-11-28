@@ -16,9 +16,9 @@ SEAT_DENY = (
     "{to} is a pre-push review seat at {k}k tokens of context, past 150k: a resumed "
     "seat re-reads all of it each turn, and resumed reviewers ran at 5.5–9× the median "
     "reviewer. Dispatch a fresh seat told to continue from its report (execution.md, "
-    "failure-modes F‹pair›)."  # noqa: RUF001 — the row's number lands with the row
+    "failure-modes F113)."
 )
-SEAT_DENY_LEN = 264  # the template's characters, placeholders included
+SEAT_DENY_LEN = 261  # the template's characters, placeholders included
 
 
 class ReviewSeats(support.Route):

@@ -209,8 +209,12 @@ agent works in a worktree with no planning dir (`execution.md`, *A lane*).
 > claim a guarantee the product lacks — be adversarial, probe). 3. THE SPEC — a value with two
 > owners; a criterion that cannot fail. 4. THE PLAN — a criterion with no task or no test file; a
 > promised file with no task; a task that names no test; a change no ask names, or an item on the
-> Do not touch list. Reply <3 KB, the answer itself, counts
-> per heading first; the lead saves it as `<planning-dir>/decisions/phase<P>/00-seams.md`.
+> Do not touch list. 5. THE DOCUMENTS' OWN EXCLUSIONS — every Refused, declined, Not changed,
+> stays-silent, keeps-the-default or known-limit line, and every constraint, attacked as a claim:
+> build the user's case where it leaves wrong, stale or silent state, a page whose whole (not only
+> the changed part) breaks an accessibility rule, or a test double unlike the real implementation;
+> and prove each "always" or "every" the documents assert, or report it. Reply <3 KB, the answer
+> itself, counts per heading first; the lead saves it as `<planning-dir>/decisions/phase<P>/00-seams.md`.
 
 ## §1f — The claim-only verifier (a finding you would decline; a disputed sins finding)
 
@@ -322,7 +326,7 @@ means the repository changed under the hunt — stop the route and take both dig
 > tests you run there are probes, not a gate; your skeleton is the findings file the brief names. <closing lines> Reply with the
 > findings file's path and its line 1, and the suspects file's path and its count.
 
-## §8b — The fix-regression check (after a hunt fix round's last group, before its push)
+## §8b — The fix-regression check (after a fix round's last group — a hunt's or a pre-push review's — before its push)
 
 One `dsp-deep` agent, `name`d `hunt-fixreg-<round>`, so the hunters' hold covers it. Each finding
 it proves goes to a task group like any other finding; the lead fixes nothing (F68). **Why:** fix
@@ -331,13 +335,37 @@ rounds added defects four times, each caught only by luck (F110).
 > You check <project>'s hunt fix round <round> for the defects its fixes add. Repo <repo>; the
 > round's merged commits are `<base>..<head>`, and each commit claims these findings: <sha → finding
 > ids, from the commit bodies>. Read only that range's diffs (`git diff <base>..<head>`, `git show
-> <sha>`) and those findings in `<planning-dir>/hunt/<run>/findings/`. For each diff, hunt a defect
+> <sha>`) and those findings in <`<planning-dir>/hunt/<run>/findings/` | the push's seat reports>. For
+> each diff, hunt a defect
 > it adds; for each claim, whether its fix fixes the finding — one probe per claim, in a clone of
 > your own at `<head>` (`cd <scratchpad>/<your-id> && git clone -q file://<repo> clone`, then check
 > out `<head>` there: a `hunt-` seat changes nothing in the repository), its path and exit code
-> recorded. Write `<planning-dir>/hunt/<round>/fixreg.md`: a line per claim `FIXED | NOT FIXED —
+> recorded. Write <`<planning-dir>/hunt/<round>/fixreg.md` |
+> `<planning-dir>/reviews/p<P>-push<n>/fixreg-r<k>.md`>: a line per claim `FIXED | NOT FIXED —
 > <finding id> — <probe path, exit>`, then each defect a diff adds in the hunt brief's report table.
 > <closing lines> Reply with the path, the count per verdict and the count of added defects.
+
+## The pre-push pair
+
+Two `dsp-deep` agents in one message, `name`d `hunt-state-p<P>-push<n>` and
+`hunt-product-p<P>-push<n>` (sliced: `-s<k>`), so the hunters' hold keeps them find-only. **Why:**
+reviews that read only the code against the plan, or only the newest commits, passed seven defects
+a human reviewer found (F113).
+
+> You are the <state | product> seat of the pre-push review of <project>'s `<base>..<SHA>`, the
+> whole branch (<n> commits, gated), read in a clone of your own at <SHA>
+> (`cd <scratchpad>/<your-id> && git clone -q file://<repo> clone`, then check out <SHA> there).
+> Your lens — state: races, superseded requests, what survives each operation (a save, a reload, a
+> failure, a retry); product: the accessibility of each page the branch touches, whole; what each
+> new or changed test proves and whether its doubles behave like the real implementation; what the
+> user sees on every failure path; what the project's lint rules flag on the changed lines. Read
+> <the decision document, spec and plan> and attack them as follows: <§1e heading 5, verbatim>.
+> Report every severity — on this branch each finding is fixable before the push — each proved by
+> a probe or a failing test, its path and exit code; a claim of "always" or "every", the code's or
+> yours, is proved or reported. Write `<planning-dir>/reviews/p<P>-push<n>/<seat>.md`, skeleton
+> first: a Coverage list labelling each changed file `Read in full`, `Diff read` or `Not read`,
+> then each finding as `**P<n>**`, severity, file:line, probe. <closing lines> Reply with the path
+> and the count per severity.
 
 ## §8c — The suspects check (one per hunt run, after every hunter returns)
 

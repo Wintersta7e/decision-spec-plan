@@ -239,7 +239,7 @@ def stale_seat(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
         f"{to} is a pre-push review seat at {k // 1000}k tokens of context, past "
         f"{SEAT_LIMIT // 1000}k: a resumed seat re-reads all of it each turn, and "
         "resumed reviewers ran at 5.5–9× the median reviewer. Dispatch a fresh seat "
-        "told to continue from its report (execution.md, failure-modes F‹pair›)."  # noqa: RUF001 — the row's number lands with the row
+        "told to continue from its report (execution.md, failure-modes F113)."
     )
 
 

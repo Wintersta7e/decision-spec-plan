@@ -66,7 +66,8 @@ carries the skeleton, the one reply and the probe location:
     Reviewers: pride-<name>, greed-<name>, lust-<name>, envy-<name>, gluttony-<name>,
     wrath-<name>, sloth-<name>.
     Run dir: <run dir>. Focus: <code: the commits in <base>..<SHA> and the code they touch, then
-    your whole domain where they reach | spec: these sections as the design about to be built>.
+    your whole domain where they reach, and the phase documents' exclusions as claims (prompts.md
+    §1e heading 5) | spec: these sections as the design about to be built>.
     Write your Round 1 report, return, and wait for `reproduce` before Round 2.
 
 As each returns, one line to the user: the sin and its counts by severity. A return without a

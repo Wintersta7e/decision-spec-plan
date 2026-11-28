@@ -554,11 +554,11 @@ class PluginFiles(support.Sandbox):
             self.ok(f"failure-modes.md has row {n}", f"\n| {n} |" in modes)
         costs = (refs / "costs.md").read_text().splitlines()
         self.ok(
-            "costs.md prices the fix-regression check, unmeasured",
+            "costs.md prices the fix-regression check from 2026-11-26's readings",
             any(
                 ln.startswith("|")
                 and "fix-regression check" in ln
-                and "unmeasured" in ln
+                and "2026-11-26" in ln
                 for ln in costs
             ),
         )
@@ -1001,6 +1001,174 @@ class PluginFiles(support.Sandbox):
             "`--review on`",
         ):
             self.ok(f"push_guard.py --help names {said}", said in guard)
+
+    def test_seat_limit_is_the_one_holds_refuses_past(self) -> None:
+        """AC-P13-4-18: execution.md and gates.md name holds.py's review-seat limit."""
+        from dsp_route import holds  # the hook imports it lazily (TID253)
+
+        said = f"past {holds.SEAT_LIMIT // 1000}k context"
+        read = 0
+        for name in ("execution.md", "gates.md"):
+            text = flat((PLUGIN / "references" / name).read_text(encoding="utf-8"))
+            read += 1
+            self.ok(f"{name} names {said!r}", said in text)
+        self.ok(f"{read} files read", read > 0)
+
+    def test_pre_push_pair_texts(self) -> None:
+        """The opt-in pre-push pair: prompt, exclusions, naming line and cost row."""
+        refs = PLUGIN / "references"
+        prompts = (refs / "prompts.md").read_text(encoding="utf-8")
+        for said in (
+            "## The pre-push pair",
+            "`hunt-state-p<P>-push<n>`",
+            "THE DOCUMENTS' OWN EXCLUSIONS",
+            "a pre-push review's — before its push)",
+        ):
+            self.ok(f"prompts.md holds {said!r}", said in prompts)
+        lead = flat((refs / "sins/lead.md").read_text(encoding="utf-8"))
+        self.ok("sins/lead.md names §1e heading 5", "§1e heading 5" in lead)
+        brief = (refs / "briefs/group-brief.md").read_text(encoding="utf-8")
+        self.ok(
+            "group-brief.md has the naming and language slot",
+            "**Naming and language:** ‹ADAPT" in brief,  # noqa: RUF001 — a template slot
+        )
+        costs = (refs / "costs.md").read_text(encoding="utf-8").splitlines()
+        self.ok(
+            "costs.md prices the pre-push pair, unmeasured",
+            any(
+                ln.startswith("| Pre-push pair") and "unmeasured" in ln for ln in costs
+            ),
+        )
+        execution = flat((refs / "execution.md").read_text(encoding="utf-8"))
+        self.ok(
+            "execution.md offers the pair below L",
+            "**Below L, a review the user asks for may be the pre-push pair**"
+            in execution,
+        )
+        modes = (refs / "failure-modes.md").read_text(encoding="utf-8")
+        row = "\n| F113 |"
+        self.ok("failure-modes.md has the pair's row", row in modes)
+        skill = flat((PLUGIN / "SKILL.md").read_text(encoding="utf-8"))
+        self.ok(
+            "SKILL.md names the pair's flag",
+            "(below L the user may pick two seats: `--review on`);" in skill,
+        )
+
+    @in_checkout
+    def test_push_promise_names_its_exceptions(self) -> None:
+        """AC-P13-4-19: SKILL.md and README name what a push passes without a gate."""
+        text = (PLUGIN / "SKILL.md").read_text(encoding="utf-8")
+        skill = flat(text)
+        at = skill.find("push sends only commits a full gate passed")
+        promise = skill[at : skill.find(". The seven sins", at)] if at >= 0 else ""
+        for said in (
+            "skipped",
+            "`ungated`",
+            "identical-patch rebase",
+            "never its review",
+        ):
+            self.ok(
+                f"SKILL.md's push sentence names {said!r}", said in promise, promise
+            )
+        self.ok(
+            "SKILL.md's scripts row names the exceptions",
+            "blocks a push no full gate passed, but for Stage 5's exceptions |" in text,
+        )
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        bullets = flat(readme).split("- **")
+        bullet = next((b for b in bullets if b.startswith("No push without")), "")
+        for said in ("skipped", "`ungated`", "has not run", "every patch is identical"):
+            self.ok(f"README's push bullet names {said!r}", said in bullet, bullet)
+        row = next(
+            (
+                ln
+                for ln in readme.splitlines()
+                if ln.startswith("| `push_guard.py --pre")
+            ),
+            "",
+        )
+        self.ok(
+            "README's pre-push row names the identical-patch rebase",
+            "identical-patch rebase" in row and "ungated" in row,
+            row,
+        )
+        # 18,985 before this phase; +22 from the earlier tasks' texts, +229 from the
+        # pair clause (+53), the push sentence (+146) and the scripts row (+30)
+        self.ok(f"SKILL.md is {len(text)} characters", len(text) - 18_985 == 229 + 22)
+        ceiling = 19_300  # the release's ceiling the deltas were measured against
+        self.ok(f"the limit is {ceiling:,}", ceiling == SKILL_LIMIT)
+
+    @in_checkout
+    def test_push_ask_names_what_the_gate_left_out(self) -> None:
+        """AC-P13-4-20: the push's ask names the rulings, the rebase and the flag."""
+        execution = (PLUGIN / "references/execution.md").read_text(encoding="utf-8")
+        at = execution.find("**Outward actions are the user's, each time.**")
+        para = flat(execution[at : execution.find("\n\n", at)]) if at >= 0 else ""
+        for said in (
+            "`skip:`",
+            "`ungated`",
+            "identical-patch rebase",
+            "verdict-unrouted",
+        ):
+            self.ok(f"execution.md's outward paragraph names {said!r}", said in para)
+        readme = (REPO / "README.md").read_text(encoding="utf-8").splitlines()
+        row = next(
+            (ln for ln in readme if ln.startswith("| `route_state.py --hook`")), ""
+        )
+        for said in ("cannot read", "past 150k context"):
+            self.ok(f"README's hook row names {said!r}", said in row, row)
+
+    def test_pair_or_sins_question_is_written(self) -> None:
+        """The pair paragraph asks the user's own question, and keeps no slot."""
+        execution = (PLUGIN / "references/execution.md").read_text(encoding="utf-8")
+        at = execution.find(
+            "**Below L, a review the user asks for may be the pre-push pair**"
+        )
+        para = flat(execution[at : execution.find("\n\n", at)]) if at >= 0 else ""
+        asked = (
+            "ask once: "
+            '"Review with the pre-push pair (two seats, ≈2M) or the full seven sins?"'
+        )
+        self.ok("the pair paragraph asks the user's question", asked in para, para)
+        self.ok("the question ends on one terminal mark", f"{asked}." not in para, para)
+        self.ok("the pair paragraph keeps no slot", at >= 0 and "‹COPY" not in para)  # noqa: RUF001
+
+    @in_checkout
+    def test_no_placeholder_ships(self) -> None:
+        """AC-P13-4-22: every cited row is numbered and every copy slot filled.
+
+        Template slots stay legal: the briefs' copy lines, the adapt and phase slots.
+        """
+        briefs = PLUGIN / "references/briefs"
+        files = [
+            p
+            for p in [
+                *(PLUGIN / "references").rglob("*"),
+                *SCRIPTS.rglob("*"),
+                PLUGIN / "SKILL.md",
+                REPO / "README.md",
+            ]
+            if p.is_file()
+            and not any(
+                part == "__pycache__" or part.startswith(".")
+                for part in p.relative_to(REPO).parts
+            )
+        ]
+        self.ok(f"the scan read {len(files)} files", files)
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            name = path.relative_to(REPO).as_posix()
+            self.ok(f"{name} numbers every row it cites", "F‹" not in text)  # noqa: RUF001
+            if briefs not in path.parents:
+                self.ok(f"{name} fills every copy slot", "‹COPY:" not in text)  # noqa: RUF001
+        modes = (PLUGIN / "references/failure-modes.md").read_text(encoding="utf-8")
+        rows = re.findall(r"^\| (F\d+) \|", modes, re.MULTILINE)
+        at = rows.index("F111") if "F111" in rows else len(rows)
+        self.ok(
+            "F112 and F113 follow F111",
+            rows[at : at + 3] == ["F111", "F112", "F113"],
+            rows[-4:],
+        )
 
 
 if __name__ == "__main__":

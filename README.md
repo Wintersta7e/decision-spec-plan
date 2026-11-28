@@ -23,13 +23,18 @@ rather than from the agent's word:
 
 - **No push without a passing gate.** Git's pre-push hook holds any commit that has no gate log
   showing that exact commit, on a clean tree, passing the full gate. `gate.py` runs the gate and
-  writes that log itself, so it cannot lose its exit status to a pipe or be edited green.
+  writes that log itself, so it cannot lose its exit status to a pipe or be edited green. Three
+  exceptions, each named in the ask before the push: a check you ruled skipped; a branch you ruled
+  `ungated`, whose gate is the remote's CI — which has not run when the push leaves; and a rebase
+  whose every patch is identical to a gated commit's, which passes the gate (that tree was never
+  gated) but never a review. `ungated` never covers the main or default branch, tags or deletes.
 - **No green gate bought by deleting tests.** `test_check.py` lists the acceptance tests a lane
   deleted, skipped, weakened or edited after they were written.
 - **No spend past what you agreed.** A wave of agents waits until its budget is recorded and you
   have answered; past 125% of it, it asks again.
 - **No outward action without you.** Merges, releases and other writes to the hosted repository are
-  asked for each time, and agents may not run them.
+  asked for each time, and agents may not run them; a command the check cannot read is refused
+  to both until it is restated.
 - **No review verdict on files nobody read.** A review records the commit range it covers, and
   `decision_check.py` wants a Coverage row for every file that range changed. While that check
   fails, review comments and notes are held, whether they go through `gh`, `glab` or an MCP note
@@ -147,9 +152,9 @@ sequenceDiagram
 
 | Hook | Event | Holds or reports |
 |---|---|---|
-| `push_guard.py --pre-push` | git's `pre-push`: per repository by `--activate`, or in your user-level hooks directory by `--install-pre-push` | A push of any commit that no full gate passed, read from the exact refs git sends |
+| `push_guard.py --pre-push` | git's `pre-push`: per repository by `--activate`, or in your user-level hooks directory by `--install-pre-push` | A push of any commit that no full gate passed (an identical-patch rebase of a gated one passes; a branch you ruled ungated needs none), read from the exact refs git sends |
 | `push_guard.py` | PreToolUse:Bash | A push that is not a command of its own (beside another command, in a script, a fed shell or an alias) or that would skip or change the git hook's ground (`--no-verify`, a cleared environment, `HOME=`, `GIT_*`, `config`); a push run as another user, host or container; a bypass (`DSP_SKIP_*`), which you approve and agents may not use; every push of a commit no full gate passed, where git runs no hook of this plugin |
-| `route_state.py --hook` | PreToolUse (including an MCP `create_note` tool), PostToolUse, UserPromptSubmit, SessionStart, Stop, PreCompact, SubagentStop, TeammateIdle | Route state and the recorded budget; a wave's dispatch held once its spend passes the budget; a wave's dispatch and the lead's turn end held until each of your messages has a line in the route's ask list, which a compaction keeps; the lead's turn sent back once when a command it hands you would fail when pasted; outward actions held for your answer; a review comment held while its Coverage fails; hand-written gate logs refused; an agent stopping while its own background jobs still run |
+| `route_state.py --hook` | PreToolUse (including an MCP `create_note` tool), PostToolUse, UserPromptSubmit, SessionStart, Stop, PreCompact, SubagentStop, TeammateIdle | Route state and the recorded budget; a wave's dispatch held once its spend passes the budget; a wave's dispatch and the lead's turn end held until each of your messages has a line in the route's ask list, which a compaction keeps; the lead's turn sent back once when a command it hands you would fail when pasted; outward actions held for your answer, and one it cannot read refused until restated; a review comment held while its Coverage fails; hand-written gate logs refused; an agent stopping while its own background jobs still run; a gate ruling or review waiver an agent runs refused; a message to a review seat past 150k context refused |
 | `route_state.py --hook` (recording) | PreToolUse:AskUserQuestion, SubagentStart, PostToolUseFailure:Agent, PostCompact, Notification, StopFailure, SessionEnd | Nothing: with `DSP_MONITOR=1` they record the session's events for the monitor |
 
 The guards target careless agents, not adversaries:
