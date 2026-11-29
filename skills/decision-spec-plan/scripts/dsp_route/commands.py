@@ -1125,12 +1125,20 @@ GIT_NO_WRITE = frozenset(
     {"add", "blame", "commit", "diff", "grep", "log", "ls-files", "show", "status"}
     | {"cat-file", "fetch", "ls-tree", "rev-list", "rev-parse"}
 )
+# Of GIT_NO_WRITE, the options that make git run a program the line does not show:
+# the one fetch runs for the remote end (through a shell), cat-file's textconv and
+# filter drivers, under any prefix git takes (shell_cmd.git_long).
+GIT_NO_WRITE_RUNS = {
+    "fetch": ("--upload-pack",),
+    "cat-file": ("--textconv", "--filters"),
+}
 # With tri, the commands known to write no file: a script run after any other command
 # may hold text that command wrote (_may_write). Shell builtins that set the shell's
 # own state, and the tools that only remove, make a directory or an empty temporary
 # file, or print a name or a date; READS_ONLY, filters with no option that writes a
 # file, and FILTERS' rules for those with one (_filter_writes); git's GIT_NO_WRITE
-# subcommands without an `--output` word (fetch writes only under `.git`).
+# subcommands without an `--output` word or a GIT_NO_WRITE_RUNS option (fetch writes
+# only under `.git`).
 WRITES_NONE = frozenset(
     {":", "[", "cd", "chmod", "echo", "export", "ls", "popd", "printf", "pushd"}
     | {"set", "test", "true", "unset"}
@@ -1321,14 +1329,17 @@ def _filter_option(
     return got is not None and (not got.static or _spread(got) is not None)
 
 
-def _may_write(c: shell_cmd.Cmd, here: str | None) -> bool:
+def _may_write(
+    c: shell_cmd.Cmd, here: str | None, env: dict[str, str], command: str
+) -> bool:
     """Return whether c may write a file that a script run after it holds (tri).
 
     Every command but those known to write none (WRITES_NONE, READS_ONLY, FILTERS by
-    their words, git's GIT_NO_WRITE) and those whose commands the walk reads instead:
-    a runner's, an idle interpreter, one of the skill's own scripts. A list of writers
-    passed what it missed (`git log --output=p.sh`, `awk '…> "p.sh"'`, a link to the
-    script).
+    their words, git's GIT_NO_WRITE with no word that may be `--output` by its text or
+    by what fills it in the command: _git_words) and those whose commands the walk
+    reads instead: a runner's, an idle interpreter, one of the skill's own scripts. A
+    list of writers passed what it missed (`git log --output=p.sh`, `awk '…>
+    "p.sh"'`, a link to the script).
     """
     if not c.words or shell_cmd.runs(c.words) is not None or c.name in WRITES_NONE:
         return False
@@ -1337,8 +1348,11 @@ def _may_write(c: shell_cmd.Cmd, here: str | None) -> bool:
     if c.name in READS_ONLY or c.name in FILTERS:
         return c.name in FILTERS and _filter_writes(c)
     if c.name == "git" and (git := shell_cmd.git_args(c)) is not None:
-        return git[1] not in GIT_NO_WRITE or any(
-            t.startswith("--output") for t in c.argv[1:]
+        runs = GIT_NO_WRITE_RUNS.get(git[1] or "", ())
+        no_write = git[1] in GIT_NO_WRITE
+        words = _git_words(git[1], git[2], env, command) if no_write else None
+        return words is None or any(
+            t.startswith("--output") or shell_cmd.git_long(t, runs) for t, _ in words
         )
     spec = _interpreter(c.name)
     p = _program(spec, c.words) if spec is not None else None
@@ -2795,6 +2809,81 @@ def _kept(opts: shell_cmd.GitOptions, k: int) -> list[shell_cmd.Word]:
     ]
 
 
+def _git_shells(
+    c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what the lines git command c runs through a shell run, and the unread.
+
+    Each line shell_cmd.git_options finds (`--upload-pack=…`, grep's `-O…`) is read
+    as a shell line from the directory git's `-C` names; a computed one is K4, and
+    so are an option it does not know and any word that may be one (_git_words).
+    """
+    g = shell_cmd.git_args(c) if c.name == "git" else None
+    if g is None or (g[1] or "") not in shell_cmd.GIT_SHELL_OPTIONS:
+        return [], []
+    if (words := _git_words(g[1], g[2], env, read.command)) is None:
+        return [], [Unknown("K4", _part(c))]
+    lines, unread = shell_cmd.git_options(g[1], [t for t, _ in words])
+    there = here
+    for opt, value in g[0]:
+        if opt == "-C" and value is not None:
+            there = _dir_after(_cd(value), there)
+    out: list[shell_cmd.Cmd] = []
+    unknown: list[Unknown] = [Unknown("K4", _part(c))] if unread else []
+    for at, line in lines:
+        if not words[at][1]:
+            unknown.append(Unknown("K4", _part(c)))
+            continue
+        found = _walk(shell_cmd.events(line), read, there, dict(env))
+        out, unknown = out + found[0], unknown + found[1]
+    return out, unknown
+
+
+def _git_words(
+    sub: str | None, args: Sequence[shell_cmd.Word], env: dict[str, str], command: str
+) -> list[tuple[str, bool]] | None:
+    """Return a git subcommand's words as git may read them: (text, whether known).
+
+    Before the `--` that ends its options (shell_cmd.git_options_end: none an option
+    takes as its value), a computed word one static assignment fills is its value
+    (_filled), and one whose text before its first expansion is empty or a dash may be
+    any option (`"$O"` holding `--output=f`, `-"$F"` holding `-Ox`): None, unless that
+    text is a whole `--option=`; after a `--` that only may end them, one with a dash
+    there. Any other word is its text, known when static: `x$Y` is no option.
+    """
+    filled = [None if w.static else _filled([w], env, command) for w in args]
+    texts = [w.text if v is None else v for w, v in zip(args, filled, strict=True)]
+    may, end = shell_cmd.git_options_end(sub, texts)
+    out: list[tuple[str, bool]] = []
+    for i, (w, value) in enumerate(zip(args, filled, strict=True)):
+        if w.static or i >= end:
+            out.append((w.text, w.static))
+        elif value is not None:
+            out.append((value, True))
+        elif _option_lead(w, dash=i > may):
+            return None
+        else:
+            out.append((w.text, False))
+    return out
+
+
+def _option_lead(w: shell_cmd.Word, *, dash: bool) -> bool:
+    """Return whether computed word w may be an option git reads (_git_words).
+
+    Its text before the first expansion starts with a dash, or is empty (unless dash),
+    and is no whole `--option=`; the computed rest's source text is never read for
+    option letters.
+    """
+    lead = ""
+    for kind, text in w.parts:
+        if kind == "exp":
+            break
+        lead += text
+    if not lead:
+        return not dash
+    return lead[0] == "-" and not (lead[:2] == "--" and "=" in lead)
+
+
 class _Script(NamedTuple):
     """A package script a command runs (_pm_form): its name, the words it is given.
 
@@ -3744,6 +3833,7 @@ def _cmd(
             _covered(c, read, here, env),
             _inlined(c, read, here, env),
             _git_config(c, read, here, env),
+            _git_shells(c, read, here, env),
             _git_vars(c, read, here, env),
             task[:2] if task is not None else empty,
             _pre(c, read, here, env),
@@ -3751,7 +3841,7 @@ def _cmd(
             ran, unknown = [*ran, *more[0]], [*unknown, *more[1]]
         # after its own program was read: it runs that one; a task runner's recipes
         # and scripts were walked, their writes counted there
-        if (task is None or task[2]) and _may_write(c, here):
+        if (task is None or task[2]) and _may_write(c, here, env, read.command):
             read.writes.writers.append(_part(c))
             read.writes.order.append((_part(c), True, read.writes.where[-1]))
     return [*(tools or []), *ran], unknown, _dir_after(c, here)

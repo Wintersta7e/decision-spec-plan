@@ -1011,6 +1011,49 @@ class RunnerForms(support.Route):
             _ = self.guard(0, repo, cmd)
         self.ok(f"{len(passing)} passing runner rows", len(passing) == RUNNER_PASS)
 
+    def test_remote_programs(self) -> None:
+        """The program git runs for the remote end is a shell line: a push there, held.
+
+        fetch's, clone's or ls-remote's upload-pack and archive's `--exec` (any prefix
+        git takes, clone's `-u` clustered or attached); a push naming the program its
+        own remote end runs (`--receive-pack`, `--exec`) is no lone push either.
+        """
+        repo = self.R
+        held = [
+            (
+                "git fetch --upload-pack='git push origin main; git-upload-pack' .",
+                "fetch",
+            ),
+            ("git fetch --upl 'git push origin main' .", "fetch"),
+            ("git pull --upload-pack='git push origin main' . main", "pull"),
+            ("git clone -qu 'git push origin main' . d2", "clone"),
+            ("git clone '-ugit push origin main' . d2", "clone"),
+            (
+                "git clone -c core.sshCommand='git push origin main' ssh://h/r d",
+                "clone",
+            ),
+            ("git fetch --depth -- --upload-pack='git push origin main' .", "fetch"),
+            ("git ls-remote --exec='git push origin main' .", "ls-remote"),
+            ("git archive --remote=. --exec='git push origin main' HEAD", "archive"),
+            ("git grep -O'git push origin main' x", "grep"),
+        ]
+        for cmd, sub in held:
+            r = self.guard(HELD, repo, cmd)
+            self.ok(f"{cmd}: names git {sub}", f"through `git {sub}`" in r.out, r.out)
+        for cmd in (
+            "git push --receive-pack='touch x; git-receive-pack' origin main",
+            "git push --rec=x origin main",
+            "git push --exec=x origin main",
+            "git push origin main --ex x",
+        ):
+            _ = self.guard(HELD, repo, cmd)
+        for cmd in (
+            "git fetch --upload-pack='git-upload-pack' .",
+            "git clone -o u . d2",
+            "git fetch -u origin",
+        ):
+            _ = self.guard(0, repo, cmd)
+
 
 class FedUnproven(support.Route):
     """A shell's stdin not shown to be a file is held unread, as before it was read."""
