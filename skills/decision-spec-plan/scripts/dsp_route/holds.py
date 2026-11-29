@@ -67,14 +67,20 @@ MARKER_MODES = (
 )
 # The programs that only read the files they name, with no output-file operand or
 # option: a marker named as their argument, not as a `>` target, is no write. Not
-# xxd (its second operand is written) nor less (`-o`/`--log-file` write a file).
+# xxd (its second operand is written), less (`-o`/`--log-file` write a file) nor rg
+# (`--pre`, `--hostname-bin` and its config file run a program).
 MARKER_READERS = frozenset(
     {
         *("cat", "head", "tail", "more", "jq", "grep", "egrep", "fgrep"),
-        *("rg", "wc", "diff", "cmp", "ls", "stat", "file", "od"),
+        *("wc", "diff", "cmp", "ls", "stat", "file", "od"),
         *("md5sum", "sha1sum", "sha256sum"),
     }
 )
+# A reader's options that write a file (file's compile): a call with one in any word,
+# by any abbreviation, is no read. Short options by letter anywhere in a `-` word (a
+# `-mC` magic file named C, or an operand `-C` after `--`, counts too).
+READER_LONG = {"file": ("--compile",)}
+READER_SHORT = {"file": "C"}
 # what splits a program text into the words a marker mode is looked for in
 TEXT_WORDS = re.compile(r"[\s'\"`,;()\[\]{}]+")
 EXCERPT = 100
@@ -158,6 +164,24 @@ def _marker_file(path: str) -> bool:
     return MARKER_NAME.fullmatch(target.name) is not None
 
 
+def _reads_only(c: shell_cmd.Cmd) -> bool:
+    """Return whether c is a reader (MARKER_READERS) with no word an option that writes.
+
+    Every word is scanned, `--` and the words after it too.
+    """
+    if c.name not in MARKER_READERS:
+        return False
+    longs, shorts = READER_LONG.get(c.name, ()), READER_SHORT.get(c.name, "")
+    for w in c.argv[1:]:
+        name = w.partition("=")[0]
+        if name.startswith("--"):
+            if len(name) > 2 and any(o.startswith(name) for o in longs):  # noqa: PLR2004
+                return False
+        elif w.startswith("-") and set(w[1:]) & set(shorts):
+            return False
+    return True
+
+
 def _marker_named(c: shell_cmd.Cmd) -> str | None:
     """Return the marker file c writes by name: a `>` target, or a non-reader's word.
 
@@ -166,7 +190,7 @@ def _marker_named(c: shell_cmd.Cmd) -> str | None:
     for op, w in c.redirects:
         if ">" in op and MARKER_NAME.fullmatch(_base(w.text)):
             return w.text
-    if c.name in MARKER_READERS:
+    if _reads_only(c):
         return None
     return next(
         (
@@ -217,7 +241,8 @@ def marker_write(event: Mapping[str, object]) -> str | None:
     An edit tool's file, or the file its symlinks reach, named `dsp-route*.json` in
     any case. A Bash call where, in any simple command the shell reader finds
     (wrappers and `bash -c` bodies included), such a file is a `>` redirect's target
-    or a word of a program that is no reader (MARKER_READERS); the words after the
+    or a word of a program that is no reader (MARKER_READERS) or is one with an option
+    that writes a file (`file -C`); the words after the
     first whose base name is route_state.py name a marker-writing mode by any
     abbreviation; or a Python interpreter runs a string, module or stdin in a call
     whose text names route_state and a marker-writing mode. A read is no write: a
