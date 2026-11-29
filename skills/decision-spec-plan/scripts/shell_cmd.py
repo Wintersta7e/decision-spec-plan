@@ -1600,6 +1600,7 @@ GIT_SHELL_OPTIONS = {
     "ls-remote": ("--upload-pack", "--exec"),
     "archive": ("--exec",),
     "grep": ("--open-files-in-pager",),
+    "send-pack": ("--receive-pack", "--exec"),
 }
 # The short option naming that line, and grep's other short and long options taking a
 # value (git 2.43's `-h`)
