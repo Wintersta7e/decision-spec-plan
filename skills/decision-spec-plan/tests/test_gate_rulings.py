@@ -790,6 +790,16 @@ class GateRulings(support.Route):
             "xxd x dsp-route.json",
             "less -o dsp-route.json x",
             "less --log-file=dsp-route.json x",
+            # rg runs programs by option, env and config file, so is no reader
+            "rg --pre ./w.sh x dsp-route.json",
+            "rg --pre=./w.sh x dsp-route.json",
+            "rg --pre-glob '*.json' x dsp-route.json",
+            "rg -n x dsp-route.json",
+            "rg -e x -- --pre dsp-route.json",
+            # a reader's option that writes a file, after `--` too
+            "file -C -m dsp-route.json",
+            "file --comp -m dsp-route.json",
+            "file -m dsp-route.json -- -C",
         )
         for command in writes:
             out = self.bash(command)
@@ -825,6 +835,7 @@ class GateRulings(support.Route):
             ("bash -c 'cat dsp-route.json'", "a1"),
             (f"jq . {git_dir}/dsp-route-x.json", "a1"),
             ("grep -c x dsp-route.json < dsp-route.json", "a1"),
+            ("file -b dsp-route.json", "a1"),
             (f"route_state.py {self.P} --phase 1", "a1"),
             (f"python3 {RS} {self.P} --phase 1 --short", "a1"),
             (f"python3 {RS} {self.P} --phase 1 --next", "a1"),

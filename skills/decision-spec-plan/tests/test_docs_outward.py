@@ -51,7 +51,8 @@ LIMITS = (
     "program file",
 )
 THROWS = (
-    "outward check that throws passes the call, as an unreadable command does (F81)"
+    "outward or marker check that throws passes the call, as an unreadable command "
+    "does (F81)"
 )
 
 
