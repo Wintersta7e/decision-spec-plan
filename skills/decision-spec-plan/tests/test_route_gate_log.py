@@ -351,12 +351,17 @@ class GateLogWrites(support.Route):
             "IFS=x; G=ghxprxmerge; $G 5",
         ):
             _ = self.hook("ask:gh pr merge", leadcmd(c))
-        # ...but a name set more than once, in a loop or from a command's output is not
-        # read (K3), so it runs; a computed graphql query shows no mutation, so it runs
+        # a name set more than once or by a loop's list is each static value it takes
         for c in (
-            "X=$(echo gh); $X pr merge 5",
             "if true; then G=gh; else G=echo; fi; $G pr merge 5",
             "for G in gh; do $G pr merge 5; done",
+        ):
+            _ = self.hook("ask:gh pr merge", leadcmd(c))
+        # ...but one set from a command's output is not read (K3), so it runs; a
+        # computed graphql query shows no mutation, so it runs
+        for c in (
+            "X=$(echo gh); $X pr merge 5",
+            "read G; $G pr merge 5",
             'gh api graphql -f query="$Q"',
         ):
             _ = self.hook("silent", leadcmd(c))

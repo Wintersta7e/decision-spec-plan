@@ -1842,23 +1842,64 @@ SPAWNING_ROWS = (
 # Interpreter files, options and git's config options, and their class, beside a
 # `rel.py` that releases in list form, a `tool.py` whose help names a pull request, an
 # `ok.py` that prints, a `mod.py` that publishes, a `sheb` run by its Python `#!`, a
-# `spawn.py` that builds its spawn's name and an `ev/` of modules that name a publish
+# `spawn.py` that builds its spawn's name and an `ev/` of modules that spawn a publish.
+# A program file's text is not read as commands, pwsh's alone: one that may start a
+# process is K7, one whose docstring, comment or string names a command runs
+SPAWN = 'import os\nos.system("npm publish")\n'
+# A word the line's static assignments fill is each value it may take, split as bash
+# splits it: set twice, by a `for` list, a declaration, an array, a default or
+# alternate form; one set from a command's output, by `read` or to a glob runs
+FILL_ROWS = (
+    ("V=test; V=publish; npm $V", "O2"),
+    ("V=publish; V=test; npm $V", "O2"),
+    ("for V in publish; do npm $V; done", "O2"),
+    ("for V in test publish; do npm $V; done", "O2"),
+    ("declare V=publish; npm $V", "O2"),
+    ("declare -r V=publish; npm $V", "O2"),
+    ("readonly V=publish; npm $V", "O2"),
+    ("typeset V=publish; npm $V", "O2"),
+    ("f() { local V=publish; npm $V; }; f", "O2"),
+    ("V=publish; npm ${V:-x}", "O2"),
+    ("V=publish; npm ${V:=x}", "O2"),
+    ("V=1; npm ${V:+publish}", "O2"),
+    ('args="pr merge 1"; gh $args', "O1"),
+    ("A=(publish); npm ${A[0]}", "O2"),
+    ("A=(x publish); npm ${A[1]}", "O2"),
+    ('cmd=(gh pr merge 1); "${cmd[@]}"', "O1"),
+    ('args=(pr merge 1); gh "${args[@]}"', "O1"),
+    ("A=($(gh pr merge 1))", "O1"),
+    ("V=; npm ${V:+publish}", None),
+    ("npm ${V:+publish}", None),
+    ("read V; npm $V", None),
+    ("V=publish; V=$(x); npm $V", None),
+    ('for V in *.txt; do npm "$V"; done', None),
+    ("A=(test x); npm ${A[1]}", None),
+    ('args="pr view 1"; gh $args', None),
+    ("A=(publish x); echo ${A[1]}", None),
+)
 FILE_ROWS = (
-    ("python3 rel.py", "O1"),
+    ("python3 rel.py", "K7"),
     ("python3 missing.py", "K1"),
-    ("python3 tool.py", "O1"),
+    ("python3 tool.py", None),
+    ("python3 doc.py", None),
+    ("python3 cmt.py", None),
+    ("node msg.js", None),
+    ("ruby msg.rb", None),
+    ("perl msg.pl", None),
+    ("lua msg.lua", None),
+    ("printf 'X = \"gh pr merge 1\"' > w.py; python3 w.py", None),
     ("python3 ok.py", None),
-    ('F=rel.py; python3 "$F"', "O1"),
+    ('F=rel.py; python3 "$F"', "K7"),
     ('python3 "$F"', "K1"),
-    ("./sheb", "O2"),
-    ("python3 -m mod", "O2"),
+    ("./sheb", "K7"),
+    ("python3 -m mod", "K7"),
     ("python3 -m pytest -q", None),
-    ("PYTHONPATH=./ev python3 -m evmod", "O2"),
+    ("PYTHONPATH=./ev python3 -m evmod", "K7"),
     ('PYTHONPATH="$P" python3 -m evmod', "K4"),
     ("PYTHONPATH=./ev python3 -m pytest -q", None),
-    ("perl -I./ev -MEvmod -e 1", "O2"),
-    ("RUBYLIB=ev ruby -revmod -e 1", "O2"),
-    ("NODE_PATH=ev node -r evmod -e 1", "O2"),
+    ("perl -I./ev -MEvmod -e 1", "K7"),
+    ("RUBYLIB=ev ruby -revmod -e 1", "K7"),
+    ("NODE_PATH=ev node -r evmod -e 1", "K7"),
     # options an interpreter reads from its environment, which the reader does not model
     ("PERL5OPT=-MEvmod perl -e 1", "K4"),
     ("NODE_OPTIONS='--require ./evil.js' node -e 1", "K4"),
@@ -1867,49 +1908,49 @@ FILE_ROWS = (
     ("PYTHONHOME=./ev python3 ok.py", "K4"),
     ("PYTHONINSPECT=1 python3 ok.py", "K4"),
     ("export PERL5OPT=-MEvmod; perl -e 1", "K4"),
-    ("PERLLIB=./ev perl -MEvmod -e 1", "O2"),
+    ("PERLLIB=./ev perl -MEvmod -e 1", "K7"),
     # a dotted module runs each package's `__init__.py` on its path first
-    ("python3 -m pkg.mod", "O2"),
+    ("python3 -m pkg.mod", "K7"),
     # a relative search directory from a directory the reader cannot name
     ('cd "$D" && python3 -m mod', "K4"),
     ('cd "$D" && PYTHONPATH=ev python3 -m evmod', "K4"),
     ('cd "$D" && perl -I./ev -MEvmod -e 1', "K4"),
-    ("python3 spawn.py", None),
+    ("python3 spawn.py", "K7"),
     # awk's, php's and pwsh's program files are read like the other interpreters'
-    ("awk -f rel.awk f", "O2"),
+    ("awk -f rel.awk f", "K7"),
     ("awk -f missing.awk f", "K1"),
     ("awk -f ok.awk f", None),
-    ("php rel.php", "O2"),
+    ("php rel.php", "K7"),
     ("php missing.php", "K1"),
     ("pwsh -File rel.ps1", "O2"),
     ("pwsh -File missing.ps1", "K1"),
     ("cp ok.awk rel.awk; awk -f rel.awk f", "K6"),
     # every option form: a program file, a body, a plain flag; any other option K4
-    ("awk -E ./rel.awk f", "O2"),
-    ("awk -i ./rel.awk 'BEGIN{}'", "O2"),
+    ("awk -E ./rel.awk f", "K7"),
+    ("awk -i ./rel.awk 'BEGIN{}'", "K7"),
     ("awk -l ./rel.awk 'BEGIN{}'", "K4"),
-    ("awk --file=rel.awk f", "O2"),
-    ("awk -frel.awk f", "O2"),
-    ("awk -W file=rel.awk f", "O2"),
-    ("awk -W exec rel.awk f", "O2"),
+    ("awk --file=rel.awk f", "K7"),
+    ("awk -frel.awk f", "K7"),
+    ("awk -W file=rel.awk f", "K7"),
+    ("awk -W exec rel.awk f", "K7"),
     ("awk --frobnicate '{print}' f", "K4"),
     ("awk -P -F: '{print $1}' f", None),
-    ("php -f rel.php", "O2"),
-    ("php -n rel.php", "O2"),
-    ("php -F rel.php", "O2"),
+    ("php -f rel.php", "K7"),
+    ("php -n rel.php", "K7"),
+    ("php -F rel.php", "K7"),
     ("php --frobnicate ok.awk", "K4"),
     ("php -d auto_prepend_file=rel.php -r 'echo 1;'", "K4"),
     ("php -d memory_limit=1G -r 'echo 1;'", None),
     ("php -l rel.php", None),
-    ("lua rel.lua", "O2"),
-    ("lua -W rel.lua", "O2"),
+    ("lua rel.lua", "K7"),
+    ("lua -W rel.lua", "K7"),
     ("lua -x rel.lua", "K4"),
-    ("deno run rel.ts", "O2"),
-    ("deno run --allow-read=. -A rel.ts x", "O2"),
-    ("deno rel.ts", "O2"),
+    ("deno run rel.ts", "K7"),
+    ("deno run --allow-read=. -A rel.ts x", "K7"),
+    ("deno rel.ts", "K7"),
     ("deno run --frobnicate rel.ts", "K4"),
-    ("bun rel.ts", "O2"),
-    ("bun run --watch ./rel.ts", "O2"),
+    ("bun rel.ts", "K7"),
+    ("bun run --watch ./rel.ts", "K7"),
     ("bun --frobnicate rel.ts", "K4"),
     ("pwsh -NoProfile -File rel.ps1 x", "O2"),
     ("pwsh -File:rel.ps1", "O2"),
@@ -2080,6 +2121,10 @@ class Interpreters(unittest.TestCase):
         """A body that may start a process is K7; one naming none local (AC-P13-3-8)."""
         self.held(None, SPAWNING_ROWS)
 
+    def test_fills(self) -> None:
+        """A word is each value the line's static assignments give it."""
+        self.held(None, FILL_ROWS)
+
     def test_files(self) -> None:
         """A file is word-read; missing, K1; git's aliases are read (AC-P13-3-9)."""
         with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
@@ -2093,23 +2138,30 @@ def file_tree(root: pathlib.Path) -> None:
         'import subprocess\nsubprocess.run(["gh","release","create","v1"])\n'
     )
     _ = (root / "tool.py").write_text('HELP = "then run gh pr create"\n')
+    _ = (root / "doc.py").write_text(
+        '"""Release helper: never call gh pr merge from here."""\nprint("ok")\n'
+    )
+    _ = (root / "cmt.py").write_text("# after the build, a human runs: npm publish\n")
+    for name in ("msg.js", "msg.rb", "msg.pl", "msg.lua"):
+        _ = (root / name).write_text('M = "use git push origin --delete old"\n')
     _ = (root / "ok.py").write_text("print(1)\n")
-    _ = (root / "mod.py").write_text('import os\nos.system("npm publish")\n')
+    _ = (root / "mod.py").write_text(SPAWN)
     # a spawn by a name the file builds: the stated limit, not followed
     _ = (root / "spawn.py").write_text(
         'import subprocess\nsubprocess.run(["np" + "m", "publish"])\n'
     )
     (root / "ev").mkdir()
     for name in ("evmod.py", "Evmod.pm", "evmod.rb", "evmod.js"):
-        _ = (root / "ev" / name).write_text('X = "npm publish"\n')
+        _ = (root / "ev" / name).write_text(SPAWN)
     _ = (root / "evil.js").write_text('X = "npm publish"\n')
-    for name in ("rel.awk", "rel.php", "rel.ps1", "rel.lua", "rel.ts"):
-        _ = (root / name).write_text('X = "npm publish"\n')
+    for name in ("rel.awk", "rel.php", "rel.lua", "rel.ts"):
+        _ = (root / name).write_text('system("npm publish")\n')
+    _ = (root / "rel.ps1").write_text("npm publish\n")
     _ = (root / "ok.awk").write_text("{ print $1 }\n")
     (root / "pkg").mkdir()
-    _ = (root / "pkg/__init__.py").write_text('X = "npm publish"\n')
+    _ = (root / "pkg/__init__.py").write_text(SPAWN)
     _ = (root / "pkg/mod.py").write_text("x = 1\n")
-    _ = (root / "sheb").write_text('#!/usr/bin/env python3\nX = ["npm", "publish"]\n')
+    _ = (root / "sheb").write_text("#!/usr/bin/env python3\n" + SPAWN)
     (root / "sheb").chmod(0o755)
 
 
@@ -2131,7 +2183,7 @@ def task_tree(root: pathlib.Path) -> None:
         "inc/Makefile": "include missing.mk\nt:\n\tcargo test\n",
         "none/.keep": "",
         "deep/x/.keep": "",
-        "main": 'X = "npm publish"\n',
+        "main": SPAWN,
         "package.json": json.dumps(
             {
                 "scripts": {
@@ -2205,7 +2257,7 @@ TASK_ROWS = (
     ("bun install", None),
     ("deno fmt", "K4"),
     ("deno task rel", "K4"),
-    ("deno run main", "O2"),
+    ("deno run main", "K7"),
     ('deno run "$F"', "K1"),
 )
 
@@ -2322,11 +2374,11 @@ class MustPass(support.Route):
             root = pathlib.Path(d).resolve()
             scripts = root / "skill/scripts"
             scripts.mkdir(parents=True)
-            _ = (root / "out.py").write_text("gh release create v1\n")
-            _ = (scripts / "own.py").write_text("gh release create v1\n")
+            _ = (root / "out.py").write_text(SPAWN)
+            _ = (scripts / "own.py").write_text(SPAWN)
             (scripts / "gate.py").symlink_to(root / "out.py")
             rows = (
-                (f"python3 {scripts}/gate.py {root} g -- ls", "O1"),
+                (f"python3 {scripts}/gate.py {root} g -- ls", "K7"),
                 (f"python3 {scripts}/own.py", None),
                 (f"python3 {scripts}/own.py gh release create v1", "O1"),
                 (f"cp x.py {scripts}/own.py && python3 {scripts}/own.py", "K6"),
@@ -2336,6 +2388,17 @@ class MustPass(support.Route):
                     with self.subTest(command):
                         held = line_state(command, d)
                         assert (held and held.kind) == kind, held
+
+    def test_clone_scripts(self) -> None:
+        """The skill's own scripts run from a clone are not held for their text."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            for src in sorted(commands.SKILL_SCRIPTS.glob("*.py")):
+                _ = (pathlib.Path(d) / src.name).write_text(src.read_text())
+                with self.subTest(src.name):
+                    held = line_state(f"python3 -I {d}/{src.name} --help", d)
+                    assert not held or held.state != "outward", held
 
     def test_gate_command(self) -> None:
         """The gate runner's command is read as gate.py runs it: one word a line."""
@@ -2741,23 +2804,30 @@ FORM_ROWS = (
     ("http api.example.invalid/x 'a\\=b:c'", None),
     ("http api.example.invalid/x a:b", None),
     # a long option by its unique prefix (wget, httpie); an unknown or ambiguous one,
-    # or one past the tables, may send anything anywhere
+    # or one past the tables, is unread: it makes no request a write, and a static
+    # write beside it is still read
     ("wget --post-dat=x https://api.example.invalid/x", "O4"),
     ("wget --post-f=./f https://api.example.invalid/x", "O4"),
-    ("wget --post x https://api.example.invalid/x", "O4"),
+    ("wget --post x https://api.example.invalid/x", None),
     ("http --ra=x api.example.invalid/x", "O4"),
     ("curl --expand-data x https://api.example.invalid/x", "O4"),
     ("curl -Q 'DELE f' ftp://ftp.example.invalid/", "O4"),
     ("curl --quote 'DELE f' ftp://ftp.example.invalid/", "O4"),
     ("curl -Q'DELE f' ftp://ftp.example.invalid/", "O4"),
-    ("curl --unknown-opt x https://api.example.invalid/x", "O4"),
-    ("curl --unknown-opt x http://localhost/", "O4"),
-    ("wget --unknown-opt https://api.example.invalid/x", "O4"),
-    ("http --unknown-opt api.example.invalid/x", "O4"),
-    ("curl -9 -d x http://localhost/", "O4"),
-    ("curl -s9 http://localhost/", "O4"),
-    ("wget -J http://localhost/", "O4"),
-    ("http -Z localhost", "O4"),
+    ("curl --unknown-opt x https://api.example.invalid/x", None),
+    ("curl --unknown-opt x http://localhost/", None),
+    ("wget --unknown-opt https://api.example.invalid/x", None),
+    ("http --unknown-opt api.example.invalid/x", None),
+    ("curl -9 -d x http://localhost/", None),
+    ("curl -s9 http://localhost/", None),
+    ("wget -J http://localhost/", None),
+    ("http -Z localhost", None),
+    ("curl --follow http://127.0.0.1:8000/x", None),
+    ("curl --skip-existing -o f http://127.0.0.1:8000/x", None),
+    ("curl --follow -d x https://api.example.invalid/x", "O4"),
+    ("curl --follow -X POST https://api.example.invalid/x", "O4"),
+    ("wget --unknown-opt --post-data=x https://api.example.invalid/x", "O4"),
+    ("http -Z POST api.example.invalid/x", "O4"),
     ("wget -nv -nc -nd -nH -np https://example.invalid/x", None),
     ("wget -qnv https://example.invalid/x", None),
     ("curl -sSfgkiNR -#0 https://example.invalid/x", None),
