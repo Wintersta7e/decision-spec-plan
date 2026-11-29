@@ -295,6 +295,16 @@ class Unwrapping(unittest.TestCase):
                 ]
                 assert got == want
 
+    def test_spans(self) -> None:
+        """A scanned word's span is its raw text in the line it was read from."""
+        text = "a 'b c'd \"e\"$(f g)>h <(i) j\\ k\nl"
+        tokens, _ = shell_cmd.scan(text)
+        words = [t for t in tokens if isinstance(t, shell_cmd.Word)]
+        got = [text[w.start : w.end] for w in words]
+        assert got == ["a", "'b c'd", '"e"$(f g)', "h", "<(i)", "j\\ k", "l"]
+        assert all(w.source is text for w in words)
+        assert shell_cmd.literal("x").source is None
+
     def test_opaque(self) -> None:
         """Text a shell runs that cannot be read is an opaque event."""
         for text in ("bash script.sh", "source ./env.sh", 'eval "$X"', "echo x | bash"):

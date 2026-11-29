@@ -204,7 +204,8 @@ class Word:
     Its parts of ("lit", unquoted text), ("q", quoted text) or ("exp", the expansion's
     source text), and the token lists of the command substitutions in it. A heredoc's
     delimiter word holds the heredoc's body (heredoc), and whether bash expands what
-    the body holds (expands).
+    the body holds (expands). A scanned word's source is the text it was read from and
+    start, end its raw span there; a word built otherwise has no source.
     """
 
     def __init__(self) -> None:
@@ -213,6 +214,9 @@ class Word:
         self.subs: list[list[Token]] = []
         self.heredoc: str | None = None
         self.expands: bool = False
+        self.source: str | None = None
+        self.start: int = 0
+        self.end: int = 0
 
     def add(self, kind: PartKind, s: str) -> None:
         """Append text of a kind, joined to a last part of that kind (not `exp`)."""
@@ -709,11 +713,14 @@ class _Scanner:
         # a command's first, where such a word is a keyword
         self.groups: int = 0
         self.first: bool = True
+        # where the step being read starts: a word starts or ends there
+        self.at: int = 0
 
     def current(self) -> Word:
         """Return the word being read, started when there is none."""
         if self.word is None:
             self.word = Word()
+            self.word.source, self.word.start = self.text, self.at
         return self.word
 
     def end_word(self) -> None:
@@ -721,6 +728,7 @@ class _Scanner:
         word = self.word
         if word is None:
             return
+        word.end = self.at
         if self.delimiter_next:
             self.heredocs.append((word, self.delimiter_next == "<<-"))
             self.delimiter_next = None
@@ -736,6 +744,7 @@ class _Scanner:
     def step(self, i: int) -> int:
         """Read what starts at text[i]; the index after it."""
         text = self.text
+        self.at = i
         c = text[i]
         if c == "\\" and i + 1 < self.n:
             if text[i + 1] != "\n":
@@ -847,6 +856,7 @@ def scan(
         i = scanner.step(i)
         if scanner.closed:
             return scanner.tokens, i
+    scanner.at = scanner.n
     scanner.end_word()
     return scanner.tokens, scanner.n
 
