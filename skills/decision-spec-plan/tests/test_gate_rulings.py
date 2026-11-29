@@ -808,9 +808,20 @@ class GateRulings(support.Route):
                 support.hook_matches("deny:" + re.escape(AGENT_DENY), out),
                 out,
             )
-        # the deny names what matched
+        # the deny names what matched: a redirect writes the marker; a word of a
+        # program the check cannot read as a plain read only names it
+        named = "a route marker, and the check cannot read that as a plain read"
         for command, matched in (
-            ("rm dsp-route.json", "`rm dsp-route.json` writes dsp-route.json"),
+            (
+                "bash -c 'cat x > dsp-route.json'",
+                "`cat x` writes dsp-route.json, a route marker",
+            ),
+            ("rm dsp-route.json", f"`rm dsp-route.json` names dsp-route.json, {named}"),
+            (
+                "rg -n x dsp-route.json",
+                f"`rg -n x dsp-route.json` names dsp-route.json, {named}",
+            ),
+            ("file -C -m dsp-route.json", f"names dsp-route.json, {named}"),
             (f"{rs} --sins off", "runs route_state.py's --activate, which writes"),
             (
                 f"cat {RS} | python3 - {self.P} --phase 1 --end",

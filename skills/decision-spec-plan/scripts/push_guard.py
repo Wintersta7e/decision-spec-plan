@@ -125,9 +125,7 @@ that names either one, and blocks it outright for a route agent.
 """
 
 import collections
-import contextlib
 import dataclasses
-import datetime as dt
 import fnmatch
 import functools
 import itertools
@@ -390,18 +388,6 @@ def _logs_commit(
     return (f"harness={harness}" in named) if harness else not named
 
 
-def _run_time(log: pathlib.Path, first: str) -> float:
-    """Return when the log's run started: its sha= line's `started=`, else its mtime.
-
-    gate.py writes started= inside the log; a file's mtime moves with `touch` or `cp`,
-    so it orders only the logs written before started= existed.
-    """
-    if m := re.search(r"\sstarted=(\S+)", first):
-        with contextlib.suppress(ValueError):
-            return dt.datetime.fromisoformat(m[1]).timestamp()
-    return log.stat().st_mtime
-
-
 def gated(
     planning: str,
     sha: str,
@@ -414,7 +400,7 @@ def gated(
     With harness, one that names it, else one that names none. Its first sha= line may
     carry more fields after `dirty=0` (`wt=<lane>`, `tree=<tree>`): a reworded commit
     or a merge that changed no file keeps its tree, and its gate. The newest such log
-    (by _run_time) decides: a rerun that went red is the latest evidence, and an
+    (by common.run_time) decides: a rerun that went red is the latest evidence, and an
     older pass beside it once passed the push unremarked. why, a list, gets each log of
     sha that fails and the reason: a hold that named none made a lead edit a log to fit
     (2026-10-31).
@@ -431,7 +417,7 @@ def gated(
             if why is not None:
                 why.append(f"{log.name}: `{first[:80]}`, not dirty=0")
             continue
-        runs.append((_run_time(log, first), log.name, _last_exit(log)))
+        runs.append((common.run_time(log, first), log.name, _last_exit(log)))
     if not runs:
         return False
     runs.sort(reverse=True)
@@ -487,7 +473,7 @@ def _heads(planning: str, harness: str | None) -> list[tuple[str, str]]:
         m = re.fullmatch(r"sha=([0-9a-f]{40}) dirty=0(\s.*)?", first)
         if m and _logs_commit(head, m[1], harness):
             passed = _last_exit(log) == "exit=0"
-            found.append((_run_time(log, first), log.name, m[1], passed))
+            found.append((common.run_time(log, first), log.name, m[1], passed))
     seen: dict[str, tuple[str, bool]] = {}
     for _, name, g, passed in sorted(found, reverse=True):
         _ = seen.setdefault(g, (name, passed))

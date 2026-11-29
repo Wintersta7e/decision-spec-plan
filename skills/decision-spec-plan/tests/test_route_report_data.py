@@ -333,6 +333,27 @@ class GateHead(support.Sandbox):
             got,
         )
 
+    def test_newest_run_decides(self) -> None:
+        """A lane's gate is its newest clean run's, as push_guard.py holds the push."""
+        from dsp_route import report
+
+        sha, lanes = "a" * 40, self.T / "nr/lanes"
+        # the red rerun started later, though its name sorts first
+        for name, started, code in (("a", "12:00", 1), ("b", "11:00", 0)):
+            _ = self.write(
+                lanes / f"{name}-gate.log",
+                f"sha={sha} dirty=0 started=2026-11-29T{started}:00\nexit={code}\n",
+            )
+        gate_fact = report._gate_fact  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        lane_gate = report._lane_gate  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        facts = [gate_fact(g) for g in report.gate_logs(lanes, "1")]
+        got = ([f["log"] for f in facts], lane_gate(facts))
+        self.ok(
+            "the logs in run order; the newer red decides",
+            got == (["b-gate.log", "a-gate.log"], "red"),
+            got,
+        )
+
 
 class Waves(support.Sandbox):
     """Each plan's wave and dependencies in the object, by plan id (AC-P1-2-21)."""
@@ -769,6 +790,40 @@ class Superseded(support.Sandbox):
             "the summary counts the retired reds",
             "· 6 red (2 replaced by a later green) ·" in text,
             text,
+        )
+
+    def test_superseded_run_time(self) -> None:
+        """A commit's runs are ordered by their started= time, not the logs' mtimes.
+
+        A red started after a green on its commit stays though its file is older (a
+        `cp`); a red started before one is replaced though its file is newer.
+        """
+        from dsp_route import report
+
+        r = self.init_repo(self.T / "started", commits=("base",))
+        lanes = r / ".plan/lanes"
+        c1 = self.commit_file(r, "f1", "one\n")
+        _ = self.git("-C", r, "switch", "-q", "-c", "side", "HEAD~1")
+        c2 = self.commit_file(r, "f2", "two\n")
+        logs: list[report.GateLogFact] = []
+        for log, sha, code, second, offset in [
+            ("p1-01-a-red-gate.log", c1, 1, 10, -50),
+            ("p1-01-a-green-gate.log", c1, 0, 0, -10),
+            ("p1-02-a-red-gate.log", c2, 1, 0, -10),
+            ("p1-02-a-green-gate.log", c2, 0, 10, -50),
+        ]:
+            started = f"2026-01-01T00:00:{second:02d}+00:00"
+            path = self.write(
+                lanes / log, f"sha={sha} dirty=0 started={started}\nexit={code}\n"
+            )
+            self.touch(path, offset)
+            logs.append(
+                {"log": log, "sha": sha, "dirty": 0, "exit": code, "harness": None}
+            )
+        got = report.superseded(str(r), lanes, logs)
+        self.ok(
+            f"retired {got}",
+            got == ["p1-02-a-red-gate.log"],
         )
 
     @classmethod

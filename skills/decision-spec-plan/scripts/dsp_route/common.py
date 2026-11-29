@@ -8,6 +8,7 @@ hook's output, and the narrowing of parsed JSON to typed values.
 import argparse
 import contextlib
 import contextvars
+import datetime as dt
 import hashlib
 import json
 import os
@@ -507,6 +508,19 @@ def write_atomic(path: pathlib.Path, text: str) -> None:
         _ = tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def run_time(log: pathlib.Path, first: str) -> float:
+    """Return when a gate log's run started: its sha= line's `started=`, else its mtime.
+
+    gate.py writes started= inside the log; a file's mtime moves with `touch` or `cp`,
+    so it orders only the logs written before started= existed. push_guard.py and the
+    report order the runs of one commit by it: the newest decides.
+    """
+    if m := re.search(r"\sstarted=(\S+)", first):
+        with contextlib.suppress(ValueError):
+            return dt.datetime.fromisoformat(m[1]).timestamp()
+    return log.stat().st_mtime
 
 
 def checked(check: Callable[[*Ts], T], *args: *Ts) -> T | None:

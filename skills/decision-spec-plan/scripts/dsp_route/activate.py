@@ -232,9 +232,10 @@ def _push_out(planning: str, prior: object, repo: StrPath) -> bool:
     """Return whether a verdict not in prior has `blocking=0` and its head on main.
 
     Its reviewed head, or a patch-identical commit for each of its commits, is on
-    origin's default branch, the push target. A head on another remote branch is no
-    review whose push is out: a lane pushed for CI and then rebased would clear the
-    hold its new head needs. A git past the deadline counts as not run.
+    origin's default branch, the push target (_push_target). A head on another remote
+    branch is no review whose push is out: a lane pushed for CI and then rebased would
+    clear the hold its new head needs. No target, none is out. A git past the deadline
+    counts as not run.
     """
     import push_guard  # only a review writer needs it: the hook runs on every call
 
@@ -246,7 +247,8 @@ def _push_out(planning: str, prior: object, repo: StrPath) -> bool:
         if (stamp := push_guard.verdict_stamp(v)) is None:
             continue
         try:
-            target = target or f"refs/remotes/origin/{common.default_branch(repo)}"
+            if (target := target or _push_target(repo)) is None:
+                return False
             # the reviewed head's commits that no commit of the target matches by patch
             rc, out = common.git(
                 repo,
@@ -258,6 +260,23 @@ def _push_out(planning: str, prior: object, repo: StrPath) -> bool:
         if rc == 0 and not out:
             return True
     return False
+
+
+def _push_target(repo: StrPath) -> str | None:
+    """Return origin's default branch ref: origin/HEAD, else origin/main or master.
+
+    Never the checked-out branch (common.default_branch's fallback): with origin/HEAD
+    unrecorded, a main worktree on a lane made the lane's own remote branch the
+    target, and a head pushed there for CI passed as out.
+    """
+    rc, ref = common.git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if rc == 0 and ref.startswith("refs/remotes/origin/"):
+        return ref
+    for name in ("main", "master"):
+        ref = f"refs/remotes/origin/{name}"
+        if common.git(repo, "rev-parse", "--verify", "--quiet", ref)[0] == 0:
+            return ref
+    return None
 
 
 def _off(flag: str, a: RouteArgs, *, out: bool) -> str | None:

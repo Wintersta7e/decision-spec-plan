@@ -183,22 +183,29 @@ def _reads_only(c: shell_cmd.Cmd) -> bool:
 
 
 def _marker_named(c: shell_cmd.Cmd) -> str | None:
-    """Return the marker file c writes by name: a `>` target, or a non-reader's word.
+    """Return how c names a marker file: a `>` target it writes, or a non-reader's word.
 
-    A word is the file, or names it as an option's value (`--log-file=<marker>`).
+    A word is the file, or names it as an option's value (`--log-file=<marker>`): the
+    program may write it or run one that does, or only read it (`rg`, `less`), so
+    the text says what is known, the name and that no plain read was found.
     """
     for op, w in c.redirects:
         if ">" in op and MARKER_NAME.fullmatch(_base(w.text)):
-            return w.text
+            return f"writes {w.text}, a route marker"
     if _reads_only(c):
         return None
-    return next(
+    word = next(
         (
             w
             for w in c.argv
             if any(MARKER_NAME.fullmatch(_base(v)) for v in (w, w.partition("=")[2]))
         ),
         None,
+    )
+    if word is None:
+        return None
+    return (
+        f"names {word}, a route marker, and the check cannot read that as a plain read"
     )
 
 
@@ -219,8 +226,8 @@ def _bash_writes_marker(command: str) -> str | None:
     for c in cmds:
         argv = c.argv
         part = " ".join(argv)[:EXCERPT]
-        if file := _marker_named(c):
-            return f"`{part}` writes {file}, a route marker"
+        if how := _marker_named(c):
+            return f"`{part}` {how}"
         bases = [_base(w) for w in argv]
         if "route_state.py" in bases and (
             word := _marker_mode(argv[bases.index("route_state.py") + 1 :])
