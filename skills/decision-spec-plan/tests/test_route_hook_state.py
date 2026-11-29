@@ -539,5 +539,37 @@ class AtomicWrites(support.Route):
         )
 
 
+# One command of each outward class and the words its hold names it by.
+OUTWARD_CLASSES = (
+    ("gh pr merge 5", "acts on the hosted repository"),
+    (
+        "npm publish",
+        "publishes a package, image or release to the hosted repository or a registry",
+    ),
+    ("git push origin --delete old", "deletes a ref (a branch or tag) on a remote"),
+    (
+        "curl -X POST https://example.com/api",
+        "sends an HTTP write to a host that is not loopback",
+    ),
+)
+
+
+class OutwardTexts(support.Route):
+    """Each outward class's hold says what the action does (F81)."""
+
+    def test_each_class_its_own_text(self) -> None:
+        """O1-O4: asked of the lead, refused to an agent, each by its own words."""
+        for command, does in OUTWARD_CLASSES:
+            said = re.escape(f"`{command}` {does}")
+            lead = f'"tool_name":"Bash","tool_input":{{"command":"{command}"}}'
+            _ = self.hook(
+                f"ask:{said}: the user approves it here", ev("PreToolUse", "s1", lead)
+            )
+            _ = self.hook(
+                f"deny:{said}, and a route agent never runs one",
+                ev("PreToolUse", "s1", lead + ',"agent_id":"a1"'),
+            )
+
+
 if __name__ == "__main__":
     _ = unittest.main()

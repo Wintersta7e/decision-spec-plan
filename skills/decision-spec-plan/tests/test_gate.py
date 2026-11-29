@@ -6,6 +6,7 @@ The log holds sha and dirty before the run, the status after it.
 
 import fcntl
 import os
+import re
 import unittest
 from pathlib import Path
 from typing import ClassVar
@@ -16,6 +17,8 @@ import support
 from support import grep, grep_file
 
 GATE_STATUS = 3  # the status the first gate's command exits with
+# the run's start, UTC, as gate.py writes it on the sha= line
+STARTED = r"started=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z"
 
 
 def lines(path: Path) -> list[str]:
@@ -56,7 +59,7 @@ class GateLog(support.Sandbox):
             "in the "
             "log; output still printed",
             r.code == GATE_STATUS
-            and got[0] == f"sha={head} dirty=0 tree={tree}"
+            and re.fullmatch(f"sha={head} dirty=0 tree={tree} {STARTED}", got[0])
             and got[1] == f"cmd={cmd}"
             and grep_file(log, "err", x=True)
             and got[-1] == f"exit={GATE_STATUS}"
@@ -72,9 +75,9 @@ class GateLog(support.Sandbox):
         self.ok(
             "gate.py --harness --wt: named log, harness line, argv command, "
             "exit= on its own line",
-            got[:5]
+            re.fullmatch(f"sha={head} dirty=0 wt=p1-01 tree={tree} {STARTED}", got[0])
+            and got[1:5]
             == [
-                f"sha={head} dirty=0 wt=p1-01 tree={tree}",
                 "harness=e2e",
                 "cmd=printf 'a b'",
                 "a b",
@@ -86,7 +89,11 @@ class GateLog(support.Sandbox):
         r = self.py("gate.py", p3, "g3", "--repo", r3, "--", "true", merge=True)
         self.ok(
             "gate.py: a dirty tree is counted and warned about",
-            grep_file(p3 / "lanes/g3-gate.log", "^sha=.* dirty=1 tree=[0-9a-f]*$")
+            grep_file(
+                p3 / "lanes/g3-gate.log",
+                f"^sha=.* dirty=1 tree=[0-9a-f]* {STARTED}$",
+                E=True,
+            )
             and grep(r.out, "gates no commit"),
             r.out,
         )

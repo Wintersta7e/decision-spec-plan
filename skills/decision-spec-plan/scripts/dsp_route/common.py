@@ -18,6 +18,11 @@ import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from typing import Literal, NotRequired, TypedDict, TypeVar, TypeVarTuple, cast
 
+try:
+    import fcntl
+except ImportError:  # Windows: budget saves go unlocked
+    fcntl = None
+
 MARKER = "dsp-route.json"
 REGISTRY = pathlib.Path.home() / ".claude" / "dsp-routes"
 # The entry point the messages name: hooks.json and the docs call it, never this
@@ -172,14 +177,22 @@ def budgets(
 def save_budget(
     planning_dir: StrPath, marker: Mapping[str, object], record: Budget
 ) -> None:
-    """Append or update (by its `at`) one budget record in the planning dir's file."""
+    """Append or update (by its `at`) one budget record in the planning dir's file.
+
+    Under an exclusive lock on `<file>.lock`, and replaced whole (write_atomic): each
+    parallel dispatch's hook saves the answered record, and an unlocked, truncating
+    save lost the records another had just read (97 trials of 300).
+    """
     path = pathlib.Path(planning_dir) / BUDGETS
-    found = _budget_list(load_json(path).get("budgets")) or _budget_list(
-        marker.get("budgets", [])
-    )
-    found = [b for b in found if b.get("at") != record["at"]] + [record]
-    found.sort(key=lambda b: b.get("at") or "")
-    _ = path.write_text(json.dumps({"budgets": found}, indent=1) + "\n")
+    with path.with_name(f"{path.name}.lock").open("a") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        found = _budget_list(load_json(path).get("budgets")) or _budget_list(
+            marker.get("budgets", [])
+        )
+        found = [b for b in found if b.get("at") != record["at"]] + [record]
+        found.sort(key=lambda b: b.get("at") or "")
+        write_atomic(path, json.dumps({"budgets": found}, indent=1) + "\n")
 
 
 def is_return(prompt: object) -> bool:

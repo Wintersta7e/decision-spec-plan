@@ -8,7 +8,7 @@
 Runs <command> in --repo (default: the current directory) and writes
 <planning-dir>/lanes/<name>-gate.log (`<name>-<label>-gate.log` with --harness):
 
-    sha=<HEAD> dirty=<tracked files changed>[ wt=<lane>] tree=<HEAD's tree>
+    sha=<HEAD> dirty=<tracked files changed>[ wt=<lane>] tree=<tree> started=<UTC>
     harness=<label>       (with --harness: a suite CI runs that the local gate does not)
     cmd=<command>
     <the command's output, stdout and stderr merged>
@@ -33,6 +33,7 @@ either holds the whole run or says it is still running.
 
 import argparse
 import contextlib
+import datetime as dt
 import os
 import pathlib
 import shlex
@@ -166,7 +167,9 @@ def main() -> int:
     shown = command[0] if len(command) == 1 else shlex.join(command)
     with log.open("w", newline="\n") as out:
         wt = f" wt={a.wt}" if a.wt else ""
-        _ = out.write(f"sha={sha} dirty={dirty}{wt} tree={tree}\n")
+        # the start time orders a commit's runs: a file's mtime moves with touch or cp
+        started = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        _ = out.write(f"sha={sha} dirty={dirty}{wt} tree={tree} started={started}\n")
         if a.harness:
             _ = out.write(f"harness={a.harness}\n")
         _ = out.write(f"cmd={shown}\n")

@@ -1148,5 +1148,81 @@ class FedUnproven(support.Route):
             _ = self.guard(0, repo, cmd)
 
 
+class NewestLogDecides(support.Sandbox):
+    """Of a commit's gate logs, or its tree's, the newest decides (push_guard.gated)."""
+
+    def logs(self, name: str, *, red_newer: bool) -> tuple[str, str, str]:
+        """(planning, sha, tree): a green and a red log of sha, one an hour older."""
+        sha, tree = "a" * 40, "b" * 40
+        planning = self.T / name
+        green = self.write(
+            planning / "lanes/p1-01-gate.log",
+            f"sha={sha} dirty=0 tree={tree}\nexit=0\n",
+        )
+        red = self.write(
+            planning / "lanes/p1-01-rerun-gate.log",
+            f"sha={sha} dirty=0 tree={tree}\nFAILED test_x\nexit=1\n",
+        )
+        old = time.time() - 3600
+        os.utime(green if red_newer else red, (old, old))
+        return str(planning), sha, tree
+
+    def test_newer_red_holds(self) -> None:
+        """A newer red run holds, and says the older pass does not count."""
+        import push_guard  # the hook imports it lazily (TID253)
+
+        planning, sha, tree = self.logs("red-newer", red_newer=True)
+        why: list[str] = []
+        self.ok(
+            "a newer red log of the commit holds it, naming the older pass",
+            not push_guard.gated(planning, sha, why=why)
+            and "p1-01-rerun-gate.log: last line `exit=1`" in why
+            and any("older pass of p1-01-gate.log does not count" in w for w in why),
+            why,
+        )
+        self.ok(
+            "and holds a commit with its tree",
+            not push_guard.gated(planning, "c" * 40, tree=tree),
+        )
+        heads = push_guard._heads(planning, None)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        self.ok(
+            "and is no gated head for an identical-patch rebase", heads == [], heads
+        )
+        planning, sha, tree = self.logs("green-newer", red_newer=False)
+        heads = push_guard._heads(planning, None)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        self.ok(
+            "a newer green log passes it, and its head serves a rebase",
+            push_guard.gated(planning, sha)
+            and push_guard.gated(planning, "c" * 40, tree=tree)
+            and heads == [(sha, "p1-01-gate.log")],
+            heads,
+        )
+
+    def test_started_beats_mtime(self) -> None:
+        """The started= time gate.py writes orders logs: a touched old green loses."""
+        import push_guard  # the hook imports it lazily (TID253)
+
+        sha, tree = "a" * 40, "b" * 40
+        root = self.T / "started"
+        planning = str(root)
+        head = f"sha={sha} dirty=0 tree={tree} started="
+        green = self.write(
+            root / "lanes/p1-01-gate.log",
+            f"{head}2026-11-01T10:00:00.000000Z\nexit=0\n",
+        )
+        _ = self.write(
+            root / "lanes/p1-01-rerun-gate.log",
+            f"{head}2026-11-01T11:00:00.000000Z\nexit=1\n",
+        )
+        later = time.time() + 3600
+        os.utime(green, (later, later))  # `touch` makes the old green newest by mtime
+        heads = push_guard._heads(planning, None)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        self.ok(
+            "the later started= run decides, whatever the files' mtimes",
+            not push_guard.gated(planning, sha) and heads == [],
+            heads,
+        )
+
+
 if __name__ == "__main__":
     _ = unittest.main()

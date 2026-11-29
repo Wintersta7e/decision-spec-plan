@@ -125,7 +125,9 @@ that names either one, and blocks it outright for a route agent.
 """
 
 import collections
+import contextlib
 import dataclasses
+import datetime as dt
 import fnmatch
 import functools
 import itertools
@@ -388,6 +390,18 @@ def _logs_commit(
     return (f"harness={harness}" in named) if harness else not named
 
 
+def _run_time(log: pathlib.Path, first: str) -> float:
+    """Return when the log's run started: its sha= line's `started=`, else its mtime.
+
+    gate.py writes started= inside the log; a file's mtime moves with `touch` or `cp`,
+    so it orders only the logs written before started= existed.
+    """
+    if m := re.search(r"\sstarted=(\S+)", first):
+        with contextlib.suppress(ValueError):
+            return dt.datetime.fromisoformat(m[1]).timestamp()
+    return log.stat().st_mtime
+
+
 def gated(
     planning: str,
     sha: str,
@@ -399,10 +413,13 @@ def gated(
 
     With harness, one that names it, else one that names none. Its first sha= line may
     carry more fields after `dirty=0` (`wt=<lane>`, `tree=<tree>`): a reworded commit
-    or a merge that changed no file keeps its tree, and its gate. why, a list, gets each
-    log of sha that fails and the reason: a hold that named none made a lead edit a log
-    to fit (2026-10-31).
+    or a merge that changed no file keeps its tree, and its gate. The newest such log
+    (by _run_time) decides: a rerun that went red is the latest evidence, and an
+    older pass beside it once passed the push unremarked. why, a list, gets each log of
+    sha that fails and the reason: a hold that named none made a lead edit a log to fit
+    (2026-10-31).
     """
+    runs: list[tuple[float, str, str | None]] = []
     for log in sorted(pathlib.Path(planning, "lanes").glob("*-gate*.log")):
         if not log.is_file():
             continue
@@ -414,15 +431,23 @@ def gated(
             if why is not None:
                 why.append(f"{log.name}: `{first[:80]}`, not dirty=0")
             continue
-        last = _last_exit(log)
-        if last == "exit=0":
-            return True
-        if why is not None:
+        runs.append((_run_time(log, first), log.name, _last_exit(log)))
+    if not runs:
+        return False
+    runs.sort(reverse=True)
+    _, name, last = runs[0]
+    if last == "exit=0":
+        return True
+    if why is not None:
+        why.append(
+            f"{name}: last line `{last}`"
+            if last
+            else f"{name}: no exit= line (still running, or piped through tail/tee)"
+        )
+        if passed := [n for _, n, x in runs[1:] if x == "exit=0"]:
             why.append(
-                f"{log.name}: last line `{last}`"
-                if last
-                else f"{log.name}: no exit= line (still running, or piped through "
-                "tail/tee)"
+                f"{name} is the newest run of this commit: the older pass of "
+                f"{', '.join(passed)} does not count"
             )
     return False
 
@@ -450,21 +475,23 @@ def _heads(planning: str, harness: str | None) -> list[tuple[str, str]]:
     """Return (head, log name) of each passing log for harness, newest log first.
 
     A log `gated()` accepts in shape: its first `sha=` line `dirty=0`, its last `exit=`
-    line `exit=0`, the harness label as `_logs_commit` reads it; one per head.
+    line `exit=0`, the harness label as `_logs_commit` reads it; one per head, and only
+    a head whose newest such log passed (gated's rule).
     """
-    found: list[tuple[float, str, str]] = []
+    found: list[tuple[float, str, str, bool]] = []
     for log in pathlib.Path(planning, "lanes").glob("*-gate*.log"):
         if not log.is_file():
             continue
         head = head_lines(log, 20)
         first = next((ln for ln in head if ln.startswith("sha=")), "")
         m = re.fullmatch(r"sha=([0-9a-f]{40}) dirty=0(\s.*)?", first)
-        if m and _logs_commit(head, m[1], harness) and _last_exit(log) == "exit=0":
-            found.append((log.stat().st_mtime, log.name, m[1]))
-    seen: dict[str, str] = {}
-    for _, name, g in sorted(found, reverse=True):
-        _ = seen.setdefault(g, name)
-    return list(seen.items())
+        if m and _logs_commit(head, m[1], harness):
+            passed = _last_exit(log) == "exit=0"
+            found.append((_run_time(log, first), log.name, m[1], passed))
+    seen: dict[str, tuple[str, bool]] = {}
+    for _, name, g, passed in sorted(found, reverse=True):
+        _ = seen.setdefault(g, (name, passed))
+    return [(g, name) for g, (name, passed) in seen.items() if passed]
 
 
 def _pair(

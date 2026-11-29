@@ -83,17 +83,32 @@ def unrouted(event: Mapping[str, object], entry_path: pathlib.Path) -> bool:
     return not (marker and pathlib.Path(str(marker)).exists())
 
 
-def _outward(event: Mapping[str, object], act: str) -> int:
-    """Refuse an agent's outward action; ask the user about the lead's (F81)."""
+# What each outward class (outward.outward_kind) does, as a hold names it.
+OUTWARD_ACTS = {
+    "O1": "acts on the hosted repository",
+    "O2": "publishes a package, image or release to the hosted repository or a "
+    "registry",
+    "O3": "deletes a ref (a branch or tag) on a remote",
+    "O4": "sends an HTTP write to a host that is not loopback",
+}
+
+
+def _outward(event: Mapping[str, object], kind: str, act: str) -> int:
+    """Refuse an agent's outward action; ask the user about the lead's (F81).
+
+    The text names the action's class: one text for all four once told an HTTP POST
+    that it acted on the hosted repository.
+    """
+    does = f"`{act}` {OUTWARD_ACTS[kind]}"
     if event.get("agent_id"):
         return deny(
-            f"`{act}` acts on the hosted repository or a registry, and a route agent "
-            "never runs one: name it in your return and the lead asks the user (F81)."
+            f"{does}, and a route agent never runs one: name it in your return and "
+            "the lead asks the user (F81)."
         )
     return deny(
-        f"`{act}` acts on the hosted repository or a registry: the user approves it "
-        "here, each time — an earlier answer authorizes only what it named, and a "
-        "standing 'later' rules it out until they lift it (F81).",
+        f"{does}: the user approves it here, each time — an earlier answer authorizes "
+        "only what it named, and a standing 'later' rules it out until they lift it "
+        "(F81).",
         "ask",
     )
 
@@ -162,7 +177,7 @@ def _outward_hold(event: Mapping[str, object], entry: RegistryEntry) -> int | No
     held = checked(outward, event, entry)
     if held is None or held.state != "outward":
         return None
-    return _outward(event, held.part)
+    return _outward(event, held.kind, held.part)
 
 
 def _review(event: Mapping[str, object], entry: RegistryEntry) -> int | None:
@@ -248,16 +263,16 @@ def _agent_pre_tool_use(
     """Run the PreToolUse checks of a route agent's call.
 
     The route's marker is the lead's: an agent's call that would write it is refused,
-    and a check that fails refuses the call too.
+    naming what matched. A check that fails passes the call, as the outward check's
+    does: it catches an agent's mistake, and the lead's own call is never checked.
     """
     from .holds import marker_write
 
-    hit, error = failed_closed(marker_write, event)
-    if hit or error:
+    if hit := checked(marker_write, event):
         return deny(
-            "the route's marker is the lead's: an agent never activates, ends or rules "
-            "on the route, nor edits its marker — name what you need in your return "
-            "(execution.md)."
+            f"{hit}: the route's marker is the lead's: an agent never activates, ends "
+            "or rules on the route, nor edits its marker — name what you need in your "
+            "return (execution.md)."
         )
     from .agent import agent_pre
 

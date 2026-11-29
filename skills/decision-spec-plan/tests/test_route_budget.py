@@ -6,6 +6,8 @@ of its own.
 """
 
 import json
+import multiprocessing
+import multiprocessing.synchronize
 import shutil
 import time
 import unittest
@@ -15,6 +17,7 @@ from typing import cast
 from typing_extensions import override
 
 import support
+from dsp_route import common
 from support import (
     RS,
     SCRIPTS,
@@ -1176,6 +1179,53 @@ class BaseMoved(support.Sandbox):
         upstream()
         _ = budget("w5")
         _ = self.hook("/^ETA exec-p1-01-a/", dispatch())
+
+
+def _save_many(planning: Path, go: "multiprocessing.synchronize.Event", n: int) -> None:
+    """Save SAVES records of writer n once go is set, each with its own `at`."""
+    _ = go.wait()
+    for i in range(SAVES):
+        at = f"2026-11-{1 + n:02d}T00:00:{i:02d}Z"
+        common.save_budget(
+            planning,
+            {},
+            common.Budget(label="r", estimate=1.0, phase="1", at=at, session="s"),
+        )
+
+
+WRITERS, SAVES = 6, 15
+
+
+class BudgetSaves(support.Sandbox):
+    """Budget saves from parallel hooks (common.save_budget)."""
+
+    def test_parallel_saves_keep_every_record(self) -> None:
+        """Six processes saving at once lose no record, and leave no temp file."""
+        planning = self.T / "parallel"
+        planning.mkdir()
+        fork = multiprocessing.get_context("fork")
+        go = fork.Event()
+        writers = [
+            fork.Process(target=_save_many, args=(planning, go, n))
+            for n in range(WRITERS)
+        ]
+        for w in writers:
+            w.start()
+        go.set()
+        for w in writers:
+            w.join()
+        kept = common.budgets(planning, {}, "1")
+        self.ok(
+            f"{len(kept)} of {WRITERS * SAVES} records kept",
+            len(kept) == WRITERS * SAVES and all(w.exitcode == 0 for w in writers),
+            [w.exitcode for w in writers],
+        )
+        left = sorted(f.name for f in planning.iterdir())
+        self.ok(
+            "only the budget file and its lock are left",
+            left == [common.BUDGETS, f"{common.BUDGETS}.lock"],
+            left,
+        )
 
 
 if __name__ == "__main__":
