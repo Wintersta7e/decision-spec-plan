@@ -10,7 +10,7 @@ import pathlib
 import re
 import shlex
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple, cast
 
 import shell_cmd
@@ -270,6 +270,8 @@ RUNNERS = {
     "xargs": {"-I", "-n", "-L", "-P", "-s", "-d", "-E", "-a"},
 }
 FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir"}
+# The runners that run their command again, once per input or interval (_repeats).
+REPEATERS = frozenset({"xargs", "watch", "parallel"})
 # The interpreters whose program the reader reads: a file's text word by word, a body
 # (`-c`, `-e`) the same way and for what starts a process (SPAWNS).
 INTERPRETERS = re.compile(r"(?:python|pypy)(?:[23](?:\.\d+)?)?|nodejs|node|perl|ruby")
@@ -801,22 +803,40 @@ class Reading(NamedTuple):
 class _Writes(NamedTuple):
     """What the parts of a tri reading may write besides the names in _Text.written.
 
-    targets, each redirect target as (the words of the part that writes it, its path),
-    the path None where the reader cannot name the file: computed, a glob, after a `cd`;
-    writers, each part the walk has passed that may write any file (_may_write); runs,
-    each part that ran a script read from disk; order, each run (False) and writer
-    (True) in walk order with where it runs in the line; where, the place of each part
-    being walked, the line's own last; blind, each part walked that may set a variable
-    the reader cannot name (`source`, `printf -v`, `export "$V=x"`), after which an
-    interpreter's or runner's variables are unknown (_value). Shared like written.
+    targets, each redirect target (_Target); writers, each part the walk has passed
+    that may write any file (_may_write); runs, each part that ran a script read from
+    disk; order, each run (False) and writer (True) in walk order with where it runs in
+    the line; where, the place of each part being walked, the line's own last; blind,
+    each part walked that may set a variable the reader cannot name (`source`, `printf
+    -v`, `export "$V=x"`), after which an interpreter's or runner's variables are
+    unknown (_value); walked, the id of each part the walk has reached; later, each
+    run a later part's target may write if a loop runs it again (_repeats). Shared
+    like written.
     """
 
-    targets: list[tuple[list[shell_cmd.Word], str | None]]
+    targets: list["_Target"]
     writers: list[str]
     runs: list[str]
     order: list[tuple[str, bool, shell_cmd.At]]
     where: list[shell_cmd.At]
     blind: list[str]
+    walked: set[int]
+    later: list[str]
+
+
+class _Target(NamedTuple):
+    """A redirect target: the words of the part that writes it, its path, and where.
+
+    words told by the part they are (_own), never by their text; path None where the
+    reader cannot name the file: computed, a glob, after a `cd`; at, where the part
+    runs in the line (shell_cmd.At); part, the part's event, which the walk reaches
+    before every part after it (_Writes.walked).
+    """
+
+    words: list[shell_cmd.Word]
+    path: str | None
+    at: shell_cmd.At
+    part: shell_cmd.Cmd | shell_cmd.Opaque
 
 
 class _Text(NamedTuple):
@@ -919,22 +939,29 @@ def _redirected(s: shell_cmd.Simple) -> list[tuple[str, str | None]]:
 
 
 def _targets(
-    found: Sequence[shell_cmd.Event], cwd: str | None
-) -> list[tuple[list[shell_cmd.Word], str | None]]:
+    found: Sequence[shell_cmd.Event],
+    cwd: str | None,
+    at: shell_cmd.At,
+    *,
+    text: str | None = None,
+) -> list[_Target]:
     """Return each redirect target of the events found, as _Writes.targets holds them.
 
-    Each with the words of the part that writes it (_own), so a part's own redirect is
-    told by the part it is, never by its text. A path is named from cwd only before
-    the events' first `cd`, `pushd` or `popd`, whose directory a subshell may undo; a
-    device (DEVICES) is no script. A `tee`'s files are targets too (_tee_files).
+    Each with the part that writes it (_Target), placed below at, where the text found
+    runs. A path is named from cwd only before the events' first `cd`, `pushd` or
+    `popd`, whose directory a subshell may undo. Given the text found (one no part of
+    which runs twice, _lines), after each `cd` as the walk reads it, a subshell's
+    undone at its close, none after a `pushd`, `popd` or a sourced file; and a target
+    filled by a static assignment of the text (_always) made before it. A device
+    (DEVICES) is no script. A `tee`'s files are targets too (_tee_files).
     """
-    out: list[tuple[list[shell_cmd.Word], str | None]] = []
-    here = cwd
-    for _, e in found:
+    out: list[_Target] = []
+    frames: list[_Frame] = [(cwd, {})]
+    for kind, e in found:
+        frames = _framed(kind, e, frames, text)
+        here, env = frames[-1]
         if e is None:
             continue
-        if isinstance(e, shell_cmd.Cmd) and e.name in ("cd", "pushd", "popd"):
-            here = None
         files = _tee_files(e) if isinstance(e, shell_cmd.Cmd) else None
         for op, target in [*e.redirects, *((">", w) for w in files or ())]:
             if not (
@@ -943,11 +970,63 @@ def _targets(
                 or (op == ">&" and not re.fullmatch(r"\d+-?|-", target.text))
             ):
                 continue
-            named = target.static and not re.search(r"[*?\[]", target.text)
-            path = _located(target.text, here) if named else None
+            filled = text is not None and _sets(target, text) == 1
+            value = target.text if target.static else None
+            value = target.expand(env) if filled and value is None else value
+            named = value is not None and not re.search(r"[*?\[]", value)
+            path = _located(value, here) if named and value is not None else None
             if path is None or not DEVICES.fullmatch(os.path.normpath(path)):
-                out.append((_own(e), path))
+                out.append(_Target(_own(e), path, (*at, *e.at), e))
     return out
+
+
+# A shell's directory and the static values its text assigned, as _targets reads them.
+_Frame = tuple[str | None, dict[str, str]]
+
+
+def _framed(
+    kind: str,
+    e: shell_cmd.Cmd | shell_cmd.Opaque | None,
+    frames: list[_Frame],
+    text: str | None,
+) -> list[_Frame]:
+    """Return the shells' frames after event e (_targets); without text, as before.
+
+    Without text a `cd`, `pushd` or `popd` leaves every later target unnamed. With
+    it a subshell opens a copy and its close drops it, a `cd` moves as the walk reads
+    it, a sourced file leaves neither known, and a bare assignment sets a static value
+    the text always makes (_always), any other unsets it.
+    """
+    here, env = frames[-1]
+    if text is None:
+        moved = isinstance(e, shell_cmd.Cmd) and e.name in ("cd", "pushd", "popd")
+        return [(None, {})] if moved else frames
+    if e is None:
+        return [*frames, (here, dict(env))] if kind == "open" else frames[:-1] or frames
+    if isinstance(e, shell_cmd.Cmd) and e.name in ("cd", "pushd", "popd"):
+        return [*frames[:-1], (_dir_after(e, here), env)]
+    if isinstance(e, shell_cmd.Opaque) and e.sourced:
+        return [*frames[:-1], (None, {})]
+    if isinstance(e, shell_cmd.Cmd) and not e.words:
+        for n, v in e.assigns:
+            if v.static and _always(n, text):
+                env[n] = v.text
+            else:
+                _ = env.pop(n, None)
+    return frames
+
+
+def _always(name: str, text: str) -> bool:
+    """Return whether text assigns name as a command of its own that always runs.
+
+    At the text's start or after a `;` or newline, with no list operator, pipe, group,
+    substitution or compound command before it, which could skip it or run it apart.
+    """
+    m = re.search(rf"(?:^|[;\n])[ \t]*{re.escape(name)}=", text)
+    keywords = r"\b(?:if|then|else|elif|case|do|while|until|for|select|function)\b"
+    return m is not None and not re.search(
+        rf"[|&(){{}}`]|\$\(|{keywords}", text[: m.start()]
+    )
 
 
 # The devices a redirect may write that hold no script: any other path under /dev/
@@ -1043,17 +1122,66 @@ NO_WRITE = frozenset(
 )
 GIT_NO_WRITE = frozenset(
     {"add", "blame", "commit", "diff", "grep", "log", "ls-files", "show", "status"}
-    | {"rev-parse"}
+    | {"cat-file", "fetch", "ls-tree", "rev-list", "rev-parse"}
 )
 # With tri, the commands known to write no file: a script run after any other command
 # may hold text that command wrote (_may_write). Shell builtins that set the shell's
-# own state; READS_ONLY without an output option (`-o`, `--output`); git's GIT_NO_WRITE
-# subcommands without an `--output` word.
+# own state, and the tools that only remove, make a directory or an empty temporary
+# file, or print a name or a date; READS_ONLY, filters with no option that writes a
+# file, and FILTERS' rules for those with one (_filter_writes); git's GIT_NO_WRITE
+# subcommands without an `--output` word (fetch writes only under `.git`).
 WRITES_NONE = frozenset(
     {":", "[", "cd", "chmod", "echo", "export", "ls", "popd", "printf", "pushd"}
     | {"set", "test", "true", "unset"}
+    | {"basename", "date", "dirname", "mkdir", "mktemp", "rm", "rmdir"}
 )
-READS_ONLY = frozenset({"cat", "grep", "head", "rg", "tail", "wc"})
+READS_ONLY = frozenset(
+    {"cat", "column", "cut", "diff", "expand", "fold", "grep", "head", "jq", "nl"}
+    | {"rg", "tac", "tail", "tr", "unexpand", "wc"}
+)
+# The filters a word may make write: `sort -o f`, `uniq in out`, `sed -i` or a sed
+# script's `w`/`e` command (one the reader cannot see, from `-f` or computed, too).
+FILTERS = frozenset({"sed", "sort", "uniq"})
+# Each filter's short options that take a value, the next word when not attached.
+FILTER_VALUES = {"sort": "kSTt", "uniq": "fsw", "sed": "efl"}
+# Each filter's long options, from its `--help` (GNU coreutils 9.4, sed 4.9): those that
+# take a value, the next word when not attached (`--skip-fields 2`); those that take
+# none or only an attached one; and those that write a file or run a program. getopt
+# takes any unique prefix of one (`--co=x` is `--compress-program=x`).
+FILTER_LONGS: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {
+    "sort": (
+        frozenset(
+            {"batch-size", "buffer-size", "compress-program", "field-separator"}
+            | {"files0-from", "key", "output", "parallel", "random-source", "sort"}
+            | {"temporary-directory"}
+        ),
+        frozenset(
+            {"check", "debug", "dictionary-order", "general-numeric-sort", "help"}
+            | {"human-numeric-sort", "ignore-case", "ignore-leading-blanks"}
+            | {"ignore-nonprinting", "merge", "month-sort", "numeric-sort"}
+            | {"random-sort", "reverse", "stable", "unique", "version"}
+            | {"version-sort", "zero-terminated"}
+        ),
+        frozenset({"output", "compress-program"}),
+    ),
+    "uniq": (
+        frozenset({"check-chars", "skip-chars", "skip-fields"}),
+        frozenset(
+            {"all-repeated", "count", "group", "help", "ignore-case", "repeated"}
+            | {"unique", "version", "zero-terminated"}
+        ),
+        frozenset(),
+    ),
+    "sed": (
+        frozenset({"expression", "file", "line-length"}),
+        frozenset(
+            {"debug", "follow-symlinks", "help", "in-place", "null-data", "posix"}
+            | {"quiet", "regexp-extended", "sandbox", "separate", "silent"}
+            | {"unbuffered", "version", "zero-terminated"}
+        ),
+        frozenset({"file", "in-place"}),
+    ),
+}
 
 
 def _named(words: Sequence[shell_cmd.Word]) -> list[shell_cmd.Word]:
@@ -1106,20 +1234,107 @@ def _args(c: shell_cmd.Cmd) -> list[shell_cmd.Word]:
     return [*map(shell_cmd.literal, said), *c.words[p.end :]]
 
 
+def _filter_writes(c: shell_cmd.Cmd) -> bool:
+    """Return whether a filter (FILTERS) may write a file, by its words.
+
+    sort's `-o`/`--output` (or `--compress-program`, a program it runs); uniq's second
+    operand; sed's `-i`/`--in-place`, a script from `-f`/`--file`, or a script that is
+    computed or holds a `w`, `W` or `e` anywhere (its write and execute commands). A
+    computed option may be any of them, and so may a word bash may make several or
+    another (_spread) that could start with `-`; one anywhere is no known single
+    operand, so uniq's or sed's script's may be any.
+    """
+    operands: list[shell_cmd.Word] = []
+    scripts: list[shell_cmd.Word] = []
+    words = iter(c.words[1:])
+    ended = False
+    for w in words:
+        t, lead = w.text, _spread(w)
+        if not ended and lead is not None and lead[:1] in ("", "-"):
+            return True
+        if ended or t == "-" or (w.static and not t.startswith("-")):
+            operands.append(w)
+        elif not w.static or (t != "--" and _filter_option(c.name, w, words, scripts)):
+            return True
+        else:
+            ended = t == "--"
+    if c.name == "uniq":
+        return len(operands) > 1 or any(_spread(w) is not None for w in operands)
+    return c.name == "sed" and any(
+        not s.static or _spread(s) is not None or re.search("[wWe]", s.text)
+        for s in scripts or operands[:1]
+    )
+
+
+def _spread(w: shell_cmd.Word) -> str | None:
+    """Return the text before w's first unquoted glob or brace, None without one.
+
+    Bash may make such a word (`./e*`, `./{a,b}`, `{1..3}`) several words, or another,
+    each starting with that text.
+    """
+    before = ""
+    for kind, s in w.parts:
+        if kind == "lit" and (m := re.search(r"[*?\[{]", s)):
+            return before + s[: m.start()]
+        before += s
+    return None
+
+
+def _filter_option(
+    name: str,
+    w: shell_cmd.Word,
+    words: Iterator[shell_cmd.Word],
+    scripts: list[shell_cmd.Word],
+) -> bool:
+    """Return whether one option word (w) of a filter writes (_filter_writes).
+
+    A long one by the names it is a prefix of (FILTER_LONGS): one that writes among
+    them, or none, writes. The value it takes is read from words, a sed script added
+    to scripts; a value that is computed or spreads (_spread) may be more words, any
+    of them an option.
+    """
+    t = w.text
+    got: shell_cmd.Word | None = None
+    if t.startswith("--"):
+        opt, eq, value = t[2:].partition("=")
+        valued, flags, writes = FILTER_LONGS[name]
+        hits = {opt} & (valued | flags) or {
+            n for n in valued | flags if n.startswith(opt)
+        }
+        if not hits or hits & writes:
+            return True
+        if not eq and hits <= valued:
+            got = next(words, w)
+        if hits == {"expression"}:
+            scripts.append(shell_cmd.literal(value) if eq else got or w)
+    else:
+        for k, ch in enumerate(t[1:], 1):
+            if (name, ch) in (("sort", "o"), ("sed", "i"), ("sed", "f")):
+                return True
+            if ch in FILTER_VALUES[name]:
+                rest = t[k + 1 :]
+                got = shell_cmd.literal(rest) if rest else next(words, w)
+                if ch == "e":
+                    scripts.append(got)
+                break
+    return got is not None and (not got.static or _spread(got) is not None)
+
+
 def _may_write(c: shell_cmd.Cmd, here: str | None) -> bool:
     """Return whether c may write a file that a script run after it holds (tri).
 
-    Every command but those known to write none (WRITES_NONE, READS_ONLY, git's
-    GIT_NO_WRITE) and those whose commands the walk reads instead: a runner's, an idle
-    interpreter, one of the skill's own scripts. A list of writers passed what it
-    missed (`git log --output=p.sh`, `awk '…> "p.sh"'`, a link to the script).
+    Every command but those known to write none (WRITES_NONE, READS_ONLY, FILTERS by
+    their words, git's GIT_NO_WRITE) and those whose commands the walk reads instead:
+    a runner's, an idle interpreter, one of the skill's own scripts. A list of writers
+    passed what it missed (`git log --output=p.sh`, `awk '…> "p.sh"'`, a link to the
+    script).
     """
     if not c.words or shell_cmd.runs(c.words) is not None or c.name in WRITES_NONE:
         return False
     if _tee_files(c) is not None:  # its files are redirect targets (_targets)
         return False
-    if c.name in READS_ONLY:
-        return any(re.match(r"-o|--output", t) for t in c.argv[1:])
+    if c.name in READS_ONLY or c.name in FILTERS:
+        return c.name in FILTERS and _filter_writes(c)
     if c.name == "git" and (git := shell_cmd.git_args(c)) is not None:
         return git[1] not in GIT_NO_WRITE or any(
             t.startswith("--output") for t in c.argv[1:]
@@ -1280,6 +1495,8 @@ def _written(
     script: shell_cmd.Word,
     here: str | None,
     who: shell_cmd.Cmd | shell_cmd.Opaque,
+    *,
+    config: bool = False,
 ) -> tuple[bool, str | None]:
     """Return whether the reading may write the script a part (who) runs, and the text.
 
@@ -1287,8 +1504,12 @@ def _written(
     also, the text then None: after a part that may write any file (_may_write), and
     where another part's redirect may write it — a target the reader cannot name, the
     same file (a link), or any target when the script is a link or has another name.
-    A part's own redirect is one whose part runs the same words (_own). Only a script
-    no earlier part may write is read from disk (noted in runs).
+    A part's own redirect is one whose part runs the same words (_own); one of a part
+    the walk has not reached, and that cannot run beside it, writes after the script
+    ran (noted in later, for a loop). Only a script no earlier part may write is read
+    from disk (noted in runs). A config file the program reads, not a script the
+    reader reads (config), is written only by name or by a redirect: an earlier part
+    may write it no more than the conftest.py a test run imports.
     """
     name = _basename(script.text) if script.static else ""
     if name in read.written:
@@ -1298,12 +1519,18 @@ def _written(
     path = _located(script.text, here) if script.static else None
     linked = path is not None and _linked(path)
     own = {id(w) for w in _own(who)}
-    for words, target in read.writes.targets:
-        if not own.intersection(map(id, words)) and (
-            target is None or linked or (path is not None and _same(path, target))
+    at = read.writes.where[-1]
+    after = False
+    for t in read.writes.targets:
+        if not own.intersection(map(id, t.words)) and (
+            t.path is None or linked or (path is not None and _same(path, t.path))
         ):
-            return True, None
-    if read.writes.writers:
+            if id(t.part) in read.writes.walked or _beside(at, t.at):
+                return True, None
+            after = True
+    if after:
+        read.writes.later.append(_part(who))
+    if read.writes.writers and not config:
         return True, None
     read.writes.runs.append(_part(who))
     read.writes.order.append((_part(who), False, read.writes.where[-1]))
@@ -1967,8 +2194,8 @@ def _site_written(read: _Text, dirs: Sequence[str]) -> bool:
     if not read.tri:
         return False
     return bool(read.writes.writers) or any(
-        target is None or any(map(site, pathlib.PurePath(target).parts))
-        for _, target in read.writes.targets
+        t.path is None or any(map(site, pathlib.PurePath(t.path).parts))
+        for t in read.writes.targets
     )
 
 
@@ -3462,7 +3689,13 @@ def _covered(
     if state or any(_set(c, v, read, env) for v in COVERAGE_ENV):
         return [], [Unknown("K4", _part(c))]
     if any(
-        _written(read, shell_cmd.literal(str(pathlib.Path(here or "", n))), here, c)[0]
+        _written(
+            read,
+            shell_cmd.literal(str(pathlib.Path(here or "", n))),
+            here,
+            c,
+            config=True,
+        )[0]
         for n in COVERAGE_CONFIGS
     ):
         return [], [Unknown("K6", _part(c))]
@@ -3580,16 +3813,21 @@ def _walk(
     read: _Text,
     cwd: str | None,
     env: dict[str, str],
+    *,
+    text: str | None = None,
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
     """Return the commands of the events found, and each part that could not be read.
 
     A part that cannot be read leaves the rest read: dropped whole to the word reader,
-    which reads no script, `echo ls | bash; bash pub.sh` passed its publish.
+    which reads no script, `echo ls | bash; bash pub.sh` passed its publish. text, the
+    text found when no part of it runs twice: its targets are read past a `cd` and
+    filled by its assignments (_targets).
     """
     out: list[shell_cmd.Cmd] = []
     unknown: list[Unknown] = []
     if read.tri:  # every redirect of the text, before any part of it runs
-        read.writes.targets.extend(_targets(found, cwd))
+        at = read.writes.where[-1]
+        read.writes.targets.extend(_targets(found, cwd, at, text=text))
     # each shell's directory, where a script path is read from: None after a `cd` to a
     # computed path or a sourced script the reader cannot see
     dirs = [cwd]
@@ -3602,6 +3840,7 @@ def _walk(
             continue
         where = read.writes.where
         where.append((*where[-1], *event.at))
+        read.writes.walked.add(id(event))
         try:
             if isinstance(event, shell_cmd.Cmd):
                 ran, missed, dirs[-1] = _cmd(event, read, dirs[-1], env)
@@ -3632,29 +3871,37 @@ def _lines(
 
     within, the reading it is part of, whose written and writes (_Text) it shares: the
     command's own writes are added, a name both write read as the texts of both. Where
-    a loop or a function may run a part again after a later one (`for …; do bash
-    ./p.sh; cp …; done`), a script it read from disk is K6 if another part may write;
+    a loop, a function or a repeating runner may run a part again after a later one
+    (_repeats: `for …; do bash ./p.sh; cp …; done`, `xargs sh -c 'bash ./p.sh; echo x >
+    "$F"'`), a script it read from disk is K6 if another part may write;
     and so is one a later writer may run beside (_at_once).
     """
     if (found := _read(command)) is None:
         return None
     written = {} if within is None else within.written
-    writes = _Writes([], [], [], [], [()], []) if within is None else within.writes
+    writes = (
+        _Writes([], [], [], [], [()], [], set(), [])
+        if within is None
+        else within.writes
+    )
     try:
         for name, text in _writes(command).items():
             old = written.get(name, "")
             written[name] = None if text is None or old is None else old + "\n" + text
         runs, writers = len(writes.runs), len(writes.writers)
+        later = len(writes.later)
         read = _Text(command, depth, written, writes, tri)
         # the command's own `NAME=value` assignments (`G=gh; $G pr merge 5`)
-        cmds, unknown = _walk(found, read, cwd, {})
-        if tri and _repeats(command):
+        repeats = _repeats(command, found)
+        cmds, unknown = _walk(found, read, cwd, {}, text=None if repeats else command)
+        if tri and repeats:
             others = writes.writers[writers:]
             unknown += [
                 Unknown("K6", part)
                 for part in writes.runs[runs:]
                 if len(others) > others.count(part) or others.count(part) > 1
             ]
+            unknown += [Unknown("K6", part) for part in writes.later[later:]]
         if tri and within is None:
             unknown += _at_once(writes.order)
     except Exception:  # noqa: BLE001 — a part the walk fails on leaves the line unread
@@ -3662,12 +3909,25 @@ def _lines(
     return Reading(cmds, unknown)
 
 
-def _repeats(command: str) -> bool:
-    """Return whether a part of command may run again, or later than it is read."""
+def _repeats(command: str, found: Sequence[shell_cmd.Event]) -> bool:
+    """Return whether a part of command may run again, or later than it is read.
+
+    A loop, a function or alias, or a command of the line found that runs its body
+    once per input or interval (REPEATERS, find's FIND_RUNS): a write later in that
+    body comes before the body's next run.
+    """
     loops = {"for", "while", "until", "select"}
     return bool(
         shell_cmd.REDEFINES.search(command)
         or any(w.text in loops for w in shell_cmd.words(command))
+        or any(
+            isinstance(e, shell_cmd.Cmd)
+            and (
+                e.name in REPEATERS
+                or (e.name == "find" and any(t in FIND_RUNS for t in e.argv))
+            )
+            for _, e in found
+        )
     )
 
 

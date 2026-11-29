@@ -1383,6 +1383,50 @@ UNPROVEN_ROWS = (
     ("bash -c 'python3 ok.py > \"$L\"'", None),
     ("echo 'npm publish' > p.sh; bash ./p.sh", "O2"),
     ("cd d && bash ./p.sh", None),
+    # a redirect after a `cd` is named from the directory the walk reads it in
+    ('cd d && head -3 p.sh > f.txt && printf "$X" >> f.txt && bash ./p.sh', None),
+    ('cd d; echo "$X" > out.log; bash ./p.sh', None),
+    ('cd d && echo "$X" > ../link.sh && bash ../s.sh', "K6"),
+    ('cd d && echo "$X" > ../hard.sh && bash ../h.sh', "K6"),
+    ('(cd d) && echo "$X" > hard.sh && bash ./h.sh', "K6"),
+    ('cd d | true; echo "$X" > hard.sh; bash ./h.sh', "K6"),
+    ('pushd d; echo "$X" > f.txt; bash ./p.sh', "K6"),
+    ('cd "$D"; echo "$X" > f.txt; bash ./p.sh', "K6"),
+    ('for i in 1; do cd d; echo "$X" > f.txt; done; bash ./p.sh', "K6"),
+    ('{ cd d; echo "$X"; } > p.sh; bash ../p.sh', "K6"),
+    ('( cd d; echo "$X" ) > p.sh; bash ./p.sh', "K6"),
+    *(
+        (f'{cd} echo "$X" > ./p.sh; bash /<W>/p.sh', "K6")
+        for cd in (
+            *("cd d > p.sh;", "cd missing;", "cd missing || true;", "false && cd d;"),
+            *("true || cd d;", "[ -d nope ] && cd d;", "if false; then cd d; fi;"),
+            *("case x in y) cd d;; esac;", "f() { cd d; }; f;", "cd d &"),
+            *("cd d | true;", "cd -;", "pushd d;", "popd;"),
+        )
+    ),
+    ('cd d && echo "$X" > ./out.txt; python3 ../ok.py', None),
+    # a redirect target filled by one static assignment that always runs before it
+    ("S=./d; cat > $S/x.txt <<EOF\nhi $X\nEOF\nbash ./d/p.sh", None),
+    ('S=./d\n(echo "$X") > "$S/x.log"; bash ./p.sh', None),
+    ('S=./d; echo "$X" > "$S/p.sh"; bash ./d/p.sh', "K6"),
+    ('S=.; echo "$X" > $S/hard.sh; bash ./h.sh', "K6"),
+    ('S=./d; echo "$X" > $S/*.txt; bash ./p.sh', "K6"),
+    ('true && S=./d; echo "$X" > $S/x.txt; bash ./p.sh', "K6"),
+    ('if true; then S=./d; fi; echo "$X" > $S/x.txt; bash ./p.sh', "K6"),
+    ('S=./d; S=./e; echo "$X" > $S/x.txt; bash ./p.sh', "K6"),
+    ('S=$(pwd); echo "$X" > $S/x.txt; bash ./p.sh', "K6"),
+    ('echo "$X" > $S/x.txt; S=./d; bash ./p.sh', "K6"),
+    ('(S=./d); echo "$X" > $S/x.txt; bash ./p.sh', "K6"),
+    ('S=./d; for i in 1; do echo "$X" > $S/x.txt; done; bash ./p.sh', "K6"),
+    # a command that removes, makes a directory, names a path or a date writes no text
+    ("rm -f x.txt; rmdir e; mkdir -p e/f; bash ./p.sh", None),
+    ('T=$(mktemp -d); basename "$T"; dirname "$T"; date +%s; bash ./p.sh', None),
+    ("git fetch -q origin; git ls-tree HEAD; git rev-list -n1 HEAD; bash ./p.sh", None),
+    ("git cat-file -p HEAD; bash ./p.sh", None),
+    ("rm -f p.sh; cp x p.sh; bash ./p.sh", "K6"),
+    ("mkdir -p e && mv x e/p.sh && bash e/p.sh", "K6"),
+    ("git ls-tree --output=p.sh HEAD; bash ./p.sh", "K6"),
+    ('date > "$F"; bash ./p.sh', "K6"),
     ("git status; bash ./p.sh", None),
     ("git diff; git log -1; bash ./p.sh", None),
     ("set -e; echo x > ok.txt; bash ./p.sh", None),
@@ -1411,6 +1455,75 @@ UNPROVEN_ROWS = (
     ('true & bash ./p.sh; cp ./x "$F"', None),
     ('(bash ./p.sh; true); cp ./x "$F"', None),
     ("bash ./p.sh | tee -a log.txt", None),
+    # a redirect of a part after the run writes after it, unless a loop or a function
+    # runs the script again, or the part runs beside it
+    ('bash ./p.sh; echo x > "$F"', None),
+    ('cd d && bash ./p.sh && echo "exit=$?" >> "$L"', None),
+    ('(bash ./p.sh; echo x) > "$L"', None),
+    ('for i in 1 2; do bash ./p.sh; echo x > "$F"; done', "K6"),
+    ('f() { bash ./p.sh; }; echo x > "$F"; f', "K6"),
+    ('bash ./p.sh & echo x > "$F"', "K6"),
+    ('bash ./p.sh | sort > "$F"', "K6"),
+    # a runner that runs its body once per input runs a later write before the next run
+    ("find . -exec sh -c 'bash ./p.sh; echo x > \"$F\"' \\;", "K6"),
+    ("find . -execdir sh -c 'bash ./p.sh; echo x > \"$F\"' +", "K6"),
+    ("find . -ok sh -c 'bash ./p.sh; echo x > \"$F\"' \\;", "K6"),
+    ("ls | xargs -n1 sh -c 'bash ./p.sh; echo x > \"$F\"'", "K6"),
+    ("xargs -I{} sh -c 'bash ./p.sh; cp ./x \"$F\"' < ok.txt", "K6"),
+    ('bash ./p.sh; find . -name ok.txt; echo x > "$F"', None),
+    # a filter beside or before the script writes no file, unless a word makes it
+    ("bash ./p.sh | cut -c1-200", None),
+    ("bash ./p.sh | head -12 | cut -d, -f1 --output-delimiter=:", None),
+    ("bash ./p.sh | tr a b", None),
+    ("bash ./p.sh | sort", None),
+    ("bash ./p.sh | sort -u -k2 -t, -T /tmp", None),
+    ("bash ./p.sh | uniq -c", None),
+    ("bash ./p.sh | uniq -f 1 -", None),
+    ("bash ./p.sh | sed -n 1,40p", None),
+    ("bash ./p.sh | sed -n -e 2,3p -e '/^#/d'", None),
+    ("bash ./p.sh | nl | column -t | fold -w 80 | expand | tac", None),
+    ("bash ./p.sh | rg -o x | grep -o y", None),
+    ("bash ./p.sh | jq -r .x", None),
+    ("sed -n 2,3p ok.txt; diff ok.txt ok.py; bash ./p.sh", None),
+    ('bash ./p.sh | sort -o "$F"', "K6"),
+    ('bash ./p.sh | sort -uo "$F"', "K6"),
+    ('bash ./p.sh | sort --unique --out="$F"', "K6"),
+    ("bash ./p.sh | sort --compress-program=gzip", "K6"),
+    ('bash ./p.sh | sort "$O"', "K6"),
+    ('bash ./p.sh | uniq -c - "$F"', "K6"),
+    ('bash ./p.sh | uniq --count in "$F"', "K6"),
+    ('bash ./p.sh | sed -i s/a/b/ "$F"', "K6"),
+    ("bash ./p.sh | sed -ni 1p ok.txt", "K6"),
+    ("bash ./p.sh | sed --in-place=.bak 1p ok.txt", "K6"),
+    ("bash ./p.sh | sed -f s.sed", "K6"),
+    ("bash ./p.sh | sed 'w out.txt'", "K6"),
+    ("bash ./p.sh | sed -n -e 1p -e 's/a/b/w out.txt'", "K6"),
+    ("bash ./p.sh | sed --expression='1e date'", "K6"),
+    ('bash ./p.sh | sed "$S"', "K6"),
+    # a long option is read as any unique prefix of its name, as getopt reads it
+    ("sort --co=./x ok.txt | bash ./p.sh", "K6"),
+    ("sort --com=./x ok.txt | bash ./p.sh", "K6"),
+    ("sort --o=./p.sh ok.txt | bash ./p.sh", "K6"),
+    ("bash ./p.sh | sort --outp=x", "K6"),
+    ("bash ./p.sh | sort --frobnicate", "K6"),
+    ("bash ./p.sh | sed --in=.bak 1p ok.txt", "K6"),
+    ("bash ./p.sh | sed --fi=s.sed", "K6"),
+    # an option's value is the next word, `--` too; a computed or spread one may be more
+    ("sort --temporary-directory -- -o ./p.sh ok.txt | bash ./p.sh", "K6"),
+    ("sort -T -- -o ./p.sh ok.txt | bash ./p.sh", "K6"),
+    ("bash ./p.sh | sort -k {1,-o./p.sh}", "K6"),
+    ("bash ./p.sh | sort -k $K", "K6"),
+    # a glob or brace bash may make several words, or an option
+    ("sort ok.txt -{o,x}./p.sh | bash ./p.sh", "K6"),
+    ("uniq ./{ok.txt,p.sh} | bash ./p.sh", "K6"),
+    ("uniq ./o* | bash ./p.sh", "K6"),
+    ("uniq ./ok.tx? ./p.sh | bash ./p.sh", "K6"),
+    ("bash ./p.sh | sed -n 1p *", "K6"),
+    ("bash ./p.sh | sed ./o* ok.txt", "K6"),
+    ("bash ./p.sh | sort --key 2 --stab --rev", None),
+    ("bash ./p.sh | sed -n 1p ./*.txt", None),
+    ("bash ./p.sh | sort ./o*", None),
+    ("bash ./p.sh | uniq './o*'", None),
 )
 
 
@@ -1860,6 +1973,34 @@ class TaskRunners(unittest.TestCase):
                 ("echo '{}' > package.json; npm run lint", "K6"),
                 ("cargo build && make test", "K6"),
                 ("make objs && npm run lint", None),
+            ):
+                with self.subTest(command):
+                    held = line_state(command, d)
+                    assert (held and held.kind) == kind, held
+
+    def test_coverage_recipe(self) -> None:
+        """A coverage gate after other tools passes; a config or script written, K6."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        makefile = (
+            "check: lint cov\nlint:\n\truff check .\n"
+            "cov:\n\tmkdir -p d\n\tcoverage erase\n\tcoverage run -m pytest\n"
+            "conf:\n\techo x > .coveragerc\n\tcoverage run -m pytest\n"
+            "copied:\n\tcp x pyproject.toml\n\tcoverage run -m pytest\n"
+            "gen:\n\tcargo build\n\tcoverage run ./tool.py\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
+            _ = (pathlib.Path(d) / "Makefile").write_text(makefile)
+            _ = (pathlib.Path(d) / "tool.py").write_text("print(1)\n")
+            for command, kind in (
+                ("make check", None),
+                ("make cov", None),
+                ("cargo build && coverage run -m pytest", None),
+                ("make conf", "K6"),
+                ("make copied", "K6"),
+                ("make gen", "K6"),
+                ("cargo build && coverage run ./tool.py", "K6"),
+                ('echo x > "$F"; coverage run -m pytest', "K6"),
             ):
                 with self.subTest(command):
                     held = line_state(command, d)
