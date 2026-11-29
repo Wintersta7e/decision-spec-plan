@@ -775,19 +775,21 @@ class GateRulings(support.Route):
             f"route_state.py {self.P} --phase 1 --install-pre",
             f"uv run {RS} {self.P} --phase 1 --activate",
             f"env -i {RS} {self.P} --phase 1 --end",
-            # an interpreter whose program cannot be read
-            f"python3 -c \"import runpy; runpy.run_path('{RS}')\" {self.P} --rev off",
+            # an interpreter whose program cannot be read, in a call naming a mode
+            f"python3 -c \"import runpy; runpy.run_path('{RS}')\" {self.P} --act",
             f"cat {RS} | python3 - {self.P} --phase 1 --activate",
-            f"python3 < {RS}",
             f"PYTHONPATH={scripts} python3 -Im route_state {self.P} --phase 1 --end",
-            # a command naming the marker file, by any case: reading it needs no Bash
+            # a command writing the marker file, by any case
             f"echo {{}} > {git_dir}/dsp-route-57dde869c2.json",
             f"cp {self.T}/m.json {git_dir}/dsp-route-x.json",
             f"echo {{}} | tee -a {git_dir}/DSP-ROUTE.JSON",
             "sed -i s/a/b/ dsp-route-x.json",
             "rm dsp-route.json",
-            "bash -c 'cat dsp-route.json'",
-            "jq . dsp-route.json",
+            "bash -c 'cat x > dsp-route.json'",
+            # programs that read a file and can write another are no readers
+            "xxd x dsp-route.json",
+            "less -o dsp-route.json x",
+            "less --log-file=dsp-route.json x",
         )
         for command in writes:
             out = self.bash(command)
@@ -796,8 +798,33 @@ class GateRulings(support.Route):
                 support.hook_matches("deny:" + re.escape(AGENT_DENY), out),
                 out,
             )
+        # the deny names what matched
+        for command, matched in (
+            ("rm dsp-route.json", "`rm dsp-route.json` writes dsp-route.json"),
+            (f"{rs} --sins off", "runs route_state.py's --activate, which writes"),
+            (
+                f"cat {RS} | python3 - {self.P} --phase 1 --end",
+                f"`python3 - {self.P} --phase 1 --end` runs a Python program",
+            ),
+        ):
+            out = self.bash(command)
+            self.ok(
+                f"an agent's `{command}`: the deny names {matched}",
+                support.hook_matches("deny:" + re.escape(matched), out),
+                out,
+            )
         for command, agent in (
             *((c, None) for c in writes[:5]),
+            # reads, and a program that names route_state but no mode, run
+            ("python3 -c 'import route_state'", "a1"),
+            # a line too deep for the reader: the check raises, and the call runs (U18)
+            ("echo " + "$(echo " * 200 + "x" + ")" * 200, "a1"),
+            ("grep -n route_state x.py | python3 -", "a1"),
+            (f"python3 < {RS}", "a1"),
+            (f"python3 -c \"import runpy; runpy.run_path('{RS}')\" {self.P}", "a1"),
+            ("bash -c 'cat dsp-route.json'", "a1"),
+            (f"jq . {git_dir}/dsp-route-x.json", "a1"),
+            ("grep -c x dsp-route.json < dsp-route.json", "a1"),
             (f"route_state.py {self.P} --phase 1", "a1"),
             (f"python3 {RS} {self.P} --phase 1 --short", "a1"),
             (f"python3 {RS} {self.P} --phase 1 --next", "a1"),

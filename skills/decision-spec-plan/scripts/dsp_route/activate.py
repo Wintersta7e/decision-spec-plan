@@ -229,22 +229,29 @@ REVIEW_ON = (
 
 
 def _push_out(planning: str, prior: object, repo: StrPath) -> bool:
-    """Return whether a verdict not in prior has `blocking=0` and its head on a remote.
+    """Return whether a verdict not in prior has `blocking=0` and its head on main.
 
-    A verdict on a head no remote holds, a rebased one's included, is no review whose
-    push is out. A git past the deadline counts as not run.
+    Its reviewed head, or a patch-identical commit for each of its commits, is on
+    origin's default branch, the push target. A head on another remote branch is no
+    review whose push is out: a lane pushed for CI and then rebased would clear the
+    hold its new head needs. A git past the deadline counts as not run.
     """
     import push_guard  # only a review writer needs it: the hook runs on every call
 
     seen = set(as_list(prior) or ())
+    target = None
     for v in sorted(pathlib.Path(planning, "reviews").glob("*-verdict.md")):
         if v.name in seen or not v.is_file():
             continue
         if (stamp := push_guard.verdict_stamp(v)) is None:
             continue
         try:
+            target = target or f"refs/remotes/origin/{common.default_branch(repo)}"
+            # the reviewed head's commits that no commit of the target matches by patch
             rc, out = common.git(
-                repo, "rev-list", "-n1", stamp[0], "--not", "--remotes"
+                repo,
+                *("rev-list", "-n1", "--right-only", "--cherry-pick"),
+                f"{target}...{stamp[0]}",
             )
         except GitDeadlineError:
             return False

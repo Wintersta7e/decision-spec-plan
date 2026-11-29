@@ -463,16 +463,28 @@ class PairReview(support.Route):
         _ = self.verdict(f"reviewed={c} base={m} blocking=0", name="w3")
         before = self.MK(self.R).read_bytes()
         self.refused("a verdict on C, C unpushed", self.off(), before)
+        # a lane branch pushed for CI is not the push the review was asked for: a
+        # rebase of it would reach main unreviewed
         _ = self.git("-C", self.R, "update-ref", f"refs/remotes/origin/c{k}", c)
+        self.refused("a verdict on C, C on a lane branch only", self.off(), before)
+        _ = self.git("-C", self.R, "update-ref", "refs/remotes/origin/main", c)
         r = self.off()
         self.ok(
-            "a new verdict whose head is on the remote: off without a quote",
+            "a new verdict whose head is on the remote's main: off without a quote",
             r.code == 0
             and "review" not in self.mk()
             and "review off: its push is out" in r.out,
             r.out,
         )
         _ = self.activate_route("--review", "on")  # w2 and w3 are prior
+        _ = self.verdict(f"reviewed={g} base={self.MAIN} blocking=0", name="w3g")
+        r = self.off()
+        self.ok(
+            "a verdict on G, its patch-identical rebase C on main: off without a quote",
+            r.code == 0 and "review off: its push is out" in r.out,
+            r.out,
+        )
+        _ = self.activate_route("--review", "on")  # w2, w3 and w3g are prior
         before = self.MK(self.R).read_bytes()
         self.refused("a verdict named in prior", self.off(), before)
         _ = self.verdict(f"reviewed={c} base={m} blocking=0", name="w4")
@@ -523,9 +535,16 @@ class PairReview(support.Route):
         before = self.MK(self.R).read_bytes()
         self.refused("a verdict on C, C unpushed", self.off(what="sins"), before, flag)
         _ = self.git("-C", self.R, "update-ref", f"refs/remotes/origin/c{k}", c)
+        self.refused(
+            "a verdict on C, C on a lane branch only",
+            self.off(what="sins"),
+            before,
+            flag,
+        )
+        _ = self.git("-C", self.R, "update-ref", "refs/remotes/origin/main", c)
         r = self.off(what="sins")
         self.ok(
-            "a new verdict whose head is on the remote: off without a quote",
+            "a new verdict whose head is on the remote's main: off without a quote",
             r.code == 0 and "sins off: its push is out" in r.out,
             r.out,
         )

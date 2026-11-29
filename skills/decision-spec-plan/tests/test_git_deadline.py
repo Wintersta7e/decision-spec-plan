@@ -38,7 +38,7 @@ SLEEP = 3  # the seconds the sleeping git waits before it runs
 FAST = 2  # the seconds a held run may take past the deadline, at least
 CALIBRATED = 20  # the bound's multiple of a guard run on a fast git, timed just before
 BASH_ROWS = 3
-SAFETY_ROWS = 5  # the --hook rows run in process
+SAFETY_ROWS = 6  # the --hook rows run in process
 SLEEPING_ROWS = 4  # the --hook rows run on the sleeping git
 HELD = 2  # the exit code of a held Bash call
 TIMED_OUT = r"git [^\n]+: (?:deadline passed|stopped at the deadline)"
@@ -432,11 +432,11 @@ SAFETY: dict[str, str] = {
     "review_hold": "a review comment posts with its document unchecked (F104)",
     "unrecorded_review": "a review posts with no document behind it (F104)",
     "gate_log_edit": "a hand-written gate log passes as the gate's (F97)",
-    "marker_write": "an agent activates, ends or rules on the route unasked",
 }
 # Each check it runs through `checked(`: a deadline passes the call, as any failure.
 DISCIPLINE: dict[str, str] = {
     "outward": "it holds only what it read as outward; a push is the pre-push hook's",
+    "marker_write": "it catches an agent's mistake, as the outward check (Msg37)",
     "agent_pre": "its hunt- branch refuses inside hunter_pre; exec- is discipline",
     "dead_recipient": "a message to an ended agent is only named",
     "stale_seat": "a resumed review seat costs tokens, never publishes",
@@ -567,8 +567,8 @@ class HookDeadline(support.Route):
             self.ok(f"{name} runs through {want}", helper == want, helper)
 
     def test_safety_in_process(self) -> None:
-        """A check raising the deadline: outward passes, F97 and hunt deny."""
-        from dsp_route import agent, gate_log, outward  # imported lazily (TID253)
+        """A check raising the deadline: outward and marker pass, F97 and hunt deny."""
+        from dsp_route import agent, gate_log, holds, outward  # lazily (TID253)
 
         late = common.GitDeadlineError("git x: stopped at the deadline")
         td3 = rf"git did not finish within {DEADLINE:g} s"
@@ -584,6 +584,9 @@ class HookDeadline(support.Route):
              "outward", "silent"),
             ("outward, agent", lead_event("PreToolUse", "gh pr merge 5", agent_id="a1"),
              outward, "outward", "silent"),
+            # the marker check catches an agent's mistake: cut short, it passes too
+            ("marker_write, agent", lead_event("PreToolUse", "ls", agent_id="a1"),
+             holds, "marker_write", "silent"),
             ("gate_log_edit", lead_event("PreToolUse", "ls"), gate_log, "gate_log_edit",
              (rf"deny:this call may write a gate log, and its check did not finish "
               rf"\({td3}\)(.|\n)*F97")),

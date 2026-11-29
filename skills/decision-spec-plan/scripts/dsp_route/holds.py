@@ -65,6 +65,19 @@ MARKER_MODES = (
     "--gate-unrule",
     "--install-pre-push",
 )
+# The programs that only read the files they name, with no output-file operand or
+# option: a marker named as their argument, not as a `>` target, is no write. Not
+# xxd (its second operand is written) nor less (`-o`/`--log-file` write a file).
+MARKER_READERS = frozenset(
+    {
+        *("cat", "head", "tail", "more", "jq", "grep", "egrep", "fgrep"),
+        *("rg", "wc", "diff", "cmp", "ls", "stat", "file", "od"),
+        *("md5sum", "sha1sum", "sha256sum"),
+    }
+)
+# what splits a program text into the words a marker mode is looked for in
+TEXT_WORDS = re.compile(r"[\s'\"`,;()\[\]{}]+")
+EXCERPT = 100
 
 
 def _base(path: str) -> str:
@@ -72,16 +85,20 @@ def _base(path: str) -> str:
     return path.replace("\\", "/").rpartition("/")[2]
 
 
-def _writes_marker(args: list[str]) -> bool:
-    """Return whether route_state.py's words name a mode that writes the marker.
+def _marker_mode(args: Iterable[str]) -> str | None:
+    """Return the first of route_state.py's words that names a marker-writing mode.
 
     Any prefix argparse could expand counts: one it finds ambiguous fails the call.
     """
-    return any(
-        len(name) > 2  # noqa: PLR2004 - longer than the `--` every flag starts with
-        and name.startswith("--")
-        and any(mode.startswith(name) for mode in MARKER_MODES)
-        for name in (w.partition("=")[0] for w in args)
+    return next(
+        (
+            name
+            for name in (w.partition("=")[0] for w in args)
+            if len(name) > 2  # noqa: PLR2004 - longer than the `--` flags start with
+            and name.startswith("--")
+            and any(mode.startswith(name) for mode in MARKER_MODES)
+        ),
+        None,
     )
 
 
@@ -141,8 +158,28 @@ def _marker_file(path: str) -> bool:
     return MARKER_NAME.fullmatch(target.name) is not None
 
 
-def _bash_writes_marker(command: str) -> bool:
-    """Return whether a Bash command would write the route's marker (marker_write)."""
+def _marker_named(c: shell_cmd.Cmd) -> str | None:
+    """Return the marker file c writes by name: a `>` target, or a non-reader's word.
+
+    A word is the file, or names it as an option's value (`--log-file=<marker>`).
+    """
+    for op, w in c.redirects:
+        if ">" in op and MARKER_NAME.fullmatch(_base(w.text)):
+            return w.text
+    if c.name in MARKER_READERS:
+        return None
+    return next(
+        (
+            w
+            for w in c.argv
+            if any(MARKER_NAME.fullmatch(_base(v)) for v in (w, w.partition("=")[2]))
+        ),
+        None,
+    )
+
+
+def _bash_writes_marker(command: str) -> str | None:
+    """Return how a Bash command would write the route's marker (marker_write)."""
     cmds = [c for _, c in shell_cmd.events(command) if isinstance(c, shell_cmd.Cmd)]
     texts = [
         command,
@@ -153,42 +190,51 @@ def _bash_writes_marker(command: str) -> bool:
         ),
     ]
     named = any(ROUTE_STATE.search(t) for t in texts)
+    # a mode word anywhere in the call's text: a program string may hold its argv
+    mode = _marker_mode(w for t in texts for w in TEXT_WORDS.split(t))
     for c in cmds:
         argv = c.argv
-        bases = [_base(w) for w in (*argv, *(w.text for _, w in c.redirects))]
-        if any(MARKER_NAME.fullmatch(b) for b in bases):
-            return True
-        if "route_state.py" in bases and _writes_marker(
-            argv[bases.index("route_state.py") + 1 :]
+        part = " ".join(argv)[:EXCERPT]
+        if file := _marker_named(c):
+            return f"`{part}` writes {file}, a route marker"
+        bases = [_base(w) for w in argv]
+        if "route_state.py" in bases and (
+            word := _marker_mode(argv[bases.index("route_state.py") + 1 :])
         ):
-            return True
+            return f"`{part}` runs route_state.py's {word}, which writes the marker"
         python = next((i for i, b in enumerate(bases) if PYTHON.fullmatch(b)), None)
-        if named and python is not None and _runs_unread(argv[python + 1 :]):
-            return True
-    return False
+        if mode and named and python is not None and _runs_unread(argv[python + 1 :]):
+            return (
+                f"`{part}` runs a Python program, in a call that names route_state "
+                f"and {mode}, which writes the marker"
+            )
+    return None
 
 
-def marker_write(event: Mapping[str, object]) -> bool:
-    """Return whether a call would write the route's marker (an agent's is refused).
+def marker_write(event: Mapping[str, object]) -> str | None:
+    """Return how a call would write the route's marker (an agent's is refused).
 
     An edit tool's file, or the file its symlinks reach, named `dsp-route*.json` in
     any case. A Bash call where, in any simple command the shell reader finds
-    (wrappers and `bash -c` bodies included), a word or a redirect target is such a
-    file (reading one needs no Bash: the Read tool reads it); the words after the
+    (wrappers and `bash -c` bodies included), such a file is a `>` redirect's target
+    or a word of a program that is no reader (MARKER_READERS); the words after the
     first whose base name is route_state.py name a marker-writing mode by any
-    abbreviation; or a Python interpreter runs a string, module or stdin in a command
-    that names route_state. A part the reader cannot read is the outward check's
-    unknown, which runs. Not seen: a renamed copy of the script; a program, or a `-c`
-    body, that builds the script's or the marker's name, or writes the marker itself;
-    a hard link made earlier under another name. The check catches an agent's
-    mistake; it is not a sandbox.
+    abbreviation; or a Python interpreter runs a string, module or stdin in a call
+    whose text names route_state and a marker-writing mode. A read is no write: a
+    reader of the marker, or `python3 -c 'import route_state'`, runs. A part the
+    reader cannot read is the outward check's unknown, which runs. Not seen: a renamed
+    copy of the script; a program, or a `-c` body, that builds the script's or the
+    marker's name or a mode word, or writes the marker itself; a hard link made earlier
+    under another name. The check catches an agent's mistake; it is not a sandbox.
     """
     tool_input = _tool_input(event)
     if event.get("tool_name") in EDITS:
-        path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
-        return _marker_file(str(path))
+        path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+        if not _marker_file(path):
+            return None
+        return f"{event['tool_name']} of {path} edits a route marker"
     if event.get("tool_name") != "Bash":
-        return False
+        return None
     return _bash_writes_marker(str(tool_input.get("command") or ""))
 
 
