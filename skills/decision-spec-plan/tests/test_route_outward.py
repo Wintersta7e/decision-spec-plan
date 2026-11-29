@@ -2139,6 +2139,14 @@ FORM_ROWS = (
     ("python3 ./tool.py 'PYTHONPATH=./ev'", None),
     ("python3 ./tool.py 'PYTHONWARNINGS=::ev.Evil'", None),
     ("export PYTHONPATH=./ev; python3 ./tool.py PYTHONPATH=./ev", "K4"),
+    # only the argument's own raw span is skipped: an equal text elsewhere still sets it
+    ('export PYTHONPATH=./ev; python3 ./tool.py PYTHON"PATH=./ev"', "K4"),
+    (
+        "eval 'export PYTHONPATH=./ev'; python3 ./tool.py \"export PYTHONPATH=./ev\"",
+        "K4",
+    ),
+    # an expansion in an argument may assign the variable an earlier `export` named
+    ("export PYTHONPATH; python3 ./tool.py ${PYTHONPATH=./ev}", "K4"),
     ("python3 -W error ./tool.py", None),
     ("python3 -W ignore::DeprecationWarning ./tool.py", None),
     ("python3 -X dev ./tool.py", None),

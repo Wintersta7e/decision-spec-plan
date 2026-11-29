@@ -2081,8 +2081,9 @@ def _value(c: shell_cmd.Cmd, var: str, read: _Text, env: dict[str, str]) -> str 
 
     Empty when the line sets it nowhere; None when computed, or set where the reader
     cannot follow it (`export`, a loop, after a part that may set any variable). c's
-    own arguments are data to c, never its environment (`gate.py -- 'V=x cmd'`): their
-    text is not searched.
+    own static arguments are data to c, never its environment (`gate.py -- 'V=x cmd'`):
+    the raw span each was scanned from in the line is not searched. One with an
+    expansion may assign (`${V=x}`), and one read from other text has no span there.
     """
     on = [v for n, v in c.assigns if n == var]
     if on:
@@ -2092,8 +2093,9 @@ def _value(c: shell_cmd.Cmd, var: str, read: _Text, env: dict[str, str]) -> str 
     if read.writes.blind:
         return None
     rest = read.command
-    for w in c.words[1:]:
-        rest = rest.replace(w.text, "", 1)
+    own = [w for w in c.words[1:] if w.static and w.source is read.command]
+    for w in sorted(own, key=lambda w: w.start, reverse=True):
+        rest = f"{rest[: w.start]} {rest[w.end :]}"
     return None if re.search(rf"(?<![\w$]){var}=", rest) else ""
 
 
