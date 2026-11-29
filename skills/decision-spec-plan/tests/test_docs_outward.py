@@ -19,6 +19,11 @@ HOLD = "While a route is active, an outward action asks the user"
 PASSES = (
     *("`npx`", "`npm exec`", "`pnpm dlx`", "`pipx run`", "publisher list"),
     *("`pytest -p mod`", "`conftest.py`"),
+    # a program file's text, an HTTP client's own config and a newer option are not
+    # read; a static assignment fills each value it may take
+    *("its text is never read as commands", "`.curlrc`", "`.wgetrc`"),
+    *("httpie's config", "is unread (a write beside it is still read)"),
+    "is read as each value it may take",
 )
 # what the limit cell must name: deploy tools, and every config file, script and
 # option table the reader does not follow

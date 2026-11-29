@@ -848,15 +848,17 @@ class _Text(NamedTuple):
     written, each script name the command or a script it runs may write (_writes):
     the static text written, or None when the reader cannot say; shared by every
     script the reading reads, so a script's write reaches the commands after it;
-    writes, what else it may write (_Writes). With tri, a part the reader cannot read
-    is named as its class (read_line), and a script or name it cannot open is no
-    longer word-read.
+    writes, what else it may write (_Writes); fills, each name a static assignment of
+    the command sets: how many do, and each value one gives it (_assign). With tri, a
+    part the reader cannot read is named as its class (read_line), and a script or name
+    it cannot open is no longer word-read.
     """
 
     command: str
     depth: int
     written: dict[str, str | None]
     writes: _Writes
+    fills: dict[str, tuple[int, list[tuple[str, ...]]]]
     tri: bool = False
 
 
@@ -1425,7 +1427,12 @@ def _sets(word: shell_cmd.Word, command: str) -> int:
     be read.
     """
     refs = [m[1] for m in re.finditer(r"\$\{?([A-Za-z_]\w*)", word.text)]
-    return sum(len(re.findall(rf"(?<![\w${{]){v}(?!\w)", command)) for v in refs)
+    return sum(_mentions(v, command) for v in refs)
+
+
+def _mentions(name: str, command: str) -> int:
+    """Return how often the command names the variable name, not as `$name`."""
+    return len(re.findall(rf"(?<![\w${{]){name}(?!\w)", command))
 
 
 def _filled(
@@ -1448,92 +1455,276 @@ def _filled(
 
 
 def _computed(
-    c: shell_cmd.Cmd, env: dict[str, str], command: str, *, tri: bool = False
-) -> shell_cmd.Cmd | list[shell_cmd.Cmd] | None:
-    """Return the command bash runs for a computed name, or the commands in its words.
+    c: shell_cmd.Cmd, command: str, *, tri: bool
+) -> list[shell_cmd.Cmd] | None:
+    """Return the commands in the words of a computed name no assignment fills.
 
-    A variable the command sets once is read as that value; one it sets more than once,
-    in a loop or by `read` sends the whole text to the word read (None). A name the
-    command's own assignments do not fill has only its own words read (text_commands);
-    with tri it is unknown too (None): it may name any program.
+    _variants fills a name the line's static assignments set; one it sets otherwise
+    (by `read`, to a glob or a computed value) is unknown (None). A name the command's
+    own assignments do not set has only its own words read (text_commands); with tri
+    it is unknown too (None): it may name any program.
     """
-    sets = _sets(c.words[0], command)
-    name = c.words[0].expand(env) if sets == 1 else None
-    if name is None and (sets or tri):
+    if _sets(c.words[0], command) or tri:
         return None
-    if name is None:
-        return text_commands(" ".join(w.text for w in c.words))
-    if re.search(r"[*?\[]", name):  # a glob the shell expands against files
-        return None
-    # bash splits the value into words (`G='gh pr merge'; $G 5`, `E=; $E gh …`) on IFS.
-    # A command that touches IFS splits on the value read and on any punctuation too:
-    # one set again where it cannot be read (`unset`, `export`, `read`, a subshell) then
-    # only splits more than bash would, never less.
-    if not re.search(r"\bIFS\b", command):
-        parts = name.split()
-    else:
-        ifs = "|[" + re.escape(env["IFS"]) + "]" if env.get("IFS") else ""
-        parts = [p for p in re.split(r"[^\w./-]" + ifs, name) if p]
-    words = [*map(shell_cmd.literal, parts), *c.words[1:]]
-    return shell_cmd.Cmd(c.assigns, words) if words else []
+    return text_commands(" ".join(w.text for w in c.words))
+
+
+# The declaration builtins: a static `NAME=value` word of one assigns as a bare one.
+DECLARES = frozenset({"export", "declare", "typeset", "readonly", "local"})
 
 
 def _resolve(
     c: shell_cmd.Cmd, env: dict[str, str], read: _Text
 ) -> shell_cmd.Cmd | list[shell_cmd.Cmd] | None:
-    """Return c with its computed name read (_computed), its arguments _fill_args.
+    """Return c with its computed name read (_computed), and record what it assigns.
 
-    A bare assignment sets env, and so does an `export` of a static `NAME=value`
-    (`export P=npm; $P publish`).
+    A bare assignment sets env, and so does a static `NAME=value` or array word of a
+    declaration (`export P=npm; $P publish`, DECLARES) and a `for` list (_assign).
     """
     if not c.words:
-        env |= {n: x for n, v in c.assigns if (x := v.expand(env)) is not None}
-        return c
-    if c.name == "export":
-        for w in c.words[1:]:
-            if w.static and (
-                m := re.fullmatch(r"([A-Za-z_]\w*)=(.*)", w.text, re.DOTALL)
-            ):
-                env[m[1]] = m[2]
-        return c
-    named = c if c.words[0].static else _computed(c, env, read.command, tri=read.tri)
-    return (
-        _fill_args(named, env, read.command)
-        if isinstance(named, shell_cmd.Cmd)
-        else named
-    )
-
-
-def _fill_args(c: shell_cmd.Cmd, env: dict[str, str], command: str) -> shell_cmd.Cmd:
-    """Return c with each computed argument one static assignment fills as its text.
-
-    `V=publish; npm $V` runs `npm publish`, `G=gh; docker exec c $G pr merge 1` runs
-    `gh pr merge 1`; a `${V:=x}` or `${V:-x}` default the line never sets is x. A
-    value bash would split or glob, or an empty one, stays computed.
-    """
-    words = [c.words[0]]
-    for w in c.words[1:]:
-        sets = 0 if w.static else _sets(w, command)
-        default = re.fullmatch(r"\$\{[A-Za-z_]\w*:?[-=]([^}$`]*)\}", w.text)
-        value = (
-            None
-            if w.static
-            else w.expand(env)
-            if sets == 1
-            else default[1]
-            if default and not sets
-            else None
-        )
-        if value and not re.search(r"\s|[*?\[]", value):
-            words.append(shell_cmd.literal(value))
+        if c.listed:
+            _assign(read, env, c.assigns, listed=True)
         else:
-            words.append(w)
-    if all(a is b for a, b in zip(words, c.words, strict=True)):
+            for a in c.assigns:
+                _assign(read, env, [a])
         return c
-    filled = shell_cmd.Cmd(c.assigns, words, c.after)
-    filled.loose, filled.via, filled.fed = c.loose, c.via, c.fed
-    filled.fed_text, filled.redirects, filled.at = c.fed_text, c.redirects, c.at
-    return filled
+    if c.name in DECLARES:
+        for w in c.words[1:]:
+            name, eq, value = w.text.partition("=")
+            if not (eq and re.fullmatch(r"[A-Za-z_]\w*", name)):
+                continue
+            if w.static or w.array is not None:
+                _assign(
+                    read, env, [(name, shell_cmd.literal(value) if w.static else w)]
+                )
+            else:  # a computed value: the name may hold anything
+                _ = env.pop(name, None)
+        return c
+    return c if c.words[0].static else _computed(c, read.command, tri=read.tri)
+
+
+def _assign(
+    read: _Text,
+    env: dict[str, str],
+    assigns: Sequence[shell_cmd.Assign],
+    *,
+    listed: bool = False,
+) -> None:
+    """Record one assignment of a name (_Text.fills): each value it may give it.
+
+    A `for` list (listed) gives each of its words, an array its elements; the last
+    value is env's, as bash's own after it. A value the reader cannot name, or a list
+    or array word bash would split or glob, records none and leaves the name unset in
+    env.
+    """
+    name = assigns[0][0]
+    values: list[tuple[str, ...]] = []
+    for _, v in assigns:
+        words = v.array if v.array is not None else [v]
+        listing = v.array is not None or listed
+        got = [
+            None if listing and (_globbed(w) or not w.static) else w.expand(env)
+            for w in words
+        ]
+        if any(x is None for x in got):
+            _ = env.pop(name, None)
+            return
+        values.append(tuple(x for x in got if x is not None))
+    count, seen = read.fills.get(name, (0, []))
+    read.fills[name] = (count + 1, [*seen, *values])
+    env[name] = values[-1][0] if values[-1] else ""
+
+
+def _globbed(w: shell_cmd.Word) -> bool:
+    """Return whether an unquoted part of w holds a glob the shell expands."""
+    return any(k == "lit" and re.search(r"[*?\[]", s) for k, s in w.parts)
+
+
+# A parameter expansion the reader fills from the line's static values: `$V`, `${V}`,
+# `${A[0]}`, `${A[@]}`, and a default, assigning or alternate value of static text.
+FILL = re.compile(
+    r"\$(?:(?P<n>[A-Za-z_]\w*)|\{(?P<b>[A-Za-z_]\w*)(?:\[(?P<i>\d+|[@*])\])?"
+    r"(?:(?P<op>:?[-=+])(?P<x>[^}$`\\\"']*))?\})"
+)
+# The most commands one command's static values are read as, each set of them one.
+FILLS = 32
+
+
+def _variants(
+    c: shell_cmd.Cmd, env: dict[str, str], read: _Text
+) -> list[shell_cmd.Cmd]:
+    """Return c with its computed words filled: one command for each set of values.
+
+    A word the line's static assignments fill is read as each value its names may
+    take (_choices), split into words as bash splits it: `V=test; V=publish; npm $V`
+    and `for V in publish; do npm $V; done` run `npm publish`, `a="pr merge 1"; gh
+    $a` runs `gh pr merge 1`. Any other computed word stays as it is.
+    """
+    alts: list[list[list[shell_cmd.Word]]] = []
+    for w in c.words:
+        got = None if w.static else _choices(w, env, read)
+        alts.append([[w]] if got is None else got)
+    if all(a == [[w]] for a, w in zip(alts, c.words, strict=True)):
+        return [c]
+    combos: list[list[shell_cmd.Word]] = [[]]
+    for a in alts:
+        combos = [[*x, *y] for x in combos for y in a][:FILLS]
+    out: list[shell_cmd.Cmd] = []
+    for words in combos:
+        filled = shell_cmd.Cmd(c.assigns, words, c.after)
+        filled.loose, filled.via, filled.fed = c.loose, c.via, c.fed
+        filled.fed_text, filled.redirects, filled.at = c.fed_text, c.redirects, c.at
+        out.append(filled)
+    return out
+
+
+def _choices(
+    w: shell_cmd.Word, env: dict[str, str], read: _Text
+) -> list[list[shell_cmd.Word]] | None:
+    """Return the words a computed w may become, one list for each value it may take.
+
+    Each name it expands is the line's static values of it (_taken); a name the line
+    never sets is unset, read only by a default or alternate form (`${V:-x}`, `${V:+x}`:
+    as bash, by whether it is set and not empty). Unquoted, the value is split on IFS
+    (_fields). None when it stays computed: another expansion, a name set otherwise,
+    `${A[@]}` inside a longer word, a glob.
+    """
+    names: dict[str, list[tuple[str, ...] | None]] = {}
+    found: list[tuple[str, str, re.Match[str] | None]] = []
+    for kind, s in w.parts:
+        m = FILL.fullmatch(s) if kind == "exp" else None
+        if kind == "exp" and (m is None or (m["i"] == "@" and len(w.parts) > 1)):
+            return None
+        if m is not None and (name := m["n"] or m["b"]) not in names:
+            if (taken := _taken(name, env, read)) is None:
+                return None
+            names[name] = taken
+        found.append((kind, s, m))
+    raw = w.source[w.start : w.end] if w.source is not None else ""
+    splits = '"' not in raw
+    out: list[list[str]] = []
+    combos: list[dict[str, tuple[str, ...] | None]] = [{}]
+    for name, taken in names.items():
+        combos = [{**x, name: t} for x in combos for t in taken][:FILLS]
+    for values in combos:
+        fields = _word_fields(found, values, splits, env, read.command)
+        if fields is None:
+            return None
+        if fields not in out:
+            out.append(fields)
+    return [[shell_cmd.literal(f) for f in fields] for fields in out]
+
+
+def _word_fields(
+    found: Sequence[tuple[str, str, re.Match[str] | None]],
+    values: dict[str, tuple[str, ...] | None],
+    splits: bool,  # noqa: FBT001 - whether its expansions are unquoted
+    env: dict[str, str],
+    command: str,
+) -> list[str] | None:
+    """Return the words one word's parts (found) make with its names' values.
+
+    `${A[@]}` alone is each element a word of its own, split when unquoted; a literal
+    `~` first is the home. None: an expansion of a name that is unset, or a glob.
+    """
+    m = found[0][2] if len(found) == 1 else None
+    if m is not None and m["i"] == "@" and not m["op"]:
+        elements = values[m["n"] or m["b"]]
+        if elements is None:
+            return None
+        out: list[str] = []
+        for e in elements:
+            if (got := _fields([(e, splits)], env, command)) is None:
+                return None
+            out += got
+        return out
+    pieces: list[tuple[str, bool]] = []
+    for kind, s, m in found:
+        if m is None:
+            home = kind == "lit" and not pieces and (s == "~" or s[:2] == "~/")
+            pieces.append((env.get("HOME", "~") + s[1:] if home else s, False))
+            continue
+        if (value := _expansion(m, values[m["n"] or m["b"]])) is None:
+            return None
+        pieces.append((value, splits))
+    return _fields(pieces, env, command)
+
+
+def _taken(
+    name: str, env: dict[str, str], read: _Text
+) -> list[tuple[str, ...] | None] | None:
+    """Return each value the line's static assignments give name; [None], none set.
+
+    None when the line names it otherwise too (a `read`, `unset`, a computed value).
+    """
+    mentions = _mentions(name, read.command)
+    if not mentions:
+        return [None]
+    count, values = read.fills.get(name, (0, []))
+    if count != mentions or name not in env:
+        return None
+    return [*values]
+
+
+def _expansion(m: re.Match[str], elements: tuple[str, ...] | None) -> str | None:
+    """Return a FILL expansion's value from its name's elements (None: unset).
+
+    `$A` is the first element; an index past the last is unset. A default form
+    (`-`, `=`) gives its text where the name is unset, an alternate one (`+`) where
+    it is set; with `:`, empty counts as unset. None: a plain name that is unset.
+    """
+    index = m["i"]
+    if index in ("@", "*"):
+        value = " ".join(elements) if elements is not None else None
+    else:
+        k = int(index) if index else 0
+        value = elements[k] if elements is not None and k < len(elements) else None
+    op = m["op"]
+    if not op:
+        return value
+    present = value is not None and (bool(value) or not op.startswith(":"))
+    if op.endswith("+"):
+        return m["x"] if present else ""
+    return value if present and value is not None else m["x"]
+
+
+def _fields(
+    pieces: Sequence[tuple[str, bool]], env: dict[str, str], command: str
+) -> list[str] | None:
+    """Return the words bash makes of a word's pieces, each (text, whether it splits).
+
+    A splitting piece is split on IFS (_ifs_split), its first and last fields joined
+    to the text beside them; None when it holds a glob the shell expands.
+    """
+    out: list[str] = []
+    current: str | None = None
+    for text, splits in pieces:
+        if not splits:
+            current = (current or "") + text
+            continue
+        if re.search(r"[*?\[]", text):
+            return None
+        for k, f in enumerate(_ifs_split(text, env, command)):
+            if k and current is not None:
+                out.append(current)
+                current = None
+            if f:
+                current = (current or "") + f
+    return [*out, current] if current is not None else out
+
+
+def _ifs_split(value: str, env: dict[str, str], command: str) -> list[str]:
+    """Return value split on IFS, an empty first or last field for a separator there.
+
+    `G='gh pr merge'; $G 5` runs gh, `E=; $E gh …` too. A command that touches IFS
+    splits on the value read and on any punctuation too: one set again where it cannot
+    be read (`unset`, `export`, `read`, a subshell) then only splits more than bash
+    would, never less.
+    """
+    if not re.search(r"\bIFS\b", command):
+        return re.split(r"\s+", value)
+    ifs = "|[" + re.escape(env["IFS"]) + "]" if env.get("IFS") else ""
+    return re.split(r"(?:[^\w./-]" + ifs + ")+", value)
 
 
 def _script(
@@ -2148,12 +2339,12 @@ def _file_read(
     here: str | None,
     env: dict[str, str],
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
-    """Return what an interpreter's program file names (word), and the parts unread.
+    """Return what an interpreter's program file runs (word), and the parts unread.
 
     A file the line may write is K6, or its static text and the file's now read
     together (_written); then one of the skill's own scripts is not read, the gate
-    runner's command (c's words after word) read instead; else the file's text word by
-    word, K1 if it cannot be opened now.
+    runner's command (c's words after word) read instead; else the file's text, K1 if
+    it cannot be opened now (_program_text).
     """
     part = _part(c)
     at = next((k for k, x in enumerate(c.words) if x is word), len(c.words))
@@ -2167,12 +2358,26 @@ def _file_read(
     if found:
         if new is None:
             return [], [Unknown("K6", part)]
-        return _word_read(new + "\n" + (shell_cmd.read_script(word, here) or "")), []
+        text = new + "\n" + (shell_cmd.read_script(word, here) or "")
+        return _program_text(text, c, part)
     if _skill_script(word.text, here):
         return _gate(c, rest, read, here, env) if name == "gate.py" else ([], [])
     if (text := shell_cmd.read_script(word, here)) is None:
         return [], [Unknown("K1", part)]
-    return _word_read(text), []
+    return _program_text(text, c, part)
+
+
+def _program_text(
+    text: str, c: shell_cmd.Cmd, part: str
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what a program file's text runs: pwsh's word by word, as a shell's.
+
+    Another language's text is never read as commands: a docstring, comment or help
+    string that names one runs nothing. K7 when it may start a process (SPAWNS).
+    """
+    if c.name.lower().removesuffix(".exe") in ("pwsh", "powershell"):
+        return _word_read(text), []
+    return [], [Unknown("K7", part)] if SPAWNS.search(text) else []
 
 
 def _interpreted(
@@ -3895,10 +4100,40 @@ def _covered(
     return ([], []) if python is None else _interpreted(python, read, here, env)
 
 
+def _each(
+    variants: Sequence[shell_cmd.Cmd],
+    read: _Text,
+    here: str | None,
+    env: dict[str, str],
+) -> tuple[list[shell_cmd.Cmd], list[Unknown], str | None]:
+    """Return what each variant of one command runs (_one), and the dir after.
+
+    The dir is the one every variant leaves, None where they differ.
+    """
+    ran: list[shell_cmd.Cmd] = []
+    unknown: list[Unknown] = []
+    dirs: set[str | None] = set()
+    for v in variants:
+        more = _one(v, read, here, env)
+        ran, unknown = [*ran, *more[0]], [*unknown, *more[1]]
+        dirs.add(more[2])
+    return ran, unknown, dirs.pop() if len(dirs) == 1 else None
+
+
 def _cmd(
     event: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown], str | None]:
     """Return a simple command's commands, the parts unread, and the dir after.
+
+    Read once for each way the line's static values fill it (_variants, _one).
+    """
+    return _each(_variants(event, env, read), read, here, env)
+
+
+def _one(
+    event: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
+) -> tuple[list[shell_cmd.Cmd], list[Unknown], str | None]:
+    """Return one filled command's commands, the parts unread, and the dir after.
 
     A script it runs by path is read in turn (_nested), what sudo, su, ssh or `uv run`
     runs by their grammar (_runner), a shell or `eval` it runs through another runner
@@ -4083,7 +4318,7 @@ def _lines(
             written[name] = None if text is None or old is None else old + "\n" + text
         runs, writers = len(writes.runs), len(writes.writers)
         later, named = len(writes.later), len(writes.named)
-        read = _Text(command, depth, written, writes, tri)
+        read = _Text(command, depth, written, writes, {}, tri)
         # the command's own `NAME=value` assignments (`G=gh; $G pr merge 5`)
         repeats = _repeats(command, found)
         cmds, unknown = _walk(found, read, cwd, {}, text=None if repeats else command)

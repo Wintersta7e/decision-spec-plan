@@ -205,7 +205,8 @@ class Word:
     source text), and the token lists of the command substitutions in it. A heredoc's
     delimiter word holds the heredoc's body (heredoc), and whether bash expands what
     the body holds (expands). A scanned word's source is the text it was read from and
-    start, end its raw span there; a word built otherwise has no source.
+    start, end its raw span there; a word built otherwise has no source. An array
+    assignment's word (`A=(a b)`) holds its elements (array), its value an expansion.
     """
 
     def __init__(self) -> None:
@@ -214,6 +215,7 @@ class Word:
         self.subs: list[list[Token]] = []
         self.heredoc: str | None = None
         self.expands: bool = False
+        self.array: list[Word] | None = None
         self.source: str | None = None
         self.start: int = 0
         self.end: int = 0
@@ -318,7 +320,8 @@ class Cmd:
     commands (`sudo bash < f`, `at now < f`) runs; fed_text, the static text its stdin
     reads instead (`echo ls | sudo bash`); redirects, each (operator, target word) of
     the simple command it was parsed from and of each one whose body holds it
-    (`bash -c 'a' > f`); at, where it runs among the commands of its text (At).
+    (`bash -c 'a' > f`); at, where it runs among the commands of its text (At);
+    listed, whether it is a `for` list's head: its assigns, the values of one name.
     """
 
     loose: bool = False
@@ -327,6 +330,7 @@ class Cmd:
     fed_text: str | None = None
     redirects: "tuple[tuple[Redirect, Word], ...]" = ()
     at: "At" = ()
+    listed: bool = False
 
     def __init__(
         self, assigns: list[Assign], words: list[Word], after: str | None = None
@@ -779,15 +783,35 @@ class _Scanner:
             return _dquote(text, i + 1, word)
         return _dollar(text, i, word)
 
-    def operator(self, op: str, i: int) -> int:
-        """Read the operator op at text[i]; the index after it."""
+    def nested(self, op: str, i: int) -> int | None:
+        """Read the word op at text[i] opens: the index after it, None for none.
+
+        A process substitution `<(cmd)` is a word whose value is a command's output. An
+        array assignment's `(a b)` holds the word's elements (Word.array), no subshell;
+        their command substitutions are the word's own.
+        """
         if op in ("<", ">") and self.text.startswith("(", i + 1):
-            # process substitution `<(cmd)`: a word whose value is a command's output
             word = self.current()
-            sub, i = scan(self.text, i + 2, close=True)
+            sub, end = scan(self.text, i + 2, close=True)
             word.subs.append(sub)
             word.add("exp", "<(…)")
-            return i
+            return end
+        word = self.word
+        if op != "(" or word is None or any(k != "lit" for k, _ in word.parts):
+            return None
+        if not ASSIGN.fullmatch(word.text):
+            return None
+        sub, end = scan(self.text, i + 1, close=True)
+        word.array = [t for t in sub if isinstance(t, Word)]
+        for element in word.array:
+            word.subs += element.subs
+        word.add("exp", "(…)")
+        return end
+
+    def operator(self, op: str, i: int) -> int:
+        """Read the operator op at text[i]; the index after it."""
+        if (end := self.nested(op, i)) is not None:
+            return end
         fd = None
         if (
             self.word is not None
@@ -872,7 +896,7 @@ def _split_assign(w: Word) -> Assign | None:
     if not m:
         return None
     value = Word()
-    value.subs = w.subs
+    value.subs, value.array = w.subs, w.array
     rest = w.parts[0][1][m.end() :]
     if rest:
         value.add("lit", rest)
@@ -1167,6 +1191,17 @@ def _aliased(
     return Opaque(what, words=[*found, *words[1:]], assigns=assigns)
 
 
+def _listed(words: list[Word]) -> bool:
+    """Return whether words are a `for` or `select` loop's head with a list."""
+    return (
+        bool(words[3:])
+        and all(w.static for w in words[:3])
+        and words[0].text in ("for", "select")
+        and re.fullmatch(r"[A-Za-z_]\w*", words[1].text) is not None
+        and words[2].text == "in"
+    )
+
+
 def _command(
     words: list[Word],
     fed: Word | str | None = None,
@@ -1178,6 +1213,13 @@ def _command(
     text defined before it, which an `alias` command adds to. Each command run through
     a wrapper or `eval` has it in its via.
     """
+    head = _skip_keywords(words)
+    if _listed(head):
+        # `for V in a b`: one assignment of V, to each value of its list in turn
+        listed = Cmd([(head[1].text, w) for w in head[3:]], [])
+        listed.listed = True
+        yield "cmd", listed
+        return
     via: list[str] = []
     for event in _unwrapped(words, fed, aliases, via):
         c = event[1]

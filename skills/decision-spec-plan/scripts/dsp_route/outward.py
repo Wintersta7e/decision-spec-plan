@@ -19,7 +19,7 @@ Unknown (commands.Unknown; the reason each gives is REASONS'):
 - K4 a runner option it does not know;
 - K5 a task-runner entry it cannot read;
 - K6 a script this command writes before it runs it;
-- K7 an interpreter body that starts a process;
+- K7 an interpreter body or program file that may start a process;
 - K8 a command line it fails to parse.
 Stated limits (references/gates.md), read as local; it reads files, never runs one:
 - deploy tools (`vercel`, `firebase deploy`, `terraform apply`, `kubectl apply`, ...);
@@ -32,19 +32,22 @@ Stated limits (references/gates.md), read as local; it reads files, never runs o
 - task runners other than `make` and the npm family;
 - a computed name inside a non-shell file (`"pu"+"sh"`);
 - a verb, noun or method only a computed word gives, one the line's own assignments do
-  not fill (`npm $V`, `gh $X`, `curl -X $M`, a command substitution);
-- a process an interpreter's program file starts: the file is read for the commands it
-  names (awk's files are scanned);
+  not fill (`npm $V`, `gh $X`, `curl -X $M`, a command substitution, a `read`); a
+  static one (bare, `export`, `declare`, `local`, `readonly`, `typeset`, an array, a
+  `for` list) is read as each value it may take;
+- a process an interpreter's program file starts: its text is never read as commands
+  (a docstring or comment naming one runs), a pwsh script's alone;
 - a file written by a program other than those listed (`sed -i`, `base64 -d >`);
 - a container's or remote host's own files;
 - config a tool finds itself: a repo's or the user's git config, `~/.ssh/config`,
-  `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `bunfig.toml`, rg's and ack's config files;
+  `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `bunfig.toml`, rg's and ack's config files,
+  `.curlrc`, `.wgetrc` and httpie's config;
 - dependencies' own install scripts in `node_modules`, and `npm pack`'s prepack,
   prepare and postpack scripts;
 - interpreter module resolution past the options and variables read (site-packages,
   `.pth`, `node_modules`, gems);
 - curl, wget and httpie options are curl 8.5's, wget 1.21's and a fixed httpie list: a
-  newer option, long or short, is read as an HTTP write (it asks).
+  newer option, long or short, is unread (a write beside it is still read).
 """
 
 import functools
@@ -265,7 +268,7 @@ REASONS = {
     "K4": "a runner option it does not know",
     "K5": "a task-runner entry it cannot read",
     "K6": "a script this command writes before it runs it",
-    "K7": "an interpreter body that starts a process",
+    "K7": "an interpreter body or program file that may start a process",
     "K8": "a command line it fails to parse",
 }
 # The commands that post a review comment or note: each tool's noun and verbs, and the
@@ -529,9 +532,9 @@ def _http_parts(
     Whether they send a write (a body, or a static method other than GET or HEAD: a
     computed one shows none), whether
     the request may go past the hosts they name (a proxy, a name resolved elsewhere, a
-    file of options or URLs, a redirect it may follow, an option the table does not
-    know), and each word that may name a host, with whether it is static. Option
-    clusters and `--opt=value` are read as their parts.
+    file of options or URLs, a redirect it may follow), and each word that may name a
+    host, with whether it is static. Option clusters and `--opt=value` are read as
+    their parts; an option the table does not know is unread, never a write.
     """
     write = far = False
     follows = tool == "wget"
@@ -549,8 +552,6 @@ def _http_parts(
         role, value, found = _option(tool, t)
         write |= "body" in found
         follows |= "follow" in found
-        if role == "unknown":
-            write = far = True
         if role in (None, "unknown"):
             continue
         static = w.static
