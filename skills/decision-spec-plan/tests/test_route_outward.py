@@ -2324,7 +2324,13 @@ class MustPass(support.Route):
 
         gate = commands.SKILL_SCRIPTS / "gate.py"
         _ = self.write(self.T / "Makefile", "check:\n\truff check .\n")
+        _ = self.write(self.T / "ok.py", "print(1)\n")
         for command, kind in (
+            # the words after `--` are the command gate.py runs, not files it writes;
+            # a word before it still may name one
+            (f"python3 {gate} p g -- python3 ok.py", None),
+            (f"cd {self.T} && python3 {gate} p g -- python3 ok.py all", None),
+            (f"python3 {gate} ok.py g -- python3 ok.py", "K6"),
             (f"python3 {gate} p g -- 'npm publish'", "O2"),
             (f"python3 {gate} p g -- npm publish", "O2"),
             (f"python3 {gate} p g -- 'cargo test && npm publish'", "O2"),
