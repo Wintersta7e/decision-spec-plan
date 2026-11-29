@@ -402,22 +402,27 @@ def _forge_writes(tool: str, rest: Sequence[str], *, loose: bool = False) -> boo
     from text the reader could not follow (loose) are in no known order: a
     subcommand-shaped word anywhere after the noun that is not one of its reads may be
     the verb. Only a built-in noun (one of FORGE_READS) reads with a help flag or
-    `browse -n`: an alias or extension may run anything it is given. A computed noun
-    or verb the line does not fill (`gh $X`, `gh pr $V`) shows no action: it runs.
+    `browse -n`: an alias or extension may run anything it is given. A computed word
+    the line does not fill names nothing: the noun is the first static positional word
+    (`gh $X pr merge 1` merges), and after a computed verb only a later static word
+    off its reads may be the verb (`gh pr $V 5` and `gh $X` run).
     """
     verb = _positional(rest)
     if "--delete-branch" in rest:
         return True
-    computed = any(re.search(r"[$`]", w) for w in verb[:2])
-    if not verb or (computed and verb[0] != "api"):
+    while verb and re.search(r"[$`]", verb[0]):
+        verb = verb[1:]
+    if not verb:
         return False
     if verb[0] == "api":
         return _gh_api(rest, verb)
     reads = FORGE_READS[tool].get(verb[0])
     if reads is None:
         return True
-    after = rest[rest.index(verb[0]) + 1 :]
-    unlisted = loose and any(
+    second = verb[1] if len(verb) > 1 else ""
+    computed = bool(re.search(r"[$`]", second))
+    after = verb[2:] if computed else rest[rest.index(verb[0]) + 1 :]
+    unlisted = (loose or computed) and any(
         "*" not in reads and w not in reads
         for w in after
         if re.fullmatch(r"[A-Za-z][\w-]*", w)
@@ -427,11 +432,7 @@ def _forge_writes(tool: str, rest: Sequence[str], *, loose: bool = False) -> boo
         or (verb[0] == "browse" and any(w in ("-n", "--no-browser") for w in rest))
     ):
         return False
-    return (
-        unlisted
-        or _opted(rest)
-        or not ("*" in reads or (verb[1] if len(verb) > 1 else "") in reads)
-    )
+    return unlisted or _opted(rest) or not (computed or "*" in reads or second in reads)
 
 
 def _loopback(url: tuple[str, bool]) -> bool:

@@ -1481,9 +1481,10 @@ def _computed(
 def _resolve(
     c: shell_cmd.Cmd, env: dict[str, str], read: _Text
 ) -> shell_cmd.Cmd | list[shell_cmd.Cmd] | None:
-    """Return c with its computed name read (_computed); a bare assignment sets env.
+    """Return c with its computed name read (_computed), its arguments _fill_args.
 
-    So does an `export` of a static `NAME=value` (`export P=npm; $P publish`).
+    A bare assignment sets env, and so does an `export` of a static `NAME=value`
+    (`export P=npm; $P publish`).
     """
     if not c.words:
         env |= {n: x for n, v in c.assigns if (x := v.expand(env)) is not None}
@@ -1495,9 +1496,44 @@ def _resolve(
             ):
                 env[m[1]] = m[2]
         return c
-    if c.words[0].static:
+    named = c if c.words[0].static else _computed(c, env, read.command, tri=read.tri)
+    return (
+        _fill_args(named, env, read.command)
+        if isinstance(named, shell_cmd.Cmd)
+        else named
+    )
+
+
+def _fill_args(c: shell_cmd.Cmd, env: dict[str, str], command: str) -> shell_cmd.Cmd:
+    """Return c with each computed argument one static assignment fills as its text.
+
+    `V=publish; npm $V` runs `npm publish`, `G=gh; docker exec c $G pr merge 1` runs
+    `gh pr merge 1`; a `${V:=x}` or `${V:-x}` default the line never sets is x. A
+    value bash would split or glob, or an empty one, stays computed.
+    """
+    words = [c.words[0]]
+    for w in c.words[1:]:
+        sets = 0 if w.static else _sets(w, command)
+        default = re.fullmatch(r"\$\{[A-Za-z_]\w*:?[-=]([^}$`]*)\}", w.text)
+        value = (
+            None
+            if w.static
+            else w.expand(env)
+            if sets == 1
+            else default[1]
+            if default and not sets
+            else None
+        )
+        if value and not re.search(r"\s|[*?\[]", value):
+            words.append(shell_cmd.literal(value))
+        else:
+            words.append(w)
+    if all(a is b for a, b in zip(words, c.words, strict=True)):
         return c
-    return _computed(c, env, read.command, tri=read.tri)
+    filled = shell_cmd.Cmd(c.assigns, words, c.after)
+    filled.loose, filled.via, filled.fed = c.loose, c.via, c.fed
+    filled.fed_text, filled.redirects, filled.at = c.fed_text, c.redirects, c.at
+    return filled
 
 
 def _script(
