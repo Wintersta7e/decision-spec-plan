@@ -178,7 +178,7 @@ def marker_write(event: Mapping[str, object]) -> bool:
     first whose base name is route_state.py name a marker-writing mode by any
     abbreviation; or a Python interpreter runs a string, module or stdin in a command
     that names route_state. A part the reader cannot read is the outward check's
-    unknown, held there. Not seen: a renamed copy of the script; a program, or a `-c`
+    unknown, which runs. Not seen: a renamed copy of the script; a program, or a `-c`
     body, that builds the script's or the marker's name, or writes the marker itself;
     a hard link made earlier under another name. The check catches an agent's
     mistake; it is not a sandbox.

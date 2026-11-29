@@ -3,8 +3,8 @@
 
 While a route is active each Bash line is local, outward or unknown (F81). The lead
 asks the user before an outward action and a route agent never runs one; a line with
-an unknown part is refused to both until restated, and a check that raises denies an
-agent and asks the lead (hook.py). A review comment or note posted to GitHub or GitLab
+only local and unknown parts runs, and a check that raises passes the call (hook.py);
+a push is the pre-push hook's. A review comment or note posted to GitHub or GitLab
 is held while the review's decision document fails its check (F104).
 
 Outward (outward_kind):
@@ -31,6 +31,8 @@ Stated limits (references/gates.md), read as local; it reads files, never runs o
   (`pytest -p mod`, `conftest.py`, a config file the tool finds by itself);
 - task runners other than `make` and the npm family;
 - a computed name inside a non-shell file (`"pu"+"sh"`);
+- a verb, noun or method only a computed word gives, one the line's own assignments do
+  not fill (`npm $V`, `gh $X`, `curl -X $M`, a command substitution);
 - a process an interpreter's program file starts: the file is read for the commands it
   names (awk's files are scanned);
 - a file written by a program other than those listed (`sed -i`, `base64 -d >`);
@@ -57,14 +59,12 @@ from typing import Literal, NamedTuple
 import shell_cmd
 
 from .commands import (
-    HOSTS,
     HTTP_TOOLS,
     PROXY_VARS,
     PUBLISHERS,
     RELEASERS,
     Body,
     bash_commands,
-    launch_words,
     program_name,
     read_line,
     text_commands,
@@ -256,7 +256,7 @@ HTTP_OPTIONS = types.MappingProxyType(
 # How much of an action and of its command a hold quotes.
 EXCERPT = 120
 # Why each class of part the check cannot read (commands.Unknown) may act outward: the
-# reason its refusal gives (hook.py).
+# reason line_state gives.
 REASONS = {
     "K1": "a script it cannot open now",
     "K1-deep": "a script nested deeper than it follows",
@@ -290,95 +290,13 @@ REVIEW_SHAPE_MUTATION = re.compile(
 )
 
 
-# The subcommands after which a computed word is an argument (`cargo test $1`). After
-# any other it may be the verb: a subcommand may run another (`npm run $X`), open a
-# publish with a later word (`yarn npm $V`, `docker build --push`), or take every
-# positional word as a task (`gradle build $T`, `mvn clean $GOAL`); a false match
-# only asks. A container's `exec` or `run` stays off: its later words are a command
-# (R8).
-INERT = {
-    "cargo": {
-        "test",
-        "build",
-        "check",
-        "clippy",
-        "fmt",
-        "doc",
-        "bench",
-        "nextest",
-        "tree",
-        "metadata",
-    },
-    **{tool: {"test"} for tool in ("npm", "pnpm", "yarn", "bun")},
-    **{tool: {"inspect", "ps", "logs", "images"} for tool in ("docker", "podman")},
-}
-# The only tools after which a `uv run`'s computed word is an argument: each runs no
-# command it is given. Any other may (a shell, an interpreter, `doas`, `uv` itself), and
-# a list of those failed open for each one it missed; `python -m pytest` stays a verb.
-# A path to one may be any program, and `coverage run` runs any script.
-UV_TOOLS = {
-    "pytest",
-    "ruff",
-    "mypy",
-    "basedpyright",
-    "pyright",
-    "black",
-    "isort",
-    "deptry",
-    "vulture",
-    "lint-imports",
-}
+def publish_word(tool: str, w: shell_cmd.Word) -> bool:
+    """Return whether word w of a PUBLISHERS command publishes.
 
-
-def _pair(tool: str, sub: str, second: shell_cmd.Word) -> bool:
-    """Return whether `tool sub second` is a two-word inert form.
-
-    An npm or pnpm package script (`npm run test:unit`) not named for git, a host
-    tool or a publisher, the tool's own name too (`npm run npm $V`: bash_commands
-    reads no second word of the same name as a command of its own), a UV_TOOLS tool
-    under uv by its bare name, or a compose read (`docker compose ps`). `yarn run` and
-    `bun run` run any installed bin, so neither has one. An option before the script
-    or tool may take the next word as its value, so it leaves the form off.
-    """
-    t = second.text
-    if not second.static or t.startswith("-"):
-        return False
-    name = t.rpartition("/")[2]
-    if sub == "run" and tool in ("npm", "pnpm"):
-        return name not in ("git", *HOSTS, *PUBLISHERS)
-    if sub == "run" and tool == "uv":
-        return t in UV_TOOLS
-    return tool == "docker" and sub == "compose" and t in ("ps", "logs")
-
-
-def _argued(tool: str, words: Sequence[shell_cmd.Word]) -> int | None:
-    """Return the index of a PUBLISHERS command's first argument word, or None.
-
-    Its words (after its name) from 1 on are arguments when the first is a static
-    INERT subcommand of the tool, from 2 on when the first two are a two-word inert
-    form (_pair). A word before it that may be an option's value or a toolchain
-    (`pnpm --filter x $V`, `cargo +nightly $X`) leaves every computed word a verb.
-    """
-    first = words[0] if words else None
-    if not (first and first.static):
-        return None
-    if first.text in INERT.get(tool, ()):
-        return 1
-    return 2 if len(words) > 1 and _pair(tool, first.text, words[1]) else None
-
-
-def publish_word(
-    tool: str, w: shell_cmd.Word, *, argument: bool = False, loose: bool = False
-) -> bool:
-    """Return whether word w of a PUBLISHERS command may publish.
-
-    It may be its verb, a push flag or output (`--push=true`, `-o type=registry`), a
-    gradle task that abbreviates `publish…` (`pTML`), or a computed word that may be the
-    verb (`npm $V`). A computed word with a path or an `=` outside its expansions is a
-    value (`-v $PWD:/app`, `-e K=$V`), and so is an argument, one after the command's
-    inert subcommand (_argued: `cargo test $1`); a false match only asks. Loose (read
-    from text the reader cannot follow), a computed word with a path or `=` may be the
-    verb too.
+    It does as its verb, a push flag or output (`--push=true`, `-o type=registry`), or
+    a gradle task that may abbreviate `publish…` (`pTML`). A computed word the line's
+    own assignments do not fill (`npm $V`) is no verb: an action resting on it alone is
+    not visibly outward, so the line runs.
     """
     t = w.text
     if t in PUBLISHERS[tool] or t.startswith("--push"):
@@ -387,10 +305,9 @@ def publish_word(
         return True
     # gradle runs a task by any camel or kebab abbreviation (`pTML`, `PTML`, `p-t-m-l`):
     # a task word that opens with p may be one
-    if tool in ("gradle", "gradlew") and re.match(r"(?i)p", t.rpartition(":")[2]):
-        return True
-    bare = re.sub(r"\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`", "", t)
-    return not (w.static or argument or (not loose and re.search(r"[/=]", bare)))
+    return tool in ("gradle", "gradlew") and bool(
+        re.match(r"(?i)p", t.rpartition(":")[2])
+    )
 
 
 def _api_call(rest: Sequence[str]) -> tuple[str | None, list[str]]:
@@ -409,16 +326,15 @@ def _api_call(rest: Sequence[str]) -> tuple[str | None, list[str]]:
 def _gh_api(rest: Sequence[str], verb: Sequence[str]) -> bool:
     """Return whether a `gh api` or `glab api` call writes.
 
-    A method other than GET or HEAD writes (`-X FOO` and a computed one too), else a
-    field (which makes it a POST), but a graphql query only when it is a mutation or
-    read from a file.
+    A method other than GET or HEAD writes (`-X FOO`), else a field (which makes it a
+    POST), but a graphql query only when it is a mutation or read from a file. A
+    computed method (`-X $M`) or query (`query="$Q"`) shows no write: the call runs.
     """
     method, fields = _api_call(rest)
     if method:
-        return method not in ("GET", "HEAD")
+        return not re.search(r"[$`]", method) and method not in ("GET", "HEAD")
     if verb[1:2] == ["graphql"]:
-        # a computed query (`query="$Q"`) may be a mutation too
-        return any(re.search(r"\bmutation\b|=@|^--input|[$`]", f) for f in fields)
+        return any(re.search(r"\bmutation\b|=@|^--input", f) for f in fields)
     return bool(fields)
 
 
@@ -486,12 +402,14 @@ def _forge_writes(tool: str, rest: Sequence[str], *, loose: bool = False) -> boo
     from text the reader could not follow (loose) are in no known order: a
     subcommand-shaped word anywhere after the noun that is not one of its reads may be
     the verb. Only a built-in noun (one of FORGE_READS) reads with a help flag or
-    `browse -n`: an alias or extension may run anything it is given.
+    `browse -n`: an alias or extension may run anything it is given. A computed noun
+    or verb the line does not fill (`gh $X`, `gh pr $V`) shows no action: it runs.
     """
     verb = _positional(rest)
     if "--delete-branch" in rest:
         return True
-    if not verb:
+    computed = any(re.search(r"[$`]", w) for w in verb[:2])
+    if not verb or (computed and verb[0] != "api"):
         return False
     if verb[0] == "api":
         return _gh_api(rest, verb)
@@ -607,7 +525,8 @@ def _http_parts(
 ) -> tuple[bool, bool, list[tuple[str, bool]]]:
     """Return an HTTP client's words read by its options (HTTP_OPTIONS[tool]).
 
-    Whether they send a write (a body, or a method other than GET or HEAD), whether
+    Whether they send a write (a body, or a static method other than GET or HEAD: a
+    computed one shows none), whether
     the request may go past the hosts they name (a proxy, a name resolved elsewhere, a
     file of options or URLs, a redirect it may follow, an option the table does not
     know), and each word that may name a host, with whether it is static. Option
@@ -639,7 +558,7 @@ def _http_parts(
             value, static = ("", True) if last else (words[i].text, words[i].static)
             i += 1
         if role == "method":
-            write |= not static or value.upper() not in ("GET", "HEAD")
+            write |= static and value.upper() not in ("GET", "HEAD")
         elif role == "url":
             targets.append((value, static))
         elif role == "redirects":
@@ -683,13 +602,15 @@ def _http_writes(cmd: shell_cmd.Cmd) -> bool:
         ):
             return False
         write |= method is not None and (
-            not method[1] or method[0].upper() not in ("GET", "HEAD")
+            method[1] and method[0].upper() not in ("GET", "HEAD")
         )
         urls, items = pos[:1], pos[1:]
         for text, static in items:
             unescaped = re.sub(r"\\.", "_", text, flags=re.DOTALL)
+            if not static:  # a separator its expansions compute shows no body
+                unescaped = re.sub(r"\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`", "", unescaped)
             sep = re.search(r":=@?|==|=@?|@|:", unescaped)
-            write |= not static or (sep is not None and sep[0] not in ("==", ":"))
+            write |= sep is not None and sep[0] not in ("==", ":")
     far |= _proxied(cmd)
     return write and (far or not urls or not all(map(_loopback, urls)))
 
@@ -711,9 +632,10 @@ def outward_kind(cmd: shell_cmd.Cmd) -> str | None:
 
     O1 a forge action, O2 a publish (a release tool's every run), O3 a remote ref
     deleted, O4 an HTTP write past loopback; None when it acts on nothing hosted. Its
-    program is read by name (program_name: `gh.exe` is `gh`).
-    Loose, a publisher's words have no inert subcommand: every computed word may be
-    the verb. A computed body (Body) is no class here: line_state reads it as unknown.
+    program is read by name (program_name: `gh.exe` is `gh`). An action that rests on
+    a computed word alone, one the line's own assignments do not fill, is no class:
+    the line runs. A computed body (Body) is no class here: line_state reads it as
+    unknown.
     """
     # the first word alone: argv reads every word, and a line may hold a thousand parts
     name = program_name(cmd.words[0].text) if cmd.words else ""
@@ -722,19 +644,7 @@ def outward_kind(cmd: shell_cmd.Cmd) -> str | None:
         named.loose = cmd.loose
         cmd = named
     if cmd.name in PUBLISHERS:
-        rest = cmd.words[1:]
-        start = None if cmd.loose else _argued(cmd.name, rest)
-        # a launcher option's value before the program it runs (`docker run --name $N`)
-        values = frozenset[int]() if cmd.loose else launch_words(cmd)[1]
-        published = any(
-            publish_word(
-                cmd.name,
-                w,
-                argument=(start is not None and i >= start) or i + 1 in values,
-                loose=cmd.loose,
-            )
-            for i, w in enumerate(rest)
-        )
+        published = any(publish_word(cmd.name, w) for w in cmd.words[1:])
         return "O2" if published else None
     if cmd.name in FORGE_READS:
         writes = _forge_writes(cmd.name, cmd.argv[1:], loose=cmd.loose)
@@ -828,10 +738,16 @@ class Held(NamedTuple):
 def _held(command: str, cwd: str | None) -> tuple[Held, str] | None:
     """Return the line's Held and the held part's own words, None when it is local.
 
-    The first part the reader cannot read (or a computed body, K3), else the first
-    outward action: unknown beats outward, as an ask can only name what was read.
+    The first outward action, else the first part the reader cannot read (or a
+    computed body, K3): the hook holds only an outward part, so an unreadable part
+    beside it, or in it (`npm publish $X`), must not hide it. A name the line's own
+    assignment fills is read as its value (`R=gh; $R pr merge 1`).
     """
     reading = read_line(command, cwd)
+    for c in reading.cmds:
+        if not isinstance(c, Body) and (kind := outward_kind(c)):
+            found = " ".join(c.argv)
+            return Held("outward", kind, _excerpt(found, command), ""), found
     if reading.unknown:
         u = reading.unknown[0]
         reason = REASONS[f"{u.kind}-deep" if u.deep else u.kind]
@@ -839,10 +755,6 @@ def _held(command: str, cwd: str | None) -> tuple[Held, str] | None:
     if body := next((c for c in reading.cmds if isinstance(c, Body)), None):
         found = " ".join(body.argv)
         return Held("unknown", "K3", _excerpt(found, command), REASONS["K3"]), found
-    for c in reading.cmds:
-        if kind := outward_kind(c):
-            found = " ".join(c.argv)
-            return Held("outward", kind, _excerpt(found, command), ""), found
     return None
 
 

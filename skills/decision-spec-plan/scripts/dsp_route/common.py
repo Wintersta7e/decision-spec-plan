@@ -511,9 +511,9 @@ def checked(check: Callable[[*Ts], T], *args: *Ts) -> T | None:
 def failed_closed(check: Callable[[*Ts], T], *args: *Ts) -> tuple[T | None, str | None]:
     """Return `check(*args)` and None, or None and the type of what it raised.
 
-    For a check whose failure must not pass the call (the outward check): checked's
-    None read as "nothing outward" and let a command the reader raised on through. A
-    check stopped at the deadline (GitDeadlineError) returns `timed_out()` instead.
+    For a check whose failure must not pass the call (a review post, a gate log write):
+    checked's None would read as "nothing to hold". A check stopped at the deadline
+    (GitDeadlineError) returns `timed_out()` instead.
     """
     try:
         return check(*args), None

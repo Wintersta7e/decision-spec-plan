@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import types
@@ -53,18 +54,6 @@ def leadbash(session: str, command: str) -> str:
         session,
         f'"tool_name":"Bash","tool_input":{{"command":"{command}"}}',
     )
-
-
-# The lead's refusal of a line the reader fails on, and of a computed body (its part a
-# regex, then ` in ` and the line).
-UNPARSED = (
-    r"deny:runs what this check cannot read \(a command line it fails to parse\), so "
-    r"it may act on the hosted repository or a registry: it is refused, not asked"
-)
-COMPUTED = (
-    r"deny:`{}` in `[^`]*` runs what this check cannot read \(a computed command name "
-    r"or body\), so it may act"
-)
 
 
 class OutwardActions(support.Route):
@@ -189,12 +178,13 @@ class OutwardActions(support.Route):
                 "npm run build; npm pack; docker build -t x .; cargo build", "node"
             ),
         )
-        # the verb past valued options, a computed verb, a --push flag, text eval runs
+        # the verb past valued options, a --push flag, text eval runs; a computed verb
+        # the line's assignments do not fill shows no publish: it runs
         _ = self.hook(
             "ask:npm --registry r --tag beta --otp 1 publish",
             leadbash("s1", "npm --registry r --tag beta --otp 1 publish"),
         )
-        _ = self.hook("ask:npm \\$V", leadbash("s1", "V=publish; npm $V"))
+        _ = self.hook("silent", leadbash("s1", "V=publish; npm $V"))
         _ = self.hook(
             "ask:docker buildx build --push",
             leadbash("s1", "docker buildx build --push -t reg/app ."),
@@ -205,9 +195,9 @@ class OutwardActions(support.Route):
             "silent",
             leadbash("s1", "docker run -v $PWD:/app -e K=$K img npm test"),
         )
-        # a push flag's value or a registry output, an `=` inside the expansion, a
-        # gradle task abbreviated, and a publisher's name as a gh option's value in
-        # text the reader fails on
+        # a push flag's value or a registry output, a gradle task abbreviated, and a
+        # publisher's name as a gh option's value in text the reader fails on; a
+        # default inside the expansion is no static verb
         _ = self.hook(
             "ask:--push=true", leadbash("s1", "docker buildx build --push=true .")
         )
@@ -215,7 +205,7 @@ class OutwardActions(support.Route):
             "ask:type=registry",
             leadbash("s1", "docker buildx build -o type=registry,name=r/a ."),
         )
-        _ = self.hook("ask:npm", leadbash("s1", "npm ${V:=publish}"))
+        _ = self.hook("silent", leadbash("s1", "npm ${V:=publish}"))
         _ = self.hook("ask:gradlew pTML", self.gradle("./gradlew pTML"))
         _ = self.hook("ask:gradlew :app:PTML", self.gradle("./gradlew :app:PTML"))
         _ = self.hook(
@@ -232,15 +222,11 @@ class OutwardActions(support.Route):
                 "node",
             ),
         )
-        # a container's computed command may be any program: refused, never asked
-        _ = self.hook(
-            r"deny:`docker exec c \$ACTION` runs what this check cannot read "
-            r"\(a computed command name",
-            leadbash("s1", "docker exec c $ACTION"),
-        )
-        # a line the reader fails on is refused: restated, its action is asked
+        # a container's computed command is unreadable, not visibly outward: it runs
+        _ = self.hook("silent", leadbash("s1", "docker exec c $ACTION"))
+        # ...and so does a line the reader fails on
         deep = "$(" * 1500 + "gh -R npm pr merge 5" + ")" * 1500
-        _ = self.hook(UNPARSED, leadbash("s1", deep))
+        _ = self.hook("silent", leadbash("s1", deep))
 
     def _read_as_bash(self) -> None:
         """The command read as bash reads it, and a script file it runs read too."""
@@ -262,11 +248,11 @@ class OutwardActions(support.Route):
         )
         _ = self.hook("silent", leadbash("s1", "echo 'gh pr close 5'"))
         # a body filled by one assignment, or static text fed to a shell, is read; a
-        # line the reader fails on is refused
+        # line the reader fails on runs
         _ = self.hook("ask:eval", leadbash("s1", "X='gh pr close 5'; eval $X"))
         _ = self.hook("ask:bash", leadbash("s1", "echo 'gh pr close 5' | bash"))
         deep = "$(" * 1500 + "gh pr close 5" + ")" * 1500
-        _ = self.hook(UNPARSED, leadbash("s1", deep))
+        _ = self.hook("silent", leadbash("s1", deep))
         # ...and only then: a command that names gh or push for anything else passes
         # (a stub gh, a JS .push(, a plain push held 5 agents' local work on 2026-10-31)
         # (a `gh` subcommand off the read-only list is asked: `gh cache delete` writes)
@@ -281,14 +267,13 @@ class OutwardActions(support.Route):
             "silent",
             leadbash("s1", "echo ls | bash; gh pr view 5; git log --grep merge"),
         )
-        # ...but a computed `eval` or `-c` body may be any command: it is refused
+        # ...and a computed `eval` or `-c` body runs, but does not hide an outward
+        # action beside it
         _ = self.hook(
-            COMPUTED.format(r"bash \$X"),
+            "ask:gh cache delete 5",
             leadbash("s1", "X=$(ls); bash -c $X; gh cache delete 5"),
         )
-        _ = self.hook(
-            COMPUTED.format(r"eval \$X"), leadbash("s1", "eval $X; gh pr view 5")
-        )
+        _ = self.hook("silent", leadbash("s1", "eval $X; gh pr view 5"))
         # a script file the command runs is read: an outward action in it asks
         _ = self.write(t / "scripts/merge.sh", "gh pr merge 7 --squash\n")
         _ = self.hook(
@@ -374,7 +359,6 @@ FORGE_O1 = (
     "glab issue create",
     "glab mr note 5 -m x",
     "gh pr view 5 --delete-branch",
-    "gh pr $V 5",
     "gh pr create --title --help",
     "gh api -X POST repos/o/r/pulls",
     "gh api -X FOO x",
@@ -385,6 +369,11 @@ FORGE_O1 = (
 )
 # ...and each of these reads only
 FORGE_LOCAL = (
+    # a computed noun, verb or method the line does not fill shows no action
+    "gh $X",
+    "gh pr $V 5",
+    "gh api -X $M repos/o/r/pulls",
+    'gh api graphql -f query="$Q"',
     *(f"gh run {v} 5" for v in ("watch", "view", "list", "download")),
     *(f"gh pr {v} 5" for v in ("view", "list", "diff", "checks", "status", "checkout")),
     *(f"gh issue {v} 5" for v in ("view", "list", "status")),
@@ -488,9 +477,9 @@ HTTP_WRITES = (
     "curl -o out.json -d x http://localhost@api.example.invalid/x",
     "curl -d x -x http://proxy.example.invalid http://localhost/",
     "curl -K req.cfg http://localhost/",
-    "curl -X $M https://api.example.invalid/x",
     "wget --method=PUT https://api.example.invalid/x",
     "http api.example.invalid/x a=b",
+    "http api.example.invalid/x name=$N",
     "http -f api.example.invalid/x a=b",
     "https PUT api.example.invalid/x",
     "httpie POST api.example.invalid/x",
@@ -510,6 +499,10 @@ HTTP_LOCAL = (
     "http api.example.invalid/x q==1 Accept:text/plain",
     "http POST :8080/x a=b",
     "xh GET https://api.example.invalid/x",
+    # a computed method or item the line does not fill shows no write
+    "curl -X $M https://api.example.invalid/x",
+    "http $M api.example.invalid/x",
+    "http api.example.invalid/x $ITEM",
 )
 
 
@@ -808,33 +801,36 @@ ARGUMENTS = (
     "docker compose logs $S",
     # a shell's static `-c` body is read as bash reads it
     "bash -c 'cargo test'",
+    # a computed word the line's assignments do not fill is no verb after any
+    # subcommand: an action resting on it alone is not visibly outward, so it runs
+    "cargo $X",
+    "npm $V",
+    "gradle build $T",
+    "mvn clean $GOAL",
+    "yarn npm $V",
+    "dotnet nuget $V",
+    "docker image $V",
+    "docker build $F .",
+    "pnpm --filter x $V",
+    "cargo +nightly $X",
+    "docker plugin $X",
+    "helm chart $X",
+    "cargo run $X",
+    "uv run npm $V",
+    "uv run uv $X",
+    "docker --context x inspect $C",
 )
-# ...and still outward: a computed subcommand, the verb itself, a tool whose every word
-# may be a task or goal, and a computed word after any subcommand off the inert list —
-# one that runs another (`npm run $X`), opens a publish (`yarn npm $V`, `docker build
-# --push`) or none the list knows — or after a word that may be an option's value or
-# a toolchain
+# ...and still held: the verb itself, and a computed word the reader cannot read past —
+# a subcommand that runs another (`npm run $X`, `npm exec $X`), an option it does not
+# know, a tool that runs a computed command
 STILL_OUTWARD = (
-    ("cargo $X", "O2"),
-    ("npm $V", "O2"),
     ("cargo publish", "O2"),
     ("npm publish $1", "O2"),
     ("docker push $IMG", "O2"),
-    ("gradle build $T", "O2"),
-    ("mvn clean $GOAL", "O2"),
-    ("yarn npm $V", "O2"),
-    ("dotnet nuget $V", "O2"),
-    ("docker image $V", "O2"),
-    ("docker build $F .", "O2"),
-    ("pnpm --filter x $V", "O2"),
-    ("cargo +nightly $X", "O2"),
     ("npm run $X", "K1"),
     ("npm exec $X", "K3"),
     ("pnpm exec $X", "K3"),
     ("yarn workspace w $V", "K4"),
-    ("docker plugin $X", "O2"),
-    ("helm chart $X", "O2"),
-    ("cargo run $X", "O2"),
     # ...and past the two-word inert forms: an option before the script or tool, a
     # tool that runs a computed command, a compose subcommand that runs one
     ("npm run --silent $X", "K1"),
@@ -844,18 +840,16 @@ STILL_OUTWARD = (
     ("uv run /bin/sh $X", "K1"),
     ("uv run npx $X", "K3"),
     ("uv run timeout 5 $X", "K3"),
-    ("uv run npm $V", "O2"),
     ("docker compose exec c $X", "K3"),
     ("docker compose run $X", "K3"),
     ("docker run img $X", "K3"),
     ("podman exec c $X", "K3"),
-    ("docker --context x inspect $C", "O2"),
     # yarn and bun run any installed bin, not only a package script
     ("yarn run build $X", "K1"),
     ("bun run dev $X", "K1"),
 )
-# Spec §1.6.2: every real publish and each command whose computed word may still be
-# one, held past the inert forms above; `docker exec`'s later words are a command (R8)
+# Spec §1.6.2: every real publish and each command whose computed word the reader
+# cannot read past; `docker exec`'s later words are a command (R8)
 STILL_HELD = (
     ("cargo publish", "O2"),
     ("npm publish", "O2"),
@@ -866,9 +860,8 @@ STILL_HELD = (
     ("docker build --push -t reg/app .", "O2"),
     ("docker $V", "K3"),
     ("docker exec c $ACTION", "K3"),
-    # a publisher or host tool run through a run form: its computed word may be the
-    # verb; under uv only a listed tool is inert, and yarn or bun run any bin
-    ("uv run uv $X", "O2"),
+    # a publisher or host tool run through a run form whose script the reader cannot
+    # open; under uv only a listed tool is inert, and yarn or bun run any bin
     ("npm run npm $V", "K1"),
     ("uv run git $X", "K3"),
     ("pnpm run gh $X", "K1"),
@@ -876,8 +869,8 @@ STILL_HELD = (
     ("uv run doas $X", "K3"),
     ("yarn run uv $X", "K1"),
     ("bun run npm $V", "K1"),
-    # a computed verb in text the reader cannot follow: read as literal text, it
-    # passed as no publish
+    # a computed verb beside text the reader cannot follow: the unreadable part is
+    # what the line is read by, and it runs
     ("eval $Z; npm $V", "K3"),
     ("git $Y; npm $V", "K3"),
     # a uv tool given by path may be any program, and `coverage run` runs any script
@@ -894,7 +887,7 @@ STILL_HELD = (
     ('sudo bash -c "$C"', "K3"),
     ('xargs -I{} sh -c "$C"', "K3"),
     ("sudo bash -c 'npm publish'", "O2"),
-    # in text the reader cannot follow, every computed word may be the verb
+    # beside text the reader cannot follow, the line is read by that part
     ("eval $Z; npm test $1", "K3"),
     ("eval $Z; docker run -v $PWD:/a -e K=$K img", "K3"),
     ("git $Y; cargo test $V", "K3"),
@@ -917,10 +910,10 @@ SCRIPT_HELD = (
 
 
 class ComputedArguments(unittest.TestCase):
-    """A publisher's computed word: an argument after its subcommand, else a verb."""
+    """A publisher's computed word the line does not fill is never its verb."""
 
     def test_computed_arguments(self) -> None:
-        """Each argument form acts on nothing; each still-outward form is outward."""
+        """Each computed-word form acts on nothing; each still-held form is held."""
         from dsp_route.outward import outward_in  # the hook imports it lazily (TID253)
 
         with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
@@ -977,7 +970,7 @@ FAIL_CLOSED_PASS = ("sudo -E make test", "echo eval", 'bash -c "cargo test"')
 
 
 class FailsClosed(unittest.TestCase):
-    """A body the reader cannot reach, and a reader or check that raises, are held."""
+    """Unreadable bodies and a raising reader are unknown; a raising check passes."""
 
     def test_bodies_anywhere(self) -> None:
         """A shell's `-c` body is read wherever it is; data still passes."""
@@ -1021,14 +1014,14 @@ class FailsClosed(unittest.TestCase):
                         assert held is not None
                         assert (held.state, held.kind) == ("unknown", "K8")
 
-    def test_raising_check_holds(self) -> None:
-        """An outward check that raises asks the lead and denies an agent."""
+    def test_raising_check_passes(self) -> None:
+        """An outward check that raises passes the call, for the lead and an agent."""
         from dsp_route import hook, outward, switch  # imported lazily (TID253)
 
         with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
             registry = pathlib.Path(d)
             _ = (registry / "s1.json").write_text("{}")
-            for extra, want in (({}, "ask"), ({"agent_id": "a1"}, "deny")):
+            for extra in ({}, {"agent_id": "a1"}):
                 event = {
                     "session_id": "s1",
                     "hook_event_name": "PreToolUse",
@@ -1041,12 +1034,15 @@ class FailsClosed(unittest.TestCase):
                     self.subTest(extra),
                     mock.patch.dict(os.environ, {switch.NAME: "0"}),
                     mock.patch.object(hook, "REGISTRY", registry),
-                    mock.patch.object(outward, "outward", side_effect=KeyError("x")),
+                    mock.patch.object(
+                        outward, "outward", side_effect=KeyError("x")
+                    ) as check,
                     mock.patch("sys.stdin", io.StringIO(json.dumps(event))),
                     contextlib.redirect_stdout(out),
                 ):
                     _ = hook.hook()
-                assert support.hook_matches(f"{want}:KeyError", out.getvalue()), out
+                assert check.called
+                assert support.hook_matches("silent", out.getvalue()), out.getvalue()
 
 
 # Each part the check cannot read, by class: (class, command, the fixture directory
@@ -1077,25 +1073,23 @@ UNKNOWN_ROWS = (
     ),
     ("K8", "$(" * 1500 + "ls" + ")" * 1500, "", "$(" * 60),
 )
-# The texts the lead and a route agent are refused with, as the check's design states
-# them.
-UNKNOWN_LEAD_TEXT = (
-    "`{part}` runs what this check cannot read ({reason}), so it may act on the hosted "
-    "repository or a registry: it is refused, not asked. Restate it with every command "
-    "it runs in the text — the script's own lines, or the file written in one call and "
-    "run in the next — and the ask then names the real action; one you cannot restate, "
-    "the user runs with `! <command>` (F81)."
-)
-UNKNOWN_AGENT_TEXT = (
-    "`{part}` runs what this check cannot read ({reason}), and a route agent runs only "
-    "what the check can read. Restate it with every command it runs in the text — the "
-    "script's own lines, or the file written in one call and run in the next; one you "
-    "cannot restate, name in your return and the lead takes it to the user (F81)."
+# Lines with an unreadable part beside a visibly outward one, and the outward part the
+# hold quotes: the unreadable part does not hide it.
+BESIDE_OUTWARD = (
+    ('eval "$X"; gh pr merge 1', "gh pr merge 1"),
+    ("bash missing.sh; gh release create v1", "gh release create v1"),
+    # a name the line's own static assignment fills is read as its value: held
+    ("R=gh; $R pr merge 1", "gh pr merge 1"),
+    ('C=gh; "$C" release create v1', "gh release create v1"),
+    ("export P=npm; $P publish", "npm publish"),
+    ('export P=npm; eval "$Z"; $P publish', "npm publish"),
+    # a static push flag in a part that is itself unreadable (a computed program)
+    ("docker run img $X --push", "docker run img $X --push"),
 )
 
 
-class UnknownDenies(support.Route):
-    """A part the check cannot read refuses the lead and a route agent alike."""
+class UnknownPasses(support.Route):
+    """A part the check cannot read runs, for the lead and a route agent alike."""
 
     @override
     @classmethod
@@ -1104,56 +1098,73 @@ class UnknownDenies(support.Route):
         super().setUpClass()
         _ = cls.write(cls.T / "tasks/Makefile", "test:\n\tcargo test\n")
 
-    def reason(self, command: str, fixture: str, agent: str = "") -> str:
-        """The permission decision and reason of the hook on a Bash command."""
+    def bash(self, command: str, fixture: str = "", agent: str = "") -> str:
+        """A Bash event of command, from the fixture directory under T if given."""
         event = tool("Bash", command, agent)
         if fixture:
             event = event[:-1] + f',"cwd":{json.dumps(str(self.T / fixture))}}}'
-        data = typing.cast(
-            "dict[str, dict[str, str]]", json.loads(self.hook_out(event).out)
-        )
-        out = data["hookSpecificOutput"]
-        return f"{out['permissionDecision']}:{out['permissionDecisionReason']}"
+        return event
 
-    def test_unknown_denies(self) -> None:
-        """Each class's row is denied with its part and reason (AC-P13-3-2, -3)."""
-        from dsp_route.outward import REASONS  # the hook imports it lazily (TID253)
+    def test_unknown_passes(self) -> None:
+        """Each class's row is read as unknown, and the hook passes it (AC-P13-3-2)."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
 
         for kind, command, fixture, part in UNKNOWN_ROWS:
-            for agent, text in (
-                ("", UNKNOWN_LEAD_TEXT),
-                ("aexec-x-1", UNKNOWN_AGENT_TEXT),
-            ):
-                want = text.format(part=part, reason=REASONS[kind])
-                self.ok(
-                    f"{kind} {agent or 'lead'}",
-                    self.reason(command, fixture, agent)
-                    == f"deny:route_state.py (hook): {want}",
-                    self.reason(command, fixture, agent)[:600],
-                )
+            held = line_state(command, str(self.T / fixture) if fixture else None)
+            self.ok(
+                f"{kind} read",
+                held is not None
+                and (held.state, held.kind, held.part) == ("unknown", kind, part),
+                held,
+            )
+            # an agent's line the reader fails on is refused by the marker check, which
+            # cannot tell that it leaves the marker alone
+            for agent in ("", "aexec-x-1") if kind != "K8" else ("",):
+                _ = self.hook("silent", self.bash(command, fixture, agent))
 
-    def test_text_bounds(self) -> None:
-        """The texts are the design's, within its bounds (AC-P13-3-4)."""
-        from dsp_route import hook  # the hook imports it lazily (TID253)
-        from dsp_route.outward import REASONS, line_state
+    def test_beside_outward(self) -> None:
+        """An unreadable part does not hide an outward one: lead asked, agent denied."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
 
-        assert hook.UNKNOWN_LEAD == UNKNOWN_LEAD_TEXT
-        assert hook.UNKNOWN_AGENT == UNKNOWN_AGENT_TEXT
-        fixed = [
-            len(t.replace("{part}", "").replace("{reason}", ""))
-            for t in (hook.UNKNOWN_LEAD, hook.UNKNOWN_AGENT)
-        ]
-        assert fixed == [353, 306]
+        for command, act in BESIDE_OUTWARD:
+            held = line_state(command)
+            self.ok(
+                f"read {command}", held is not None and held.state == "outward", held
+            )
+            _ = self.hook(f"ask:{re.escape(act)}", self.bash(command))
+            _ = self.hook(f"deny:{re.escape(act)}", self.bash(command, "", "aexec-x-1"))
+
+    def test_unreadable_match(self) -> None:
+        """A part whose computed word alone may make it outward is unknown: it runs."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        for command in (
+            "npm run $X",
+            "uv run $T",
+            "docker exec c sh -c $C",
+            "docker exec c $ACTION",
+            "yarn workspace w $V",
+            # a command substitution stays computed: it runs (an accepted gap)
+            "X=$(echo gh); $X pr merge 5",
+            # a word filled in a launcher's argument stays computed there
+            'G=gh; eval "$Z"; docker exec c $G pr merge 1',
+        ):
+            held = line_state(command)
+            self.ok(
+                f"read {command}", held is not None and held.state == "unknown", held
+            )
+            for agent in ("", "aexec-x-1"):
+                _ = self.hook("silent", self.bash(command, "", agent))
+
+    def test_excerpt_bounds(self) -> None:
+        """A long line's held part quotes its first 120 characters (AC-P13-3-4)."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
         line = "ls; eval $X " + "a" * 288
         held = line_state(line)
         assert len(line) == 300  # noqa: PLR2004 - the design's line
         assert held is not None
         assert held.part.endswith(f"` in `{line[:120]}")
-        reason = max(REASONS.values(), key=len)
-        lead = hook.UNKNOWN_LEAD.format(part=held.part, reason=reason)
-        agent = hook.UNKNOWN_AGENT.format(part=held.part, reason=reason)
-        assert len(lead) <= 645  # noqa: PLR2004 - the design's bound
-        assert len(agent) <= 598  # noqa: PLR2004 - the design's bound
 
 
 # Runner lines and their class, read through the one runner grammar beside a `pub.sh`
@@ -1182,8 +1193,9 @@ RUNNER_ROWS = (
     ("watch --int=2 'npm publish'", "O2"),
     ("watch -x npm publish", "O2"),
     ("watch 'bash missing.sh'", "K1"),
-    # its script runs again after the publish it runs, which may rewrite it
-    ("watch -n1 'bash pub.sh'", "K6"),
+    # its script runs again after the publish it runs, which may rewrite it (K6): the
+    # publish it reads is held first
+    ("watch -n1 'bash pub.sh'", "O2"),
     ('watch "$C"', "K3"),
     ("watch --frobnicate ls", "K4"),
     ("watch -n1 git status", None),
@@ -1717,11 +1729,8 @@ class WrittenThenRun(support.Route):
         return event[:-1] + f',"cwd":{json.dumps(str(self.T / "restated"))}}}'
 
     def test_restatement(self) -> None:
-        """The written script refused; restated as a file, it is read (AC-P13-3-5)."""
-        _ = self.hook(
-            "deny:a script this command writes before it runs it",
-            self.bash("printf '%s\\n' \"$X\" > p.sh && bash p.sh"),
-        )
+        """The written script runs; restated as a file, it is read (AC-P13-3-5)."""
+        _ = self.hook("silent", self.bash("printf '%s\\n' \"$X\" > p.sh && bash p.sh"))
         _ = self.write(self.T / "restated/p.sh", "gh release create v1\n")
         _ = self.hook("ask:gh release create v1", self.bash("bash p.sh"))
         _ = self.write(self.T / "restated/p.sh", "cargo test\n")
@@ -1967,8 +1976,9 @@ FILE_ROWS = (
     ("git grep -f -- -O'gh pr merge 1' x", "O1"),
     ("git pull -S --upload-pack='gh pr merge 1' .", "O1"),
     ("git pull -j --upload-pack='gh pr merge 1' .", "O1"),
-    ("git pull -Sx --upload-pack='gh pr merge 1' .", "K4"),
-    ("git fetch --frobnicate --upload-pack='gh pr merge 1' .", "K4"),
+    # an option the reader does not know (K4) does not hide the program it read
+    ("git pull -Sx --upload-pack='gh pr merge 1' .", "O1"),
+    ("git fetch --frobnicate --upload-pack='gh pr merge 1' .", "O1"),
     ("git grep -O needle", None),
     ("git grep -O 'gh pr merge 1' x", None),
     ("git grep --open-files-in-pager 'gh pr merge 1' x", None),
@@ -2147,8 +2157,8 @@ TASK_ROWS = (
     ("make inc", "O2"),
     ("make objs", None),
     # a computed prerequisite may name any target: all are read, `cargo test` writing
-    # before sub's Makefile is read
-    ("make unset", "K6"),
+    # before sub's Makefile is read (K6), the publish read in one held first
+    ("make unset", "O2"),
     ("make -C none test", "K1"),
     ("make -f nosuch.mk test", "K1"),
     ("make -C inc t", "K1"),
@@ -2165,7 +2175,7 @@ TASK_ROWS = (
     ("npm run lint", None),
     ("npm run nosuch", "K5"),
     ('npm run "$S"', "K5"),
-    ("npm run tool -- $V", "O2"),
+    ("npm run tool -- $V", None),
     ("npm --prefix none run lint", "K1"),
     ("npm --frobnicate run lint", "K4"),
     ("npm --workspace w run lint", "K4"),
@@ -2369,7 +2379,8 @@ class UnseenChanges(unittest.TestCase):
                     ("C='echo hi'; . ./env.sh; bash -c \"$C\"", "K3"),
                     ("G=ls; source ./env.sh; $G pr merge 5", "K3"),
                     ("C='npm publish'; bash -c \"$C\"", "O2"),
-                    ("source ./env.sh; C='npm publish'; bash -c \"$C\"", "K4"),
+                    # the source is K4, the publish after it read: held first
+                    ("source ./env.sh; C='npm publish'; bash -c \"$C\"", "O2"),
                 ),
             )
 
@@ -2402,13 +2413,16 @@ class UnseenChanges(unittest.TestCase):
 
 
 class LineState(unittest.TestCase):
-    """A line is unknown if a part is, else outward if a part is, else local."""
+    """A line is outward if a part visibly is, else unknown if a part is, else local."""
 
     def test_line_state(self) -> None:
-        """Unknown beats outward; local parts only are no state (AC-P13-3-1)."""
+        """Outward beats unknown; local parts only are no state (AC-P13-3-1)."""
         from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
 
         held = line_state('npm publish; eval "$X"')
+        assert held is not None
+        assert (held.state, held.kind) == ("outward", "O2")
+        held = line_state('cargo build; eval "$X"')
         assert held is not None
         assert (held.state, held.kind) == ("unknown", "K3")
         held = line_state("cargo build && npm publish")

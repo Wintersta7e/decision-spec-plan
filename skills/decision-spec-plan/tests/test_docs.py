@@ -180,8 +180,8 @@ REPLACED = (
     (
         PLUGIN / "references/gates.md",
         (
-            "a check whose pass would let a push, an outward action or a find-only "
-            "agent's write through holds instead"
+            "a check whose pass would let a push or a find-only agent's write "
+            "through holds instead"
         ),
     ),
     (
@@ -919,24 +919,27 @@ class PluginFiles(support.Sandbox):
         self.ok("the F106 row cites `tasks.md`", "`tasks.md`" in row, row)
 
     def test_outward_and_fit_texts(self) -> None:
-        """AC-P13-3-20 (the --help leg): the outward texts name the unknown deny."""
+        """AC-P13-3-20 (the --help leg): the outward texts say an unknown runs."""
         helped = flat(self.py("route_state.py", "--help").out)
         said = [
             s
             for s in re.split(r"(?<=\.) ", helped)
-            if "refuses one it cannot read" in s
+            if "lets a command it cannot read run" in s
         ]
         self.ok(
-            "route_state.py --help names references/gates.md for the unknown deny",
+            "route_state.py --help names references/gates.md for the unknown pass",
             any("references/gates.md" in s for s in said),
             said,
         )
+        self.ok("--help refuses no unknown", "refuses one it cannot read" not in helped)
         execution = flat(
             (PLUGIN / "references/execution.md").read_text(encoding="utf-8")
         )
         self.ok(
-            "execution.md: refuses one it cannot read until you restate it",
-            "refuses one it cannot read until you restate it" in execution,
+            "execution.md: a command it cannot read runs",
+            "a command it cannot read runs, and a push stays the pre-push hook's"
+            in execution
+            and "refuses one it cannot read" not in execution,
         )
         self.ok(
             "execution.md lists no gh release verbs",

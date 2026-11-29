@@ -303,8 +303,8 @@ option named. A push's ask also names what its gate left out: each `skip:` rulin
 branch ruled `ungated` (its CI has not run), a head that passes as an identical-patch rebase (that
 tree was never gated: a change on the new base can still break it), a rebased head whose review
 must run again, and a standing `verdict-unrouted` flag. While a route is active the hook asks the user before each outward action it
-recognises, refuses one it cannot read until you restate it, and refuses both to every route agent
-(`gates.md`). **Why:** a lead closed nine dependency-update PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer
+recognises and refuses it to every route agent; a command it cannot read runs, and a push stays the
+pre-push hook's (`gates.md`). **Why:** a lead closed nine dependency-update PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer
 (`failure-modes` F81).
 
 **CI**, after you push (an outward action — yours and the user's): one background blocking watch

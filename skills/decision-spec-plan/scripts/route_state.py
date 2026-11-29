@@ -105,8 +105,8 @@ changed after the agent last read it (F59). In a session with no active route it
 `dsp-deep` or `dsp-mechanical` dispatch until the route is activated (F79). On a route
 activated with `--rung S` it refuses the lead's dispatch of an agent whose name or
 description says harvest: at S the lead harvests itself (F87). While a route is active
-it asks the user before the lead's outward actions, refuses one it cannot read to the
-lead and agents alike, and refuses outward actions inside a route agent
+it asks the user before the lead's outward actions, lets a command it cannot read run
+for the lead and agents alike, and refuses outward actions inside a route agent
 (`references/gates.md`, F81). It refuses a hand-written gate log (`lanes/*gate*.log`)
 to the lead and its agents alike: Write or Edit on one, `sed -i` on one,
 `echo`/`printf`/heredoc text or a literal `exit=<n>` redirected into one (F97). A check
