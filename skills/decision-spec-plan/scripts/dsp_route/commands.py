@@ -1481,9 +1481,19 @@ def _computed(
 def _resolve(
     c: shell_cmd.Cmd, env: dict[str, str], read: _Text
 ) -> shell_cmd.Cmd | list[shell_cmd.Cmd] | None:
-    """Return c with its computed name read (_computed); a bare assignment sets env."""
+    """Return c with its computed name read (_computed); a bare assignment sets env.
+
+    So does an `export` of a static `NAME=value` (`export P=npm; $P publish`).
+    """
     if not c.words:
         env |= {n: x for n, v in c.assigns if (x := v.expand(env)) is not None}
+        return c
+    if c.name == "export":
+        for w in c.words[1:]:
+            if w.static and (
+                m := re.fullmatch(r"([A-Za-z_]\w*)=(.*)", w.text, re.DOTALL)
+            ):
+                env[m[1]] = m[2]
         return c
     if c.words[0].static:
         return c

@@ -37,11 +37,6 @@ def leadcmd(command: str) -> str:
 
 
 DENY = "deny:a gate log holds only what the gate printed"
-# The outward check's refusal of a computed command name or body, to the lead.
-UNKNOWN_K3 = (
-    r"deny:runs what this check cannot read \(a computed command name or body\), so it "
-    r"may act on the hosted repository or a registry: it is refused, not asked"
-)
 
 
 class GateLogWrites(support.Route):
@@ -192,10 +187,8 @@ class GateLogWrites(support.Route):
         # code that writes a handoff whose text quotes a gate log and its claims (live,
         # 50 times); the summarizer is a file the outward check can read
         _ = self.write(self.T / "tools/summarize.py", "print(open(0).read())\n")
-        _ = self.hook(
-            "deny:a script it cannot open now",
-            leadbash("s1", sub("python3 tools/summarize.py {GL}")),
-        )
+        # (one it cannot open, from another directory, runs unread)
+        _ = self.hook("silent", leadbash("s1", sub("python3 tools/summarize.py {GL}")))
         for c in (
             r"printf 'exit=%s\\n' $? >> {GL}",
             "python3 {T}/tools/summarize.py {GL}",
@@ -207,11 +200,8 @@ class GateLogWrites(support.Route):
             ),
         ):
             _ = self.hook("silent", self.in_t(leadbash("s1", sub(c))))
-        # a make target where no Makefile is may run anything: refused (K1)
-        _ = self.hook(
-            r"deny:`make gate` in .*\(a script it cannot open now\)",
-            leadbash("s1", sub("make gate 2>&1 | tee {GL}")),
-        )
+        # a make target where no Makefile is cannot be read (K1): it runs
+        _ = self.hook("silent", leadbash("s1", sub("make gate 2>&1 | tee {GL}")))
         # a function the command names `ex` that reads two logs (live)
         _ = self.hook(
             "silent",
@@ -245,9 +235,9 @@ class GateLogWrites(support.Route):
             "tail -3 {GL}; rg exit= {GL}; sed -n 1p {GL}",
         ):
             _ = self.hook("silent", self.in_t(leadbash("s1", sub(c))))
-        # ...but a gate script the check cannot open may run anything: refused (K1)
+        # ...and so does a gate script the check cannot open (K1)
         _ = self.hook(
-            r"deny:`tools/full-gate.sh /tmp/s` in .*\(a script it cannot open now\)",
+            "silent",
             leadbash("s1", sub(r"tools/full-gate.sh /tmp/s > {P}/lanes/d-gate.log")),
         )
         # a claim spelled into another file in the same command, or a perl flag with an
@@ -337,7 +327,7 @@ class GateLogWrites(support.Route):
         ):
             _ = self.hook("silent", leadcmd(c))
         # ...and the same with a computed command name no assignment fills: it may name
-        # any program, so it is refused (K3)
+        # any program, but it is no visible outward action, so it runs (K3)
         for c in (
             '$PY -m pytest -q && git commit -qm "docs: gh release create needs a tag"',
             (
@@ -346,7 +336,7 @@ class GateLogWrites(support.Route):
                 "fix(release): stop gh pr merge before checks\nEOF"
             ),
         ):
-            _ = self.hook(UNKNOWN_K3, leadcmd(c))
+            _ = self.hook("silent", leadcmd(c))
         _ = self.hook("ask:gh pr merge", leadcmd("G=gh; $G pr merge 5"))
         # the value is split into words as bash splits it: a name holding the
         # subcommand, or none at all
@@ -361,18 +351,15 @@ class GateLogWrites(support.Route):
             "IFS=x; G=ghxprxmerge; $G 5",
         ):
             _ = self.hook("ask:gh pr merge", leadcmd(c))
-        # ...but a name set more than once, in a loop or from a command's output may
-        # name any program: refused (K3); a computed graphql query may be a mutation
+        # ...but a name set more than once, in a loop or from a command's output is not
+        # read (K3), so it runs; a computed graphql query shows no mutation, so it runs
         for c in (
             "X=$(echo gh); $X pr merge 5",
             "if true; then G=gh; else G=echo; fi; $G pr merge 5",
             "for G in gh; do $G pr merge 5; done",
+            'gh api graphql -f query="$Q"',
         ):
-            _ = self.hook(UNKNOWN_K3, leadcmd(c))
-        _ = self.hook(
-            "ask:acts on the hosted repository",
-            leadcmd('gh api graphql -f query="$Q"'),
-        )
+            _ = self.hook("silent", leadcmd(c))
         # a write helper's file argument is read whole, nested calls and all; PHP's
         # fopen and an os.open with write flags are opens too
         for c in (

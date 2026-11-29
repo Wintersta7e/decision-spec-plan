@@ -428,7 +428,6 @@ class OneDeadline(support.Route):
 
 # Each check `hook.py` runs through `failed_closed(`: a deadline holds the call.
 SAFETY: dict[str, str] = {
-    "outward": "an outward action it could not read goes out unasked",
     "review_post": "a review comment posts with its document unchecked (F104)",
     "review_hold": "a review comment posts with its document unchecked (F104)",
     "unrecorded_review": "a review posts with no document behind it (F104)",
@@ -437,6 +436,7 @@ SAFETY: dict[str, str] = {
 }
 # Each check it runs through `checked(`: a deadline passes the call, as any failure.
 DISCIPLINE: dict[str, str] = {
+    "outward": "it holds only what it read as outward; a push is the pre-push hook's",
     "agent_pre": "its hunt- branch refuses inside hunter_pre; exec- is discipline",
     "dead_recipient": "a message to an ended agent is only named",
     "stale_seat": "a resumed review seat costs tokens, never publishes",
@@ -567,7 +567,7 @@ class HookDeadline(support.Route):
             self.ok(f"{name} runs through {want}", helper == want, helper)
 
     def test_safety_in_process(self) -> None:
-        """A check raising the deadline: outward asks or denies, F97 and hunt deny."""
+        """A check raising the deadline: outward passes, F97 and hunt deny."""
         from dsp_route import agent, gate_log, outward  # imported lazily (TID253)
 
         late = common.GitDeadlineError("git x: stopped at the deadline")
@@ -579,10 +579,11 @@ class HookDeadline(support.Route):
             transcript_path=str(self.T / f"agent-{HUNTER}.jsonl"),
         )
         rows = [
+            # the outward check holds only what it read: a check cut short passes
             ("outward, lead", lead_event("PreToolUse", "gh pr merge 5"), outward,
-             "outward", f"ask:{td3}"),
+             "outward", "silent"),
             ("outward, agent", lead_event("PreToolUse", "gh pr merge 5", agent_id="a1"),
-             outward, "outward", f"deny:{td3}"),
+             outward, "outward", "silent"),
             ("gate_log_edit", lead_event("PreToolUse", "ls"), gate_log, "gate_log_edit",
              (rf"deny:this call may write a gate log, and its check did not finish "
               rf"\({td3}\)(.|\n)*F97")),

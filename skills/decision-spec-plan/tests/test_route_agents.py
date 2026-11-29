@@ -375,13 +375,10 @@ class HuntAgent(Route):
         for command in writes:
             _ = self.hook("deny:find-only", self.call("h1", bash, {"command": command}))
         # config git reads from an include or the environment, or a computed alias, may
-        # make it run what the outward check cannot read: refused before this check
-        unread = (
-            r"deny:runs what this check cannot read \((a runner option it does not "
-            r"know|a computed command name or body)\), and a route agent"
-        )
+        # make it run what the outward check cannot read: that check lets it run, and
+        # this one refuses it
         for command in (*CONFIG_INDIRECTION, "git --config-env alias.sv=X sv"):
-            _ = self.hook(unread, self.call("h1", bash, {"command": command}))
+            _ = self.hook("deny:find-only", self.call("h1", bash, {"command": command}))
         for command in (
             "git config --get user.name",
             "git config --list",

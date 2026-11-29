@@ -83,24 +83,6 @@ def unrouted(event: Mapping[str, object], entry_path: pathlib.Path) -> bool:
     return not (marker and pathlib.Path(str(marker)).exists())
 
 
-# The refusal of a part the outward check cannot read (outward.REASONS says why), to the
-# lead and to a route agent: restated, the line is read afresh, and its ask names the
-# real action (F81).
-UNKNOWN_LEAD = (
-    "`{part}` runs what this check cannot read ({reason}), so it may act on the hosted "
-    "repository or a registry: it is refused, not asked. Restate it with every command "
-    "it runs in the text — the script's own lines, or the file written in one call and "
-    "run in the next — and the ask then names the real action; one you cannot restate, "
-    "the user runs with `! <command>` (F81)."
-)
-UNKNOWN_AGENT = (
-    "`{part}` runs what this check cannot read ({reason}), and a route agent runs only "
-    "what the check can read. Restate it with every command it runs in the text — the "
-    "script's own lines, or the file written in one call and run in the next; one you "
-    "cannot restate, name in your return and the lead takes it to the user (F81)."
-)
-
-
 def _outward(event: Mapping[str, object], act: str) -> int:
     """Refuse an agent's outward action; ask the user about the lead's (F81)."""
     if event.get("agent_id"):
@@ -171,32 +153,16 @@ def _lead_dispatch(
 def _outward_hold(event: Mapping[str, object], entry: RegistryEntry) -> int | None:
     """Return the deny or ask of an outward action, else None (F81).
 
-    A part the check cannot read is refused to the lead and a route agent alike: asked,
-    a computed body was waved through unseen. A check that raised has read nothing, so
-    the call may be outward: it is held as an outward match is (an agent denied, the
-    lead asked), where checked's None passed it.
+    Only a part the check reads as outward is held. A part it cannot read runs, and a
+    check that raised passes the call: refusing or asking on every unreadable local
+    command stopped ordinary work, and a push is still held by the pre-push hook.
     """
     from .outward import outward
 
-    held, error = failed_closed(outward, event, entry)
-    if error and event.get("agent_id"):
-        return deny(
-            f"the outward-action check failed on this command ({error}), so it may act "
-            "on the hosted repository or a registry, and a route agent never runs one: "
-            "name it in your return and the lead asks the user (F81)."
-        )
-    if error:
-        return deny(
-            f"the outward-action check failed on this command ({error}), so it may act "
-            "on the hosted repository or a registry: the user approves it here (F81).",
-            "ask",
-        )
-    if held is None:
+    held = checked(outward, event, entry)
+    if held is None or held.state != "outward":
         return None
-    if held.state == "outward":
-        return _outward(event, held.part)
-    text = UNKNOWN_AGENT if event.get("agent_id") else UNKNOWN_LEAD
-    return deny(text.format(part=held.part, reason=held.reason))
+    return _outward(event, held.part)
 
 
 def _review(event: Mapping[str, object], entry: RegistryEntry) -> int | None:

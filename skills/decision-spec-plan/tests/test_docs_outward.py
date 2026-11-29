@@ -46,7 +46,7 @@ LIMITS = (
     "program file",
 )
 THROWS = (
-    "an outward check that throws refuses an agent's command and asks the lead (F81)"
+    "outward check that throws passes the call, as an unreadable command does (F81)"
 )
 
 
