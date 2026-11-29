@@ -1054,6 +1054,50 @@ class RunnerForms(support.Route):
         ):
             _ = self.guard(0, repo, cmd)
 
+    def test_pack_pushes(self) -> None:
+        """send-pack and http-push push where git's pre-push hook never runs: held.
+
+        git runs that hook only from `git push`; lead and agent alike, under `-C` or a
+        repository's alias, and their program for the remote end held as push's is. An
+        alias the command defines is held as any such alias is.
+        """
+        repo = self.R
+        _ = self.git("-C", repo, "config", "alias.sp", "send-pack")
+        _ = self.git("-C", repo, "config", "alias.hp", "!git http-push")
+        for cmd in (
+            "git send-pack origin main",
+            "git send-pack --receive-pack='touch x; git-receive-pack' . main",
+            "git send-pack --exec=x . main",
+            "git http-push https://h/r.git main",
+            "git -C . send-pack origin main",
+            "git sp origin main",
+        ):
+            for agent in (None, "aexec-x-1"):
+                r = self.guard(HELD, repo, cmd, agent)
+                hook = "pre-push hook does not see" in r.out
+                self.ok(f"{cmd}: names the hook", hook, r.out)
+        for cmd in (
+            "git hp https://h/r.git main",
+            "git -c alias.sp=send-pack sp origin main",
+            "git -c alias.hp='!git http-push https://h/r.git main' hp",
+            # run through another command, as a push is
+            "xargs git send-pack . main",
+            "find . -maxdepth 0 -exec git send-pack . main ;",
+            "parallel git send-pack . ::: main",
+            "watch git send-pack . main",
+            "xargs git -C . send-pack . main",
+        ):
+            for agent in (None, "aexec-x-1"):
+                _ = self.guard(HELD, repo, cmd, agent)
+        for cmd in (
+            "git log --grep=send-pack",
+            "git fetch-pack --exec=git-upload-pack .",
+            "xargs git log --grep=send-pack",
+            "xargs git fetch-pack --exec=git-upload-pack .",
+            "xargs rg send-pack",
+        ):
+            _ = self.guard(0, repo, cmd)
+
 
 class FedUnproven(support.Route):
     """A shell's stdin not shown to be a file is held unread, as before it was read."""

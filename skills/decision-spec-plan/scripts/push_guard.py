@@ -82,11 +82,12 @@ body, a command name or git subcommand the command computes (or whose value bash
 split or drop), a shell alias (`!…`), an alias after a git option other than `-C` or in
 a command that sets GIT_*, HOME or XDG_CONFIG_HOME or names `config` (it may define the
 alias first), stdin or a computed string fed to a shell when the command has `push` as
-a word or a line running git with push after it, and a script that cannot be read now
-(computed, missing). A runner's words, each also as a command line, and a file fed to
-it are read as the command is; a file fed to a shell (`bash < f`, `cat f | bash`) and
-an alias the command defines are read. A `cd` to a fresh `mktemp` directory leaves the
-push in no route's repository.
+a word or a line running git with push after it, a script that cannot be read now
+(computed, missing), and `git send-pack` or `git http-push`, which push where git's
+pre-push hook never runs. A runner's words, each also as a command line, and a file
+fed to it are read as the command is; a file fed to a shell (`bash < f`, `cat f |
+bash`) and an alias the command defines are read. A `cd` to a fresh `mktemp` directory
+leaves the push in no route's repository.
 
 Where git runs no shim (a project's hooks directory, `system`-scope hooks, an install
 the user declined) the reader is the only check: it holds the forms above, but a push a
@@ -1146,13 +1147,14 @@ def unalias(
 def may_push(cmd: Cmd, repo: str | None, *, config_env: bool) -> bool:
     """Return whether cmd, a git command run through another (`sudo git …`), may push.
 
-    A subcommand that is push, computed, or an alias the guard cannot read.
+    A subcommand that is push or another that pushes (PACK_PUSHES), computed, or an
+    alias the guard cannot read.
     """
     g = git_args(cmd)
     if not g:
         return False
     sub, _, form = unalias(repo, g[1], [], g[0], config_env=config_env)
-    return sub in ("push", None) or bool(form)
+    return sub in ("push", None) or sub in PACK_PUSHES or bool(form)
 
 
 def runner_name(argv: Sequence[str]) -> str | None:
@@ -1397,6 +1399,9 @@ def _unhooking_name(name: str) -> bool:
 GLOB = re.compile(r"[*?]|\[.*\]|\{[^}]*(?:,|\.\.)")
 # git push's options naming the program git runs for the remote, before any hook
 PUSH_PROGRAMS = ("--receive-pack", "--exec")
+# git's other subcommands that push: git runs the pre-push hook only from push, so none
+# of their pushes is checked; each is held
+PACK_PUSHES = frozenset({"send-pack", "http-push"})
 
 
 def lone_push(command: str, found: Sequence[Event]) -> bool:
@@ -1946,6 +1951,9 @@ class _Walk:
                     dash_c=any(o == "-C" for o, _ in opts),
                 )
             )
+        elif sub in PACK_PUSHES:
+            form = f"`git {sub}`, a push git's pre-push hook does not see"
+            self.pushes.append(Push(dir=repo, form=form))
         elif program := git_runner(sub, texts):
             ws = [literal(t) for t in ["git", *texts]]
             # each submodule is its own repository, with a local config of its own

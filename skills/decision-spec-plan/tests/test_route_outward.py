@@ -1905,6 +1905,8 @@ FILE_ROWS = (
     ("git ls-remote --exec='gh pr merge 1' .", "O1"),
     ("git archive --remote=. --exec='gh pr merge 1' HEAD", "O1"),
     ("git archive --remote=. --exec 'gh pr merge 1' HEAD", "O1"),
+    ("git send-pack --receive-pack='gh pr merge 1' . main", "O1"),
+    ("git send-pack --exec 'gh pr merge 1' . main", "O1"),
     ("git fetch --upload-pack='bash ./missing.sh' .", "K1"),
     ('git fetch --upload-pack="$X" .', "K4"),
     ("git fetch --upload-pack='git-upload-pack' .", None),
