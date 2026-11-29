@@ -849,9 +849,11 @@ class _Text(NamedTuple):
     the static text written, or None when the reader cannot say; shared by every
     script the reading reads, so a script's write reaches the commands after it;
     writes, what else it may write (_Writes); fills, each name a static assignment of
-    the command sets: how many do, and each value one gives it (_assign). With tri, a
-    part the reader cannot read is named as its class (read_line), and a script or name
-    it cannot open is no longer word-read.
+    the command sets: how many do, and each value one gives it (_assign); unfilled,
+    each name the line also sets to a value the reader cannot name (_unnamed, a
+    `source`); attrs, the declared attribute a later assignment of a name follows
+    (_attrs). With tri, a part the reader cannot read is named as its class
+    (read_line), and a script or name it cannot open is no longer word-read.
     """
 
     command: str
@@ -859,6 +861,8 @@ class _Text(NamedTuple):
     written: dict[str, str | None]
     writes: _Writes
     fills: dict[str, tuple[int, list[tuple[str, ...]]]]
+    unfilled: set[str]
+    attrs: dict[str, frozenset[str]]
     tri: bool = False
 
 
@@ -896,9 +900,10 @@ def _read(command: str) -> list[shell_cmd.Event] | None:
 def _writes(command: str) -> dict[str, str | None]:
     """Return each file name the command may write: the text it writes, or None.
 
-    A `>` or `>|` of stdout from a static `echo` or `printf`, or from a lone `cat` fed
-    a heredoc or here-string that does not expand, writes that text (each such write
-    in command order); any other redirect, and any word of a command that may write a
+    A `>`, `>|` or `>>` of stdout from a static `echo` or `printf`, or from a lone `cat`
+    fed a heredoc or here-string that does not expand, writes that text (each such
+    write in command order; an append's after the file's own, APPENDED); any other
+    redirect, and any word of a command that may write a
     file it names (`cp`, `curl -o`, `sed -i`, `dd of=`, a program the reader does not
     know), writes text the reader cannot say. A quoted string is read only where a
     shell runs it (_bodies): a commit message naming `check.sh` writes nothing.
@@ -938,9 +943,16 @@ def _redirected(s: shell_cmd.Simple) -> list[tuple[str, str | None]]:
             writes or (op == ">&" and not re.fullmatch(r"\d+-?|-", target.text))
         ):
             continue
-        text = printed if op in (">", ">|") and op.fd in (None, "1") else None
+        text = printed if op in (">", ">|", ">>") and op.fd in (None, "1") else None
+        if text is not None and op == ">>":
+            text = APPENDED + text
         out.append((_basename(target.text), text))
     return out
+
+
+# Where an append's text (`>>`) lands: after the file's own text, which _written puts
+# in its place; a NUL a static text prints only adds the file's text to the reading.
+APPENDED = "\0"
 
 
 def _targets(
@@ -1479,7 +1491,11 @@ def _resolve(
     """Return c with its computed name read (_computed), and record what it assigns.
 
     A bare assignment sets env, and so does a static `NAME=value` or array word of a
-    declaration (`export P=npm; $P publish`, DECLARES) and a `for` list (_assign).
+    declaration (`export P=npm; $P publish`, DECLARES) and a `for` list (_assign). A
+    bare name a declaration gives (`export V`, `readonly V`) keeps its value; one with
+    an option the reader does not follow (DECLARE_SETS, a computed one) or a computed
+    value leaves it unread (_unnamed). The case options of `declare`, `typeset` and
+    `local` add readings: the name's later values are cased beside them (_attrs).
     """
     if not c.words:
         if c.listed:
@@ -1489,18 +1505,75 @@ def _resolve(
                 _assign(read, env, [a])
         return c
     if c.name in DECLARES:
+        attributed = c.name in ATTRIBUTED
+        sets = frozenset[str]() if attributed else DECLARE_SETS
+        changes = any(
+            not w.static or (w.text[:1] in "-+" and bool(set(w.text[1:]) & sets))
+            for w in c.words[1:]
+            if "=" not in w.text
+        )
+        on = _attrs(c) if attributed else frozenset[str]()
         for w in c.words[1:]:
             name, eq, value = w.text.partition("=")
-            if not (eq and re.fullmatch(r"[A-Za-z_]\w*", name)):
+            if not re.fullmatch(r"[A-Za-z_]\w*", name):
                 continue
-            if w.static or w.array is not None:
+            if on:
+                read.attrs[name] = read.attrs.get(name, frozenset()) | on
+            if eq and not changes and (w.static or w.array is not None):
                 _assign(
                     read, env, [(name, shell_cmd.literal(value) if w.static else w)]
                 )
-            else:  # a computed value: the name may hold anything
-                _ = env.pop(name, None)
+            elif eq or changes or on & COMPUTES:  # the name may hold anything
+                _unnamed(read, env, name)
+            else:
+                _mention(read, name)
         return c
     return c if c.words[0].static else _computed(c, read.command, tri=read.tri)
+
+
+# The declaration options: integer, lower or upper case, a reference to another name,
+# an associative array. Those of `declare`, `typeset` and `local` add readings
+# (_attrs); `export`'s and `readonly`'s leave the value unread (export's `-n`
+# unexports).
+DECLARE_SETS = frozenset("ilunA")
+# The declarations whose options the reader follows (_attrs), the case ones (CASES),
+# and those after which a name may hold a value unread: integer, reference,
+# associative.
+ATTRIBUTED = frozenset({"declare", "typeset", "local"})
+CASES = frozenset("lu")
+COMPUTES = frozenset("inA")
+
+
+def _attrs(c: shell_cmd.Cmd) -> frozenset[str]:
+    """Return the attributes (DECLARE_SETS) a declaration's options turn on.
+
+    Each only adds readings, the raw value always kept: the reader does not follow
+    where a declaration holds, so a `+l` or `+u` removes none. Given `-l` and `-u`
+    together, bash cases neither.
+    """
+    on: set[str] = set()
+    for w in c.words[1:]:
+        if w.static and w.text[:1] == "-" and "=" not in w.text:
+            on.update(set(w.text[1:]) & DECLARE_SETS)
+    return frozenset(on - CASES if on >= CASES else on)
+
+
+def _mention(read: _Text, name: str) -> None:
+    """Count a word that names name and keeps its value (`export V`, _Text.fills)."""
+    count, seen = read.fills.get(name, (0, []))
+    read.fills[name] = (count + 1, seen)
+
+
+def _unnamed(read: _Text, env: dict[str, str], name: str) -> None:
+    """Count an assignment of name to a value the reader cannot name, unset in env.
+
+    It adds no value and removes none: the line's static values of name are still
+    each one it may take (`V=publish; [ -f x ] && V=$(cat y); npm $V`), and so is the
+    value unread (_Text.unfilled).
+    """
+    _mention(read, name)
+    read.unfilled.add(name)
+    _ = env.pop(name, None)
 
 
 def _assign(
@@ -1513,12 +1586,18 @@ def _assign(
     """Record one assignment of a name (_Text.fills): each value it may give it.
 
     A `for` list (listed) gives each of its words, an array its elements; the last
-    value is env's, as bash's own after it. A value the reader cannot name, or a list
-    or array word bash would split or glob, records none and leaves the name unset in
-    env.
+    value is env's, as bash's own after it. A value the reader cannot name, a list
+    word bash would split or glob, or an array with such an element gives none, the
+    others still theirs, and the name may hold a value unread (_Text.unfilled); a
+    last one unnamed leaves the name unset in env. An attribute declared on the line
+    (_attrs) only adds readings, for the reader does not follow where it holds: a
+    case each value cased beside it (_cased), integer, a reference or associative
+    the value unread.
     """
     name = assigns[0][0]
+    attrs = read.attrs.get(name, frozenset())
     values: list[tuple[str, ...]] = []
+    last: tuple[str, ...] | None = None
     for _, v in assigns:
         words = v.array if v.array is not None else [v]
         listing = v.array is not None or listed
@@ -1526,13 +1605,33 @@ def _assign(
             None if listing and (_globbed(w) or not w.static) else w.expand(env)
             for w in words
         ]
-        if any(x is None for x in got):
-            _ = env.pop(name, None)
-            return
-        values.append(tuple(x for x in got if x is not None))
+        known = tuple(x for x in got if x is not None)
+        last = known if len(known) == len(got) else None
+        if last is None or attrs & COMPUTES:
+            read.unfilled.add(name)
+        if last is not None:
+            values.append(last)
+            for flag, case in (("l", str.lower), ("u", str.upper)):
+                if (
+                    flag in attrs
+                    and (cased := tuple(_cased(x, case) for x in last)) != last
+                ):
+                    values.append(cased)
     count, seen = read.fills.get(name, (0, []))
     read.fills[name] = (count + 1, [*seen, *values])
-    env[name] = values[-1][0] if values[-1] else ""
+    if last is None:
+        _ = env.pop(name, None)
+    else:
+        env[name] = last[0] if last else ""
+
+
+def _cased(value: str, case: Callable[[str], str]) -> str:
+    """Return value as a name declared lower (`l`) or upper (`u`) case holds it.
+
+    Character by character, as bash maps them: a mapping longer than one character
+    (`İ` lowers to `i̇`, `ß` uppers to `SS`) gives its first.
+    """
+    return "".join(case(ch)[:1] for ch in value)
 
 
 def _globbed(w: shell_cmd.Word) -> bool:
@@ -1596,7 +1695,7 @@ def _choices(
         if kind == "exp" and (m is None or (m["i"] == "@" and len(w.parts) > 1)):
             return None
         if m is not None and (name := m["n"] or m["b"]) not in names:
-            if (taken := _taken(name, env, read)) is None:
+            if (taken := _taken(name, read)) is None:
                 return None
             names[name] = taken
         found.append((kind, s, m))
@@ -1612,7 +1711,10 @@ def _choices(
             return None
         if fields not in out:
             out.append(fields)
-    return [[shell_cmd.literal(f) for f in fields] for fields in out]
+    filled = [[shell_cmd.literal(f) for f in fields] for fields in out]
+    # a name the line also sets to a value it cannot name may hold that: w unfilled
+    unread = any(t != [None] and n in read.unfilled for n, t in names.items())
+    return [*filled, [w]] if unread else filled
 
 
 def _word_fields(
@@ -1650,18 +1752,18 @@ def _word_fields(
     return _fields(pieces, env, command)
 
 
-def _taken(
-    name: str, env: dict[str, str], read: _Text
-) -> list[tuple[str, ...] | None] | None:
+def _taken(name: str, read: _Text) -> list[tuple[str, ...] | None] | None:
     """Return each value the line's static assignments give name; [None], none set.
 
-    None when the line names it otherwise too (a `read`, `unset`, a computed value).
+    A computed assignment adds no value and removes none. None when the line names it
+    otherwise too (a `read`, `unset`), or when no static assignment gives it one
+    (`export V` alone, `V=$(cat x)`).
     """
     mentions = _mentions(name, read.command)
     if not mentions:
         return [None]
     count, values = read.fills.get(name, (0, []))
-    if count != mentions or name not in env:
+    if count != mentions or not values:
         return None
     return [*values]
 
@@ -1778,7 +1880,10 @@ def _rewritten(
     K6 when the text written is not in the command (_written): the old contents once
     passed a publish the new ones ran. A static text written is read, then the file's
     text now (text, None when it cannot be opened): the reader does not order a run
-    against its write, and a run before it runs the old contents.
+    against its write, and a run before it runs the old contents. Run by its path (who
+    names it first), each is read by its own `#!` line: pwsh's word by word
+    (_pwsh_run), a shell's or none as a shell's; an append's begins with the file's
+    (_written).
     """
     if script is None:
         return None
@@ -1790,7 +1895,21 @@ def _rewritten(
         return [], [Unknown("K6", part)]
     if read.depth >= SCRIPT_DEPTH:
         return [], [Unknown("K1", part, deep=True)]
-    return _nested(read, script, new + ("\n" + text if text else ""), here, part)
+    texts = [new, *([text] if text else [])]
+    words: list[shell_cmd.Cmd] = []
+    if isinstance(who, shell_cmd.Cmd) and who.words and who.words[0] is script:
+        disk = shell_cmd.read_script(script, here)
+        words = [c for t in (new, disk) if t and _pwsh_run(t) for c in _word_read(t)]
+        texts = [t for t in texts if not _pwsh_run(t)]
+    found_in = _nested(read, script, "\n".join(texts), here, part) if texts else None
+    inner, unknown = found_in if found_in is not None else ([], [])
+    return words + inner, unknown
+
+
+def _pwsh_run(text: str) -> bool:
+    """Return whether a file's `#!` line names pwsh: run by its path, pwsh reads it."""
+    name = _shebang_name(text) or ""
+    return name.lower().removesuffix(".exe") in ("pwsh", "powershell")
 
 
 def _written(
@@ -1818,7 +1937,10 @@ def _written(
     """
     name = _basename(script.text) if script.static else ""
     if name in read.written:
-        return True, read.written[name]
+        new = read.written[name]
+        if new is not None and APPENDED in new:
+            new = new.replace(APPENDED, shell_cmd.read_script(script, here) or "")
+        return True, new
     if not read.tri:
         return False, None
     path = _located(script.text, here) if script.static else None
@@ -2358,24 +2480,29 @@ def _file_read(
     if found:
         if new is None:
             return [], [Unknown("K6", part)]
-        text = new + "\n" + (shell_cmd.read_script(word, here) or "")
-        return _program_text(text, c, part)
+        disk = shell_cmd.read_script(word, here) or ""
+        heads = (new, disk) if at == 0 else ()
+        return _program_text(new + "\n" + disk, c, part, heads=heads)
     if _skill_script(word.text, here):
         return _gate(c, rest, read, here, env) if name == "gate.py" else ([], [])
     if (text := shell_cmd.read_script(word, here)) is None:
         return [], [Unknown("K1", part)]
-    return _program_text(text, c, part)
+    return _program_text(text, c, part, heads=(text,) if at == 0 else ())
 
 
 def _program_text(
-    text: str, c: shell_cmd.Cmd, part: str
+    text: str, c: shell_cmd.Cmd, part: str, *, heads: Sequence[str] = ()
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
     """Return what a program file's text runs: pwsh's word by word, as a shell's.
 
+    The interpreter is c's, or, when c runs the file itself, the `#!` one of heads
+    (the text written and the file's now, either naming pwsh): `./x.ps1` under
+    `#!/usr/bin/env pwsh` is read as `pwsh -File x.ps1`.
     Another language's text is never read as commands: a docstring, comment or help
     string that names one runs nothing. K7 when it may start a process (SPAWNS).
     """
-    if c.name.lower().removesuffix(".exe") in ("pwsh", "powershell"):
+    pwsh = c.name.lower().removesuffix(".exe") in ("pwsh", "powershell")
+    if any(map(_pwsh_run, heads)) if heads else pwsh:
         return _word_read(text), []
     return [], [Unknown("K7", part)] if SPAWNS.search(text) else []
 
@@ -2450,14 +2577,22 @@ def _injects_key(name: str) -> str | None:
 
 
 def _shebang_key(text: str) -> str | None:
-    """Return the INJECTS key of the interpreter a file's `#!` line names, or None.
+    """Return the INJECTS key of the interpreter a file's `#!` line names, or None."""
+    name = _shebang_name(text)
+    return _injects_key(name) if name else None
+
+
+def _shebang_name(text: str) -> str | None:
+    """Return the base name of the interpreter a file's `#!` line names, or None.
 
     `#!/usr/bin/env [-S] [NAME=v] perl -w` names perl, as `#!/usr/bin/perl -w` does.
     """
+    if not text.startswith("#!"):
+        return None
     words = text.partition("\n")[0][2:].split()
     if words and _basename(words[0]) == "env":
         words = [x for x in words[1:] if not x.startswith("-") and "=" not in x]
-    return _injects_key(_basename(words[0])) if words else None
+    return _basename(words[0]) if words else None
 
 
 def _injected(
@@ -4278,6 +4413,8 @@ def _walk(
                     dirs[-1] = None
                 if event.sourced:
                     # a sourced file may set any variable: none assigned before it fills
+                    # alone, each may hold a value the reader cannot name too
+                    read.unfilled.update(env, read.fills)
                     env.clear()
                     read.writes.blind.append(_part(event))
         finally:
@@ -4314,11 +4451,12 @@ def _lines(
     )
     try:
         for name, text in _writes(command).items():
-            old = written.get(name, "")
-            written[name] = None if text is None or old is None else old + "\n" + text
+            old = written.get(name)  # a first write's text starts the file's (APPENDED)
+            joined = None if old is None or text is None else old + "\n" + text
+            written[name] = text if name not in written else joined
         runs, writers = len(writes.runs), len(writes.writers)
         later, named = len(writes.later), len(writes.named)
-        read = _Text(command, depth, written, writes, {}, tri)
+        read = _Text(command, depth, written, writes, {}, set(), {}, tri)
         # the command's own `NAME=value` assignments (`G=gh; $G pr merge 5`)
         repeats = _repeats(command, found)
         cmds, unknown = _walk(found, read, cwd, {}, text=None if repeats else command)

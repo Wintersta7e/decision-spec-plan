@@ -34,9 +34,19 @@ Stated limits (references/gates.md), read as local; it reads files, never runs o
 - a verb, noun or method only a computed word gives, one the line's own assignments do
   not fill (`npm $V`, `gh $X`, `curl -X $M`, a command substitution, a `read`); a
   static one (bare, `export`, `declare`, `local`, `readonly`, `typeset`, an array, a
-  `for` list) is read as each value it may take;
+  `for` list) is read as each value it may take: every static value the line gives
+  it, a later `export V` or `readonly V` keeping them, a computed assignment or a
+  `source` adding none and removing none (`V=publish; V=$(cat x); npm $V` holds), and
+  a name the line also sets to a value it cannot name, or `source`s past, is read
+  unfilled too, held if any reading is outward
+  (`X=--version; X=$(cat y); gh $X pr merge 1` holds); an attribute of `declare`,
+  `local` or `typeset` only adds readings: `-l` or `-u` each later static value
+  cased, character by character, beside it (`declare -u V; V=publish; npm $V`
+  holds), `-i`, `-n` or `-A` the value unread; a name with no static value, and an
+  associative array's keyed element (`${M[k]}`), stay unread;
 - a process an interpreter's program file starts: its text is never read as commands
-  (a docstring or comment naming one runs), a pwsh script's alone;
+  (a docstring or comment naming one runs), a pwsh script's alone (`pwsh -File x.ps1`,
+  or `./x.ps1` by its `#!`);
 - a file written by a program other than those listed (`sed -i`, `base64 -d >`);
 - a container's or remote host's own files;
 - config a tool finds itself: a repo's or the user's git config, `~/.ssh/config`,

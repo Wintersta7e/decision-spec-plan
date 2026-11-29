@@ -438,6 +438,25 @@ class PairReview(support.Route):
             r.out,
         )
 
+    def master_target(self, c: str, m: str) -> None:
+        """No origin/HEAD or origin/main: origin/master is the target; neither, none.
+
+        Leaves origin/main at C, a new verdict w3m on C, its review off.
+        """
+        _ = self.verdict(f"reviewed={c} base={m} blocking=0", name="w3m")
+        _ = self.git("-C", self.R, "update-ref", "-d", "refs/remotes/origin/main")
+        before = self.MK(self.R).read_bytes()
+        self.refused("no origin/main or origin/master", self.off(), before)
+        _ = self.git("-C", self.R, "update-ref", "refs/remotes/origin/master", c)
+        r = self.off()
+        self.ok(
+            "a new verdict whose head is on origin/master: off without a quote",
+            r.code == 0 and "review off: its push is out" in r.out,
+            r.out,
+        )
+        _ = self.git("-C", self.R, "update-ref", "-d", "refs/remotes/origin/master")
+        _ = self.git("-C", self.R, "update-ref", "refs/remotes/origin/main", c)
+
     def test_review_off_is_verified(self) -> None:
         """AC-P13-4-16: `--review off` needs the asked review's push out, or a quote."""
         q = question("The review?", [("Turn the review off", "a"), ("Keep it", "b")])
@@ -467,6 +486,15 @@ class PairReview(support.Route):
         # rebase of it would reach main unreviewed
         _ = self.git("-C", self.R, "update-ref", f"refs/remotes/origin/c{k}", c)
         self.refused("a verdict on C, C on a lane branch only", self.off(), before)
+        # with origin's HEAD unrecorded, the branch the main worktree has checked out
+        # is no push target: on the lane, it named the lane's remote branch
+        _ = self.git("-C", self.R, "checkout", "-q", f"c{k}")
+        try:
+            self.refused(
+                "a verdict on C, the main worktree on C's lane", self.off(), before
+            )
+        finally:
+            _ = self.git("-C", self.R, "checkout", "-q", "main")
         _ = self.git("-C", self.R, "update-ref", "refs/remotes/origin/main", c)
         r = self.off()
         self.ok(
@@ -485,6 +513,8 @@ class PairReview(support.Route):
             r.out,
         )
         _ = self.activate_route("--review", "on")  # w2, w3 and w3g are prior
+        self.master_target(c, m)
+        _ = self.activate_route("--review", "on")  # w3m is prior too
         before = self.MK(self.R).read_bytes()
         self.refused("a verdict named in prior", self.off(), before)
         _ = self.verdict(f"reviewed={c} base={m} blocking=0", name="w4")

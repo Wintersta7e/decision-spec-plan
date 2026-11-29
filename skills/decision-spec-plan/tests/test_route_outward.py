@@ -1404,7 +1404,8 @@ WRITTEN_ROWS = (
     ('base64 -d <<< "$B" > p.sh; bash p.sh', "K6"),
     ("printf '%s' \"$X\" > p.sh; bash p.sh", "K6"),
     ("printf '%s\\n' \"$X\" > p.sh && bash p.sh", "K6"),
-    ("echo ls >> p.sh; bash p.sh", "K6"),
+    ("echo ls >> p.sh; bash p.sh", None),
+    ("echo 'gh pr merge 1' >> p.sh; bash p.sh", "O1"),
     ("echo ls 2> p.sh; bash p.sh", "K6"),
     ("bash -c \"echo 'npm publish' > p.sh\"; bash p.sh", "O2"),
     ("su -c 'cp a.sh p.sh'; bash p.sh", "K6"),
@@ -1868,10 +1869,50 @@ FILL_ROWS = (
     ('cmd=(gh pr merge 1); "${cmd[@]}"', "O1"),
     ('args=(pr merge 1); gh "${args[@]}"', "O1"),
     ("A=($(gh pr merge 1))", "O1"),
+    # a later bare declaration keeps the value; a computed assignment adds no value and
+    # removes none, so each static one may run
+    ("V=publish; [ -f x ] && V=$(cat y); npm $V", "O2"),
+    ("V=publish; if [ -f x ]; then V=$(cat y); fi; npm $V", "O2"),
+    ("V=publish; V=$(x); npm $V", "O2"),
+    ("for V in publish *.txt; do npm $V; done", "O2"),
+    ("V=$(cat y); npm $V", None),
+    ("V=publish; export V; npm $V", "O2"),
+    ("V=publish; readonly V; npm $V", "O2"),
+    ("V=publish; declare -x V; npm $V", "O2"),
+    ("V=$(cat x); V=publish; npm $V", "O2"),
+    ("export V=$(cat x); V=publish; npm $V", "O2"),
+    # and the value unread is a reading too: the word as it stands
+    ("X=--version; X=$(cat y); gh $X pr merge 1", "O1"),
+    ("X=--version; read X; gh $X pr merge 1", "O1"),
+    ("for X in --version *.txt; do gh $X pr merge 1; done", "O1"),
+    ("X=--version; gh $X pr merge 1", None),
+    # an attribute only adds readings: a declared case each value cased beside the raw
+    # one (char by char, as bash maps it), -i, -n or -A the value unread
+    ("declare -l V; V=PUBLISH; npm $V", "O2"),
+    ("declare -l V=PUBLISH; npm $V", "O2"),
+    ("f() { local -l V; V=PUBLISH; npm $V; }; f", "O2"),
+    ("declare -l V; V=PUBLİSH; npm $V", "O2"),
+    ("declare -u V; V=publish; npm $V", "O2"),
+    ("[ -n x ] && declare -u V; V=publish; npm $V", "O2"),
+    ("typeset -u V; V=publish; npm $V", "O2"),
+    ("declare -u V; declare +u V; V=publish; npm $V", "O2"),
+    ("declare -lu V; V=publish; npm $V", "O2"),
+    # a `+l` or `+u` removes no reading: the reader does not follow where it holds
+    ("declare -l V; [ -n x ] && declare +l V; V=PUBLISH; npm $V", "O2"),
+    ("declare -l V; declare -u V; V=PUBLISH; npm $V", "O2"),
+    ("declare -u V; V=view; npm $V", None),
+    ("declare -i V=publish; npm $V", "O2"),
+    ("declare -i V; V=publish; npm $V", "O2"),
+    ("declare -A V; V=publish; npm $V", "O2"),
+    ("X=--version; declare -i X; gh $X pr merge 1", "O1"),
+    ("declare -i X; X=--version; gh $X pr merge 1", "O1"),
+    ("declare -n X; X=--version; gh $X pr merge 1", "O1"),
+    ("declare -n V; V=publish; npm $V", "O2"),
+    ("declare -i V; V=view; npm $V", None),
+    ("V=publish; unset V; npm $V", None),
     ("V=; npm ${V:+publish}", None),
     ("npm ${V:+publish}", None),
     ("read V; npm $V", None),
-    ("V=publish; V=$(x); npm $V", None),
     ('for V in *.txt; do npm "$V"; done', None),
     ("A=(test x); npm ${A[1]}", None),
     ('args="pr view 1"; gh $args', None),
@@ -1892,6 +1933,28 @@ FILE_ROWS = (
     ('F=rel.py; python3 "$F"', "K7"),
     ('python3 "$F"', "K1"),
     ("./sheb", "K7"),
+    # a pwsh script run by its `#!` is read as `pwsh -File` reads it; another
+    # interpreter given it reads it as its own language
+    ("./psheb.ps1", "O2"),
+    ("python3 psheb.ps1", None),
+    # an append keeps the file's own text, its `#!` first: a pwsh script still, read
+    # with the static text joined where it lands (no newline ends pnoeol.ps1's)
+    ("./pclean.ps1", None),
+    ("printf 'gh pr merge 1\\n' >> pclean.ps1; ./pclean.ps1", "O1"),
+    ("printf 'h pr merge 1\\n' >> pnoeol.ps1; ./pnoeol.ps1", "O1"),
+    ("./pnoeol.ps1", None),
+    (
+        "printf \"Invoke-Expression 'gh pr merge 1'\\n\" >> pclean.ps1; ./pclean.ps1",
+        "O1",
+    ),
+    # a text written whole is run by its own `#!`, a shell's when it names none; the
+    # file's text now by its own (a run before the write runs it)
+    ("echo 'gh pr merge 1' > pclean.ps1; ./pclean.ps1", "O1"),
+    ("printf \"Invoke-Expression 'ls'\\n\" > psheb.ps1; ./psheb.ps1", "O2"),
+    (
+        "printf \"Invoke-Expression 'gh pr merge 1'\\n\" > pclean.ps1; ./pclean.ps1",
+        None,
+    ),
     ("python3 -m mod", "K7"),
     ("python3 -m pytest -q", None),
     ("PYTHONPATH=./ev python3 -m evmod", "K7"),
@@ -2163,6 +2226,12 @@ def file_tree(root: pathlib.Path) -> None:
     _ = (root / "pkg/mod.py").write_text("x = 1\n")
     _ = (root / "sheb").write_text("#!/usr/bin/env python3\n" + SPAWN)
     (root / "sheb").chmod(0o755)
+    _ = (root / "psheb.ps1").write_text("#!/usr/bin/env pwsh\nnpm publish\n")
+    (root / "psheb.ps1").chmod(0o755)
+    _ = (root / "pclean.ps1").write_text("#!/usr/bin/env pwsh\necho hi\n")
+    (root / "pclean.ps1").chmod(0o755)
+    _ = (root / "pnoeol.ps1").write_text("#!/usr/bin/env pwsh\ng")
+    (root / "pnoeol.ps1").chmod(0o755)
 
 
 def task_tree(root: pathlib.Path) -> None:
@@ -2431,8 +2500,8 @@ class MustPass(support.Route):
 class UnseenChanges(unittest.TestCase):
     """What a sourced file, a path's contents or a broken script may run is unknown."""
 
-    def held(self, d: str, rows: tuple[tuple[str, str], ...]) -> None:
-        """Each row's command, read in d, is held with its class."""
+    def held(self, d: str, rows: tuple[tuple[str, str | None], ...]) -> None:
+        """Each row's command, read in d, is held with its class, or is local."""
         from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
 
         for command, kind in rows:
@@ -2449,7 +2518,12 @@ class UnseenChanges(unittest.TestCase):
                 (
                     ("C='echo hi'; source ./env.sh; bash -c \"$C\"", "K3"),
                     ("C='echo hi'; . ./env.sh; bash -c \"$C\"", "K3"),
+                    # a filled word keeps the line's static values past it, as past a
+                    # computed assignment, and is read unfilled too: `$G pr merge 5`
+                    # names its program by a computed word (K3)
                     ("G=ls; source ./env.sh; $G pr merge 5", "K3"),
+                    ("X=--version; source ./env.sh; gh $X pr merge 1", "O1"),
+                    ("G=gh; source ./env.sh; $G pr merge 5", "O1"),
                     ("C='npm publish'; bash -c \"$C\"", "O2"),
                     # the source is K4, the publish after it read: held first
                     ("source ./env.sh; C='npm publish'; bash -c \"$C\"", "O2"),

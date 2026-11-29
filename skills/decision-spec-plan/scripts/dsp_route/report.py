@@ -27,6 +27,7 @@ from .common import (
     load_json,
     marker_path,
     parse_json,
+    run_time,
 )
 
 FRESH_S = 120
@@ -454,8 +455,8 @@ def lane_checkpoints(lanes: pathlib.Path, phase: str) -> list[pathlib.Path]:
     ]
 
 
-def _gate_log(log: pathlib.Path) -> GateLog:
-    """Return what push_guard.py reads of one gate log."""
+def _gate_log(log: pathlib.Path) -> tuple[float, GateLog]:
+    """Return when a gate log's run started (run_time), and what push_guard.py reads."""
     first, last, harness = "", None, None
     with log.open(errors="replace", newline="\n") as f:
         for n, ln in enumerate(f):
@@ -468,7 +469,7 @@ def _gate_log(log: pathlib.Path) -> GateLog:
     # gate.py writes more fields after dirty= (`wt=<lane>`, `tree=<tree>`)
     head = re.fullmatch(r"sha=([0-9a-f]{40}) dirty=(\d+)(?:\s.*)?\s*", first)
     sha, dirty = (head[1], head[2]) if head else ("", "")
-    return log, sha, dirty, last, harness
+    return run_time(log, first), (log, sha, dirty, last, harness)
 
 
 def gate_logs(lanes: pathlib.Path, phase: str) -> list[GateLog]:
@@ -476,16 +477,18 @@ def gate_logs(lanes: pathlib.Path, phase: str) -> list[GateLog]:
 
     Each as (log, the commit and dirty count of its first `sha=` line within 20 lines,
     its last `exit=` or None, the CI harness its first 20 lines name or None). A harness
-    log ran only that suite: no full gate.
+    log ran only that suite: no full gate. Oldest run first (run_time), as push_guard.py
+    orders them: of one commit's runs, the newest decides (_lane_gate).
     """
     # Line by line: a whole log read at once raised ENOMEM on a large one. Lines end at
     # `\n` only, as push_guard.py reads them: a progress bar's `\r` before `exit=` is no
     # line break.
-    return [
+    timed = [
         _gate_log(log)
         for log in sorted(lanes.glob("*-gate*.log"))
         if not ((m := re.match(r"p(\d+)-", log.name)) and m[1] != phase)
     ]
+    return [g for _, g in sorted(timed, key=lambda t: (t[0], t[1][0].name))]
 
 
 def _base_rows(text: str) -> list[tuple[str, str, str]]:
@@ -865,10 +868,16 @@ def _git_lane(lanes: _Lanes, lane_id: str, sha: str) -> GitLane:
     return fact
 
 
-def _mtime(path: pathlib.Path) -> float:
-    """Return a file's mtime, 0 when it is gone."""
+def _started(path: pathlib.Path) -> float:
+    """Return when a gate log's run started (run_time), 0 when it is gone."""
+    first = ""
     try:
-        return path.stat().st_mtime
+        with path.open(errors="replace", newline="\n") as f:
+            for _, ln in zip(range(GATE_HEAD), f, strict=False):
+                if ln.startswith("sha="):
+                    first = ln
+                    break
+        return run_time(path, first)
     except OSError:
         return 0.0
 
@@ -877,7 +886,8 @@ def superseded(repo: str, lanes: pathlib.Path, logs: list[GateLogFact]) -> list[
     """Return the red gate logs a green gate of the same harness replaced.
 
     Replaced: a clean green ran on a descendant of the red's commit, or on that commit
-    after the red was written. One `rev-list` per harness with a red, none without.
+    after the red's run started (run_time, as push_guard.py orders them). One
+    `rev-list` per harness with a red, none without.
     """
     reds = [x for x in logs if x["exit"] and x["sha"]]
     greens = [x for x in logs if x["exit"] == 0 and x["dirty"] == 0 and x["sha"]]
@@ -891,9 +901,10 @@ def superseded(repo: str, lanes: pathlib.Path, logs: list[GateLogFact]) -> list[
         rc, text = git(repo, "rev-list", "--ignore-missing", *parents, "--")
         below = set(text.split()) if rc == 0 else set[str]()
         for red in (x for x in reds if x["harness"] == harness):
-            when = _mtime(lanes / red["log"])
+            when = _started(lanes / red["log"])
             if red["sha"] in below or any(
-                g["sha"] == red["sha"] and _mtime(lanes / g["log"]) > when for g in mine
+                g["sha"] == red["sha"] and _started(lanes / g["log"]) > when
+                for g in mine
             ):
                 out.append(red["log"])
     return sorted(out)
@@ -1283,16 +1294,26 @@ def gate_state(log: GateLogFact) -> str:
     return "green" if log["exit"] == 0 else "red"
 
 
+def _deciding(logs: list[GateLogFact]) -> GateLogFact | None:
+    """Return the log that decides a commit's gate: its newest clean run, else its last.
+
+    logs oldest run first (gate_logs): push_guard.gated passes a push only when the
+    newest dirty=0 run passed, so an older pass beside a red rerun is no green.
+    """
+    return next(
+        (g for g in reversed(logs) if g["dirty"] == 0), logs[-1] if logs else None
+    )
+
+
 def _lane_gate(logs: list[GateLogFact]) -> str:
-    """Return an open lane's gate from the full-gate logs at its commit, in order."""
-    if any(g["dirty"] == 0 and g["exit"] == 0 for g in logs):
-        return "green"
-    if not logs:
+    """Return an open lane's gate from its commit's full-gate logs, oldest first."""
+    if (g := _deciding(logs)) is None:
         return "none"
-    code = logs[-1]["exit"]
-    if code is None:
+    if g["exit"] is None:
         return "no-exit"
-    return "red" if code else "dirty"
+    if g["dirty"] == 0:
+        return "red" if g["exit"] else "green"
+    return "red" if g["exit"] else "dirty"
 
 
 def _lane(c: CheckpointFact, state: State) -> Lane:
@@ -1327,8 +1348,8 @@ def _lane(c: CheckpointFact, state: State) -> Lane:
         ]
         gate = _lane_gate(logs)
         lane["basis"], lane["gate"], lane["state"] = "open", gate, BY_GATE[gate]
-        if logs:
-            lane["gate_exit"], lane["gate_dirty"] = logs[-1]["exit"], logs[-1]["dirty"]
+        if decides := _deciding(logs):
+            lane["gate_exit"], lane["gate_dirty"] = decides["exit"], decides["dirty"]
     return lane
 
 
