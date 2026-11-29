@@ -1224,7 +1224,9 @@ def _args(c: shell_cmd.Cmd) -> list[shell_cmd.Word]:
     An interpreter's own program is the one it runs, not one it writes: the words
     after it, and each word of a static body (`open("p.sh", "w")`); awk's, php's or
     pwsh's (_inline) the same, `coverage run`'s as Python's (its own options may name
-    its data file); make's `-f` files are the ones it reads.
+    its data file); make's `-f` files are the ones it reads; the gate runner's words
+    after `--` are the command it runs, read where it runs (_gate). Its program named
+    by absolute path only: _args has no directory to resolve a relative one from.
     """
     if c.name in ("make", "gmake"):
         read = {id(w) for w in _make_args(c.words[1:]).files}
@@ -1242,7 +1244,16 @@ def _args(c: shell_cmd.Cmd) -> list[shell_cmd.Word]:
         return [*map(shell_cmd.literal, said), *rest]
     p = _program(spec, c.words)
     said = [t for w in p.bodies if w.static for t in _split(w.text)]
-    return [*map(shell_cmd.literal, said), *c.words[p.end :]]
+    rest = c.words[p.end :]
+    if (
+        p.file is not None
+        and p.file.static
+        and _basename(p.file.text) == "gate.py"
+        and _skill_script(p.file.text, None)
+    ):
+        cut = next((k for k, w in enumerate(rest) if w.static and w.text == "--"), None)
+        rest = rest if cut is None else rest[:cut]
+    return [*map(shell_cmd.literal, said), *rest]
 
 
 def _filter_writes(c: shell_cmd.Cmd) -> bool:
