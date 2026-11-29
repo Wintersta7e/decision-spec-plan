@@ -605,7 +605,7 @@ def _run(pattern: re.Pattern[str], text: str, i: int) -> str:
 def _dquote(text: str, i: int, word: Word) -> int:
     """Read a double-quoted string from text[i] (after the quote) into word.
 
-    Returns the index after it.
+    Returns the index after it. A `$'` or `$"` in it is text: bash opens no quote there.
     """
     n = len(text)
     while i < n:
@@ -616,6 +616,9 @@ def _dquote(text: str, i: int, word: Word) -> int:
             if text[i + 1] != "\n":
                 word.add("q", text[i + 1])
             i += 2
+        elif text.startswith(("$'", '$"'), i):
+            word.add("q", "$")
+            i += 1
         elif c in "$`":
             i = _dollar(text, i, word)
         else:
@@ -1036,7 +1039,11 @@ def _stopped(
             yield "opaque", Opaque("`env -C` of a computed directory")
         elif stop.value is not None:
             yield "cmd", Cmd([], [literal("cd"), stop.value])
-        yield from _prefixed(assigns, _command(stop.after))
+        after = stop.after
+        if after and after[0].text.startswith("-"):
+            # env reads its options on after the directory: `env -C d -i cmd`
+            after = [literal(name), *after]
+        yield from _prefixed(assigns, _command(after))
         yield "close", None
 
 
@@ -1366,7 +1373,7 @@ def _parse(tokens: list[Token]) -> list[Event]:
                 redirect = t
                 continue
             nest += _nesting(words)
-            joints.background |= bool(words) and words[0].text == "coproc"
+            joints.background |= _detached(words)
             found = _fed_events(words, last, stdin, piped, aliases)
             element = _redirected(element, found, redirs)
             piped = words if t == "|" else None
@@ -1394,12 +1401,36 @@ def _parse(tokens: list[Token]) -> list[Event]:
             redirect = None
         else:
             words.append(t)
-    joints.background |= bool(words) and words[0].text == "coproc"
+    joints.background |= _detached(words)
     found = _fed_events(words, last, stdin, piped, aliases)
     element = _redirected(element, found, redirs)
     joints.mark(element, None)
     out += _element(element, before, None)
     return out
+
+
+def _detached(words: list[Word]) -> bool:
+    """Return whether a simple command runs beside the commands after it.
+
+    A `coproc`, or a `setsid` without `-w` (`--wait`), which forks and returns when it
+    leads its process group, either after the wrappers before it (`nice setsid …`).
+    env's options go on after `-C dir`; any other option that ends a wrapper's options
+    (`-S`, one the reader does not know) may hide a setsid: it counts as one.
+    """
+    rest = words
+    while rest and (name := rest[0].text.rpartition("/")[2]) in WRAPPERS:
+        after, stop = _skip_options(name, rest[1:], [])
+        opts = rest[1 : len(rest) - len(after)]
+        waits = any(
+            w.text.startswith("--w") or re.fullmatch(r"-[a-z]*w[a-z]*", w.text)
+            for w in opts
+        )
+        if name == "coproc" or (name == "setsid" and not waits):
+            return True
+        if stop is not None and stop.opt not in ("-C", "--chdir"):
+            return True
+        rest = after if stop is None else [rest[0], *after]
+    return False
 
 
 def _redirected(
@@ -1714,7 +1745,42 @@ RUN_AS_OPTIONS: Mapping[str, tuple[frozenset[str], frozenset[str]]] = {
             *("--no-progress", "--no-config", "-h", "--help"),
         ),
     ),
+    # `watch --help`, procps-ng 4.0.4
+    "watch": (
+        _options("-n", "--interval", "-q", "--equexit"),
+        _options(
+            *("-b", "--beep", "-c", "--color", "-C", "--no-color", "-d"),
+            *("--differences", "-e", "--errexit", "-g", "--chgexit", "-p"),
+            *("--precise", "-r", "--no-rerun", "-t", "--no-title", "-w"),
+            *("--no-wrap", "-x", "--exec", "-h", "--help", "-v", "--version"),
+        ),
+    ),
+    # GNU parallel 20231122, only the options that leave what it runs, where it runs it
+    # and the files it writes as the template says: one that changes the replacement
+    # strings (`-I`), the quoting (`-q`), the host (`-S`) or the directory, or writes a
+    # file (`--joblog`, `--results`), is no option the reader knows
+    "parallel": (
+        _options(
+            *("-j", "--jobs", "-P", "--max-procs", "--delay", "--timeout"),
+            *("--retries", "-n", "--max-args", "-N", "-L", "--max-lines", "-s"),
+            *("--max-chars", "--load", "--memfree", "--nice", "-C", "--colsep"),
+            *("-d", "--delimiter", "-E", "--tagstring", "--tag-string", "--header"),
+            *("--block", "--block-size", "--recend", "--recstart", "--halt"),
+            *("--halt-on-error", "--termseq", "-a", "--arg-file"),
+        ),
+        _options(
+            *("-k", "--keep-order", "-X", "-m", "-u", "--ungroup", "--group"),
+            *("--line-buffer", "--lb", "-v", "--verbose", "--eta", "--progress"),
+            *("--bar", "-0", "--null", "--no-notice", "--will-cite", "-t", "--shuf"),
+            *("--pipe", "-r", "--no-run-if-empty", "--tag", "--ctag", "--xargs"),
+            *("-p", "--interactive", "--version", "-h", "--help"),
+        ),
+    ),
 }
+# The words that end GNU parallel's command template: its argument sources.
+PARALLEL_ARGS = frozenset({":::", "::::", ":::+", "::::+"})
+# A GNU parallel replacement string (`{}`, `{.}`, `{2/}`, `{#}`): one argument.
+PLACEHOLDER = re.compile(r"\{[^\s{}'\"\\]*\}")
 # The options that make a runner given no command start a shell, and sudo's that make
 # it run nothing (list, validate, reset or remove the timestamp, version).
 RUN_SHELL = {
@@ -1903,7 +1969,8 @@ def runs(words: list[Word]) -> Runs | None:
 
     `sudo`, `doas` and `uv run` run their operands; `su`/`runuser` a `-c` line or a
     shell (_su); ssh the words after its host and any options there, joined as one
-    line, as ssh sends them (_ssh). `uv run -m M` and `--script F` run python; uv's
+    line, as ssh sends them (_ssh); watch and GNU parallel a shell line (_watch,
+    _parallel). `uv run -m M` and `--script F` run python; uv's
     options before `run` are read too. An option the runner's table does not hold sets
     unknown: the reader once guessed sudo's options and passed `sudo -Eu root bash
     pub.sh` unread. A directory option (`sudo -D`, `uv --directory`) is chdir; a login
@@ -1912,14 +1979,107 @@ def runs(words: list[Word]) -> Runs | None:
     program = words[0].text.rpartition("/")[2] if words else ""
     if program not in RUN_AS_OPTIONS:
         return None
-    known = RUN_AS_OPTIONS[program]
-    if program == "uv":
-        return _uv(words[1:], known)
+    rest, known = words[1:], RUN_AS_OPTIONS[program]
     if program in ("su", "runuser"):
-        return _su(program, words[1:], known)
-    if program == "ssh":
-        return _ssh(words[1:], known)
-    return _run_as(program, words[1:], known, [])
+        return _su(program, rest, known)
+    grammars = {"uv": _uv, "ssh": _ssh, "watch": _watch, "parallel": _parallel}
+    if (grammar := grammars.get(program)) is not None:
+        return grammar(rest, known)
+    return _run_as(program, rest, known, [])
+
+
+def _watch(rest: list[Word], known: tuple[frozenset[str], frozenset[str]]) -> Runs:
+    """Read watch after its name: the shell line it runs again and again.
+
+    It joins its operands into one `sh -c` line, as watch does, or with `-x` runs them
+    as the command; with no operand it runs nothing. Unquoted or quoted, `watch -n1
+    'gh pr merge 1'` is read as that command.
+    """
+    opts, operands, unknown = _getopt(rest, known)
+    if unknown is not None:
+        return Runs("watch", [], None, unknown)
+    if not operands:
+        return Runs("watch", [], None, None, idle=True)
+    if any(o in ("-x", "--exec") for o, _ in opts):
+        return Runs("watch", operands, None, None)
+    return Runs("watch", [], _joined(operands), None)
+
+
+def _parallel(rest: list[Word], known: tuple[frozenset[str], frozenset[str]]) -> Runs:
+    """Read GNU parallel after its name: its command template, as a shell line.
+
+    The template, its operands before the first argument source (PARALLEL_ARGS), runs
+    as a shell line with each argument where a replacement string stands, or appended
+    (_template); with none it runs each argument as a command: a computed line. A long
+    option is read by its full name only (Getopt::Long takes a prefix of any of its
+    many options), a computed template, one _template cannot read, or a `{= … =}`
+    string in any option's value (perl, `--tagstring`) is unknown; so is a computed
+    option value, which may hold one (`--tagstring "$T"`).
+    """
+    opts, operands, unknown = _getopt(rest, known)
+    used = rest[: len(rest) - len(operands)]
+    names = known[0] | known[1]
+    long = (w.text for w in used if w.text.startswith("--") and w.text != "--")
+    unknown = unknown or next(
+        (t for t in long if t.partition("=")[0] not in names), None
+    )
+    values = [v for _, v in opts if v is not None]
+    if unknown is None:
+        unknown = next((v.text for v in values if not v.static), None)
+    if unknown is None and any("{=" in v.text for v in values):
+        unknown = "{="
+    if unknown is not None:
+        return Runs("parallel", [], None, unknown)
+    if not operands and any(o in ("--version", "-h", "--help") for o, _ in opts):
+        return Runs("parallel", [], None, None, idle=True)
+    end = next((k for k, w in enumerate(operands) if w.text in PARALLEL_ARGS), None)
+    template = operands[:end]
+    if not all(w.static for w in template):
+        return Runs(
+            "parallel", [], None, next(w.text for w in template if not w.static)
+        )
+    line = _template(" ".join(w.text for w in template))
+    if line is None:
+        return Runs("parallel", [], None, "{")
+    return Runs("parallel", [], literal(line), None)
+
+
+def _template(text: str) -> str | None:
+    """Return a GNU parallel template as the shell line it runs, None if unreadable.
+
+    Each replacement string (PLACEHOLDER) is an argument parallel quotes for a place
+    no quote is open: here `"$1"`, one computed word; a template with none has the
+    argument appended. None where that quoting does not hold — a replacement string
+    in an open quote or after a backslash, where the argument's own quote may end it
+    (`'echo "{}"' ::: 'x"; gh pr merge 1; "'`) — and for a `{= … =}` string, perl.
+    """
+    if "{=" in text:
+        return None
+    out: list[str] = []
+    quote, i, found = "", 0, False
+    while i < len(text):
+        if m := PLACEHOLDER.match(text, i):
+            if quote:
+                return None
+            out.append('"$1"')
+            i, found = m.end(), True
+            continue
+        ch = text[i]
+        step = 1
+        if ch == "\\" and quote != "'":
+            if PLACEHOLDER.match(text, i + 1):
+                return None
+            step = 2
+        elif not quote and text.startswith("$'", i):
+            quote, step = "$'", 2
+        elif not quote and ch in "'\"":
+            quote = ch
+        elif quote and ch == quote[-1]:
+            quote = ""
+        out.append(text[i : i + step])
+        i += step
+    line = "".join(out)
+    return line if found else f'{line} "$1"'
 
 
 def _uv(rest: list[Word], known: tuple[frozenset[str], frozenset[str]]) -> Runs | None:

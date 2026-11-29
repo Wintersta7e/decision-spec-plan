@@ -1168,10 +1168,59 @@ RUNNER_ROWS = (
     ("ssh -Z host x", "K4"),
     ("sudo --frobnicate x", "K4"),
     ("env --frobnicate x", "K4"),
+    # env reads its options and assignments on after `-C dir`
+    ("env -C . -i bash pub.sh", "O2"),
+    ("env -C . X=1 bash pub.sh", "O2"),
+    ("env -C . -C . bash pub.sh", "O2"),
     ("uv run ./missing.sh", "K1"),
     ("ssh host ls", None),
     ("sudo -E cargo test", None),
     ("su - root", "K2"),
+    # watch runs its words as one `sh -c` line, quoted or not, `-x` as the command
+    ("watch -n1 'gh pr merge 1'", "O1"),
+    ("watch -n1 gh pr merge 1", "O1"),
+    ("watch --int=2 'npm publish'", "O2"),
+    ("watch -x npm publish", "O2"),
+    ("watch 'bash missing.sh'", "K1"),
+    # its script runs again after the publish it runs, which may rewrite it
+    ("watch -n1 'bash pub.sh'", "K6"),
+    ('watch "$C"', "K3"),
+    ("watch --frobnicate ls", "K4"),
+    ("watch -n1 git status", None),
+    ("watch", None),
+    # GNU parallel runs its template as a shell line, each argument a computed word
+    ("parallel 'gh pr merge {}' ::: 1", "O1"),
+    ("parallel gh pr merge ::: 1", "O1"),
+    ("parallel -j2 'npm publish {}' ::: 1", "O2"),
+    ("parallel ::: 'gh pr merge 1'", "K3"),
+    ("parallel '{}' ::: x", "K3"),
+    # in an open quote or after a backslash the argument's own quote may end it
+    ("parallel \"'{}'\" ::: x", "K4"),
+    ("parallel \\$\\'{}\\' ::: x", "K4"),
+    ("parallel '\\{}' ::: x", "K4"),
+    ("parallel 'echo \"{}\"' ::: 'x\"; gh pr merge 1; echo \"'", "K4"),
+    ("parallel \"echo '{}'\" ::: \"x'; gh pr merge 1; echo '\"", "K4"),
+    ("parallel --tagstring '{= qx(gh pr merge 1) =}' echo ::: a", "K4"),
+    ("parallel --tag-string='{=qx(gh pr merge 1)=}' echo ::: a", "K4"),
+    ("parallel 'echo {foo}; gh pr merge' ::: 1", "O1"),
+    ("parallel 'echo {}' ::: 'x; gh pr merge 1'", None),
+    ("parallel 'echo {1,2}' ::: a", None),
+    ("parallel --tagstring '{}:' echo ::: a", None),
+    # a computed option value may hold a `{= … =}` string parallel runs as perl
+    ('parallel --tagstring "$T" echo ::: a', "K4"),
+    ("parallel --tagstring $T echo ::: a", "K4"),
+    ("parallel --tagstring=$T echo ::: a", "K4"),
+    ('parallel -j "$N" echo ::: a', "K4"),
+    # parallel quotes an argument inside a backtick substitution as anywhere else
+    ("parallel 'echo `{}`' ::: x", "K3"),
+    ("parallel 'echo `echo {}`' ::: '`touch M1`'", None),
+    ("parallel 'bash {}' ::: pub.sh", "K1"),
+    ("parallel 'echo {= $_ =}' ::: x", "K4"),
+    ("parallel --res d 'ls {}' ::: x", "K4"),
+    ("parallel --jo 2 'ls {}' ::: x", "K4"),
+    ('parallel "$C {}" ::: x', "K4"),
+    ("parallel -j4 'gzip -k {}' ::: a b", None),
+    ("parallel echo ::: a b", None),
 )
 
 
@@ -1448,6 +1497,24 @@ UNPROVEN_ROWS = (
     ("bash -c 'bash ./p.sh &'; cp ./x \"$F\"", "K6"),
     ('x=$(bash ./p.sh | cp ./x "$F")', "K6"),
     ('coproc bash ./p.sh; cp ./x "$F"', "K6"),
+    # setsid forks and returns when it leads its process group, unless it waits
+    ('setsid bash ./p.sh; echo x > "$F"', "K6"),
+    ('setsid -f bash ./p.sh; cp ./x "$F"', "K6"),
+    ('nice -n 5 setsid bash ./p.sh; echo x > "$F"', "K6"),
+    ('setsid -w bash ./p.sh; echo x > "$F"', None),
+    ('setsid --wait bash ./p.sh; echo x > "$F"', None),
+    ('setsid -fw bash ./p.sh; echo x > "$F"', None),
+    # a setsid after `env -C` still forks; an option the reader cannot read may hide one
+    ('env -C . setsid bash ./p.sh; echo "$X" > "$F"', "K6"),
+    ('env --chdir=. setsid bash ./p.sh; echo "$X" > "$F"', "K6"),
+    ('env -C . -i setsid bash ./p.sh; echo "$X" > "$F"', "K6"),
+    ('timeout 5 setsid bash ./p.sh; echo "$X" > "$F"', "K6"),
+    ('nohup setsid bash ./p.sh; echo "$X" > "$F"', "K6"),
+    ('env -i setsid bash ./p.sh; echo "$X" > "$F"', "K6"),
+    ('env -S \'setsid bash ./p.sh\'; echo "$X" > "$F"', "K6"),
+    ('nice --frobnicate setsid bash ./p.sh; echo "$X" > "$F"', "K4"),
+    ('env -C . bash ./p.sh; echo "$X" > "$F"', None),
+    ('env -C . setsid -w bash ./p.sh; echo "$X" > "$F"', None),
     ('bash ./p.sh | tee "$F"', "K6"),
     ("bash ./s.sh | tee link.sh", "K6"),
     ('bash ./p.sh; cp ./x "$F"', None),
@@ -2245,6 +2312,9 @@ def form_tree(root: pathlib.Path) -> None:
 
 # Forms a reader must read fully or hold, beside form_tree's files: None is local
 FORM_ROWS = (
+    # a `$'` inside double quotes opens no quote that could swallow the next command
+    ('echo "$\'" ; gh pr merge 1 ; echo "\'"', "O1"),
+    ('echo "$\'x\'" ; echo "\'"', None),
     # a part's own redirect to the script it runs writes it first
     ("bash ./p.sh >> p.sh", "K6"),
     ("bash ./p.sh > p.sh", "K6"),
