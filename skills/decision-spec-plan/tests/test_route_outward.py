@@ -178,13 +178,13 @@ class OutwardActions(support.Route):
                 "npm run build; npm pack; docker build -t x .; cargo build", "node"
             ),
         )
-        # the verb past valued options, a --push flag, text eval runs; a computed verb
-        # the line's assignments do not fill shows no publish: it runs
+        # the verb past valued options, a verb one static assignment fills, a --push
+        # flag, text eval runs
         _ = self.hook(
             "ask:npm --registry r --tag beta --otp 1 publish",
             leadbash("s1", "npm --registry r --tag beta --otp 1 publish"),
         )
-        _ = self.hook("silent", leadbash("s1", "V=publish; npm $V"))
+        _ = self.hook("ask:npm publish", leadbash("s1", "V=publish; npm $V"))
         _ = self.hook(
             "ask:docker buildx build --push",
             leadbash("s1", "docker buildx build --push -t reg/app ."),
@@ -197,7 +197,7 @@ class OutwardActions(support.Route):
         )
         # a push flag's value or a registry output, a gradle task abbreviated, and a
         # publisher's name as a gh option's value in text the reader fails on; a
-        # default inside the expansion is no static verb
+        # static default the line never sets is the verb
         _ = self.hook(
             "ask:--push=true", leadbash("s1", "docker buildx build --push=true .")
         )
@@ -205,7 +205,7 @@ class OutwardActions(support.Route):
             "ask:type=registry",
             leadbash("s1", "docker buildx build -o type=registry,name=r/a ."),
         )
-        _ = self.hook("silent", leadbash("s1", "npm ${V:=publish}"))
+        _ = self.hook("ask:npm publish", leadbash("s1", "npm ${V:=publish}"))
         _ = self.hook("ask:gradlew pTML", self.gradle("./gradlew pTML"))
         _ = self.hook("ask:gradlew :app:PTML", self.gradle("./gradlew :app:PTML"))
         _ = self.hook(
@@ -371,6 +371,7 @@ FORGE_O1 = (
 FORGE_LOCAL = (
     # a computed noun, verb or method the line does not fill shows no action
     "gh $X",
+    "gh api $P",
     "gh pr $V 5",
     "gh api -X $M repos/o/r/pulls",
     'gh api graphql -f query="$Q"',
@@ -1085,6 +1086,16 @@ BESIDE_OUTWARD = (
     ('export P=npm; eval "$Z"; $P publish', "npm publish"),
     # a static push flag in a part that is itself unreadable (a computed program)
     ("docker run img $X --push", "docker run img $X --push"),
+    # an argument one static assignment fills is read as its text, in a launcher too
+    ('G=gh; eval "$Z"; docker exec c $G pr merge 1', "gh pr merge 1"),
+    ("M=POST; gh api -X $M repos/o/r/issues", "gh api -X POST repos/o/r/issues"),
+    (
+        'M=DELETE; curl -X "$M" https://x.invalid/y',
+        "curl -X DELETE https://x.invalid/y",
+    ),
+    # a static write verb past a computed word the line does not fill
+    ("gh $X pr merge 1", "gh $X pr merge 1"),
+    ('gh "$F" release create v1', "release create v1"),
 )
 
 
@@ -1146,8 +1157,6 @@ class UnknownPasses(support.Route):
             "yarn workspace w $V",
             # a command substitution stays computed: it runs (an accepted gap)
             "X=$(echo gh); $X pr merge 5",
-            # a word filled in a launcher's argument stays computed there
-            'G=gh; eval "$Z"; docker exec c $G pr merge 1',
         ):
             held = line_state(command)
             self.ok(
