@@ -21,7 +21,7 @@ import os
 import pathlib
 import re
 import sys
-from collections.abc import Generator, Iterable, Iterator, Mapping
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from typing import Literal, NamedTuple, Self, overload
 
 OPS = sorted(
@@ -1585,6 +1585,265 @@ def git_args(cmd: Cmd) -> tuple[GitOptions, str | None, list[Word]] | None:
     if i >= len(words):
         return opts, "", []
     return opts, words[i].text if words[i].static else None, words[i + 1 :]
+
+
+# git subcommands' long options whose value git runs through a shell: the program for
+# the remote end (`--upload-pack='x; git-upload-pack'`, `--exec`) and grep's pager
+# (`--open-files-in-pager`); and their short options that take a value, the one naming
+# that line first (clone's `-u`, grep's `-O`).
+GIT_SHELL_OPTIONS = {
+    "fetch": ("--upload-pack",),
+    "pull": ("--upload-pack",),
+    "remote": ("--upload-pack",),
+    "clone": ("--upload-pack",),
+    "fetch-pack": ("--upload-pack", "--exec"),
+    "ls-remote": ("--upload-pack", "--exec"),
+    "archive": ("--exec",),
+    "grep": ("--open-files-in-pager",),
+}
+# The short option naming that line, and grep's other short and long options taking a
+# value (git 2.43's `-h`)
+GIT_SHELL_SHORTS = {"clone": "u", "ls-remote": "u", "grep": "O"}
+GREP_VALUED = "ABCefm"
+GREP_LONG_VALUED = (
+    "--after-context",
+    "--before-context",
+    "--context",
+    "--max-count",
+    "--max-depth",
+    "--threads",
+)
+# Those whose line git takes only attached (`-O[x]`, `--open-files-in-pager[=x]`): a
+# bare one runs the configured pager and leaves the next word to the subcommand
+GIT_SHELL_OPTIONAL = frozenset({"grep"})
+
+
+class GitSubOptions(NamedTuple):
+    """A git subcommand's options, from git 2.43's `-h`.
+
+    Long flags, long options taking a value (the next word when not attached), short
+    flags, short ones taking a value.
+    """
+
+    flags: frozenset[str]
+    valued: frozenset[str]
+    short_flags: str
+    short_valued: str
+
+
+# The options of git's subcommands that contact a remote end, but those naming a line
+# git runs through a shell (GIT_SHELL_OPTIONS, read as one), and clone's config
+# (`-c core.sshCommand=…`) and template (its hooks): any other option may make git
+# run what the reader does not see (git_options). archive's only with `--remote`.
+GIT_REMOTE_OPTIONS = {
+    "fetch": GitSubOptions(
+        frozenset(
+            {"all", "append", "atomic", "auto-gc", "auto-maintenance", "dry-run"}
+            | {"force", "ipv4", "ipv6", "keep", "multiple", "negotiate-only"}
+            | {"porcelain", "prefetch", "progress", "prune", "prune-tags", "quiet"}
+            | {"recurse-submodules", "refetch", "set-upstream", "show-forced-updates"}
+            | {"stdin", "tags", "unshallow", "update-head-ok", "update-shallow"}
+            | {"verbose", "write-commit-graph", "write-fetch-head"}
+        ),
+        frozenset(
+            {"deepen", "depth", "filter", "jobs", "negotiation-tip", "refmap"}
+            | {"server-option", "shallow-exclude", "shallow-since"}
+        ),
+        "46Pafkmnpqtuv",
+        "jo",
+    ),
+    "pull": GitSubOptions(
+        frozenset(
+            {"all", "allow-unrelated-histories", "append", "autostash", "commit"}
+            | {"dry-run", "edit", "ff", "ff-only", "force", "gpg-sign", "ipv4", "ipv6"}
+            | {"jobs", "keep", "log", "progress", "prune", "quiet", "rebase"}
+            | {"recurse-submodules", "set-upstream", "show-forced-updates", "signoff"}
+            | {"squash", "stat", "tags", "unshallow", "update-shallow", "verbose"}
+            | {"verify", "verify-signatures"}
+        ),
+        frozenset(
+            {"cleanup", "deepen", "depth", "negotiation-tip", "refmap", "server-option"}
+            | {"shallow-exclude", "shallow-since", "strategy", "strategy-option"}
+        ),
+        "46Safjknpqrtv",
+        "Xos",
+    ),
+    "clone": GitSubOptions(
+        frozenset(
+            {"also-filter-submodules", "bare", "checkout", "dissociate", "hardlinks"}
+            | {"ipv4", "ipv6", "local", "mirror", "no-checkout", "no-hardlinks"}
+            | {"no-tags", "progress", "quiet", "recurse-submodules", "recursive"}
+            | {"reject-shallow", "remote-submodules", "shallow-submodules", "shared"}
+            | {"single-branch", "sparse", "tags", "verbose"}
+        ),
+        frozenset(
+            {"branch", "bundle-uri", "depth", "filter", "jobs", "origin", "reference"}
+            | {"reference-if-able", "separate-git-dir", "server-option"}
+            | {"shallow-exclude", "shallow-since"}
+        ),
+        "46lnqsv",
+        "bjo",
+    ),
+    "ls-remote": GitSubOptions(
+        frozenset({"exit-code", "get-url", "heads", "quiet", "refs", "symref", "tags"}),
+        frozenset({"server-option", "sort"}),
+        "hqt",
+        "o",
+    ),
+    "archive": GitSubOptions(
+        frozenset({"list", "verbose", "worktree-attributes"}),
+        frozenset({"add-file", "add-virtual-file", "format", "mtime", "output"})
+        | frozenset({"prefix", "remote"}),
+        "0123456789lv",
+        "o",
+    ),
+}
+
+
+def _git_long_kind(name: str, known: GitSubOptions) -> str | None:
+    """Return "flag" or "valued" for a long option name as git reads it, None unknown.
+
+    An exact name, else the options it is a prefix of (`--dep` is `--depth`); a
+    `no-` form of a known one is a flag; a prefix of options of both kinds git
+    refuses as ambiguous, which runs nothing: a flag.
+    """
+    if name in known.valued:
+        return "valued"
+    if name in known.flags:
+        return "flag"
+    kinds = {
+        kind
+        for kind, names in (("flag", known.flags), ("valued", known.valued))
+        for n in names
+        if n.startswith(name)
+    }
+    if name.startswith("no-") and _git_long_kind(name[3:], known) is not None:
+        return "flag"
+    return None if not kinds else "valued" if kinds == {"valued"} else "flag"
+
+
+def git_long(word: str, names: Sequence[str]) -> bool:
+    """Return whether word is one of git's long options names, as git reads a prefix.
+
+    Git takes any unambiguous prefix of a long option (`--upload=x` is
+    `--upload-pack=x`); an ambiguous one git refuses, so any prefix counts. A `=value`
+    is ignored.
+    """
+    head = word.partition("=")[0]
+    return (
+        head.startswith("--")
+        and head != "--"
+        and any(n.startswith(head) for n in names)
+    )
+
+
+def git_options(
+    sub: str | None, args: Sequence[str]
+) -> tuple[list[tuple[int, str]], bool]:
+    """Return each shell line a git subcommand runs, and whether an option is unread.
+
+    Each line as (its arg index, text): a GIT_SHELL_OPTIONS option's value, attached
+    (`=`) or the next word, and the GIT_SHELL_SHORTS one clustered or attached too
+    (`-qu x`, `-ux`), up to a `--` that is no option's value (`--branch --`); of
+    GIT_SHELL_OPTIONAL's, an attached value only. Of GIT_REMOTE_OPTIONS' subcommands
+    (archive with `--remote`), any other option is unread: git may run what it names
+    (`clone -c core.sshCommand=…`).
+    """
+    longs = GIT_SHELL_OPTIONS.get(sub or "", ())
+    remote = sub != "archive" or any(git_long(t, ("--remote",)) for t in args)
+    known = GIT_REMOTE_OPTIONS.get(sub or "") if remote else None
+    shell = GIT_SHELL_SHORTS.get(sub or "", "")
+    valued = known.short_valued if known else GREP_VALUED if sub == "grep" else ""
+    optional = sub in GIT_SHELL_OPTIONAL
+    out: list[tuple[int, str]] = []
+    unread = False
+    k = 0
+    while longs and k < len(args) and (t := args[k]) != "--":
+        has = k + 1 < len(args)
+        if git_long(t, longs):
+            if "=" in t:
+                out.append((k, t.partition("=")[2]))
+            elif has and not optional:
+                out.append((k + 1, args[k + 1]))
+                k += 1
+        elif t.startswith("--") and known is not None:
+            kind = _git_long_kind(t[2:].partition("=")[0], known)
+            unread = unread or kind is None
+            if kind == "valued" and "=" not in t and has:
+                k += 1
+        elif t.startswith("-") and len(t) > 1 and not t.startswith("--"):
+            line, takes, odd = _git_cluster(t, shell, valued, known, optional=optional)
+            unread = unread or odd
+            if line:
+                out.append((k, line))
+            elif takes and has:
+                out += [(k + 1, args[k + 1])] if line is not None else []
+                k += 1
+        k += 1
+    return out, unread
+
+
+def _git_cluster(
+    t: str, shell: str, valued: str, known: GitSubOptions | None, *, optional: bool
+) -> tuple[str | None, bool, bool]:
+    """Read a word of short options as git_options does.
+
+    The shell line attached to the shell option (`-ux`; "" when the next word is it)
+    or None, whether the next word is an option's value, and whether a short option
+    is one known does not hold. An optional shell option's value is attached or none.
+    """
+    for i, ch in enumerate(t[1:], 1):
+        if ch == shell or ch in valued:
+            rest = t[i + 1 :]
+            if ch == shell and optional:
+                return rest or None, False, False
+            return (rest if ch == shell else None), not rest, False
+        if known is not None and ch not in known.short_flags:
+            return None, False, True
+    return None, False, False
+
+
+def git_options_end(sub: str | None, args: Sequence[str]) -> tuple[int, int]:
+    """Return the index of the `--` that may end git's options, and the one that does.
+
+    len(args) for none. A `--` an option takes as its value ends none: by the tables
+    (GIT_REMOTE_OPTIONS, grep's) the option before it eats it or not; one off them, or
+    of a subcommand without one, may (`git log --author --`): that `--` may end them,
+    a later one surely does.
+    """
+    remote = sub != "archive" or any(git_long(t, ("--remote",)) for t in args)
+    known = GIT_REMOTE_OPTIONS.get(sub or "") if remote else None
+    may: int | None = None
+    k = 0
+    while k < len(args):
+        if args[k] == "--":
+            return (k if may is None else may), k
+        eats = _git_eats(sub, args[k], known)
+        if k + 1 < len(args) and (eats or (eats is None and args[k + 1] == "--")):
+            may = k + 1 if eats is None and may is None else may
+            k += 1
+        k += 1
+    return (len(args) if may is None else may), len(args)
+
+
+def _git_eats(sub: str | None, t: str, known: GitSubOptions | None) -> bool | None:
+    """Return whether option word t takes the next word as its value; None, unknown."""
+    if not t.startswith("-") or t == "-" or "=" in t:
+        return False
+    optional = sub in GIT_SHELL_OPTIONAL
+    if t.startswith("--"):
+        if git_long(t, GIT_SHELL_OPTIONS.get(sub or "", ())):
+            return not optional
+        if known is not None:
+            kind = _git_long_kind(t[2:], known)
+            return None if kind is None else kind == "valued"
+        return git_long(t, GREP_LONG_VALUED) if sub == "grep" else None
+    if known is None and sub != "grep":
+        return None
+    shell = GIT_SHELL_SHORTS.get(sub or "", "")
+    valued = known.short_valued if known else GREP_VALUED
+    _, takes, odd = _git_cluster(t, shell, valued, known, optional=optional)
+    return None if odd else takes
 
 
 class Heredoc(NamedTuple):

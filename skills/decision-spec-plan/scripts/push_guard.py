@@ -151,6 +151,7 @@ from shell_cmd import (
     Word,
     events,
     git_args,
+    git_options,
     literal,
     read_script,
     redirects,
@@ -1950,6 +1951,18 @@ class _Walk:
             # each submodule is its own repository, with a local config of its own
             foreach = program == "git submodule foreach"
             self._runner(Cmd([], ws), repo, program, elsewhere=foreach)
+        elif (found := git_options(sub, texts))[0] or found[1]:
+            # the lines git runs through a shell (`--upload-pack=…`); with an option the
+            # guard does not know (`clone -c core.sshCommand=…`), each word's value too
+            lines = [line for _, line in found[0]]
+            lines += [
+                v
+                for t in texts
+                if found[1] and "=" in t
+                for v in (t.partition("=")[2], t.rpartition("=")[2])
+            ]
+            ws = [literal(t) for t in ["git", *texts, *lines]]
+            self._runner(Cmd([], ws), repo, f"git {sub}", elsewhere=False)
 
 
 def walk(
