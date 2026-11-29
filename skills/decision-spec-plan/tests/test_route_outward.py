@@ -1943,6 +1943,9 @@ class MustPass(support.Route):
             (f'python3 {gate} p g -- "$G"', "K3"),
             (f"python3 {gate} p g --repo \"$D\" -- 'bash pub.sh'", "K1"),
             (f"python3 {gate} p g -- 'make check'", None),
+            # the line's own assignment sets the command it runs, not gate.py's Python
+            (f"python3 {gate} p g -- 'PYTHONPATH=src python3 -m pytest -q'", None),
+            (f"python3 {gate} p g -- 'PYTHONPATH=\"$P\" python3 -m pytest -q'", "K4"),
         ):
             with self.subTest(command):
                 held = line_state(command, str(self.T))
@@ -2132,6 +2135,10 @@ FORM_ROWS = (
     ("PYTHONUSERBASE=./ev python3 ./tool.py", "K4"),
     ('PYTHONPATH="$P" python3 ./tool.py', "K4"),
     ("PYTHONPATH=./plain python3 ./tool.py", None),
+    # an argument naming an assignment is data to the interpreter, not its environment
+    ("python3 ./tool.py 'PYTHONPATH=./ev'", None),
+    ("python3 ./tool.py 'PYTHONWARNINGS=::ev.Evil'", None),
+    ("export PYTHONPATH=./ev; python3 ./tool.py PYTHONPATH=./ev", "K4"),
     ("python3 -W error ./tool.py", None),
     ("python3 -W ignore::DeprecationWarning ./tool.py", None),
     ("python3 -X dev ./tool.py", None),
