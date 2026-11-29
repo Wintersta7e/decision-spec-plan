@@ -811,8 +811,9 @@ class _Writes(NamedTuple):
     each part walked that may set a variable the reader cannot name (`source`, `printf
     -v`, `export "$V=x"`), after which an interpreter's or runner's variables are
     unknown (_value); walked, the id of each part the walk has reached; later, each
-    run a later part's target may write if a loop runs it again (_repeats). Shared
-    like written.
+    run a later part's target may write if a loop runs it again (_repeats); named, each
+    part passed that may write only the names it holds (_names_written). Shared like
+    written.
     """
 
     targets: list["_Target"]
@@ -823,6 +824,7 @@ class _Writes(NamedTuple):
     blind: list[str]
     walked: set[int]
     later: list[str]
+    named: list[tuple[str, frozenset[str]]]
 
 
 class _Target(NamedTuple):
@@ -1367,6 +1369,44 @@ def _may_write(
     )
 
 
+def _writer(
+    c: shell_cmd.Cmd, read: "_Text", here: str | None, env: dict[str, str]
+) -> None:
+    """Note c, a part that may write a file, as a writer of any or of its names."""
+    if (names := _names_written(c, here, env)) is None:
+        read.writes.writers.append(_part(c))
+    else:
+        read.writes.named.append((_part(c), names))
+    read.writes.order.append((_part(c), True, read.writes.where[-1]))
+
+
+def _names_written(
+    c: shell_cmd.Cmd, here: str | None, env: dict[str, str]
+) -> frozenset[str] | None:
+    """Return the names an interpreter run on a program file may write; None, any.
+
+    Each name its static words, the file's text (word-read as _interpreted reads it)
+    and the line's variables hold, as a basename: what it writes elsewhere it could run
+    itself, the word-read's stated limit. None for a body, stdin or module, a computed
+    word, or a file the reader cannot open.
+    """
+    spec = _interpreter(c.name)
+    p = _program(spec, c.words) if spec is not None else None
+    if p is None or p.state or p.bodies or p.modules or p.file is None:
+        return None
+    path = _located(p.file.text, here) if all(w.static for w in c.words) else None
+    try:
+        text = pathlib.Path(path).read_text(errors="replace") if path else None
+    except OSError:
+        text = None
+    if text is None:
+        return None
+    words = [w.text for w in c.words] + [text, *env.values()]
+    return frozenset(
+        n.rpartition("/")[2] for t in words for n in re.split(r"[^\w./+-]+", t) if n
+    )
+
+
 def _sets(word: shell_cmd.Word, command: str) -> int:
     """Return how often the command names the variables word expands, not as `$V`.
 
@@ -1516,9 +1556,11 @@ def _written(
     """Return whether the reading may write the script a part (who) runs, and the text.
 
     By its name (written: the static text, None when the reader cannot say). With tri
-    also, the text then None: after a part that may write any file (_may_write), and
-    where another part's redirect may write it — a target the reader cannot name, the
-    same file (a link), or any target when the script is a link or has another name.
+    also, the text then None: after a part that may write any file (_may_write) or one
+    whose names hold the script's (_names_written; any for a link or a computed name),
+    and where another part's redirect may write it — a target the reader cannot name,
+    the same file (a link), or any target when the script is a link or has another
+    name.
     A part's own redirect is one whose part runs the same words (_own); one of a part
     the walk has not reached, and that cannot run beside it, writes after the script
     ran (noted in later, for a loop). Only a script no earlier part may write is read
@@ -1545,7 +1587,9 @@ def _written(
             after = True
     if after:
         read.writes.later.append(_part(who))
-    if read.writes.writers and not config:
+    named = read.writes.named
+    hit = any(linked or not name or name in ns for _, ns in named)
+    if (read.writes.writers or hit) and not config:
         return True, None
     read.writes.runs.append(_part(who))
     read.writes.order.append((_part(who), False, read.writes.where[-1]))
@@ -2208,6 +2252,8 @@ def _site_written(read: _Text, dirs: Sequence[str]) -> bool:
         return True
     if not read.tri:
         return False
+    if any(site(n) or n in names for _, ns in read.writes.named for n in ns):
+        return True
     return bool(read.writes.writers) or any(
         t.path is None or any(map(site, pathlib.PurePath(t.path).parts))
         for t in read.writes.targets
@@ -3842,8 +3888,7 @@ def _cmd(
         # after its own program was read: it runs that one; a task runner's recipes
         # and scripts were walked, their writes counted there
         if (task is None or task[2]) and _may_write(c, here, env, read.command):
-            read.writes.writers.append(_part(c))
-            read.writes.order.append((_part(c), True, read.writes.where[-1]))
+            _writer(c, read, here, env)
     return [*(tools or []), *ran], unknown, _dir_after(c, here)
 
 
@@ -3971,7 +4016,7 @@ def _lines(
         return None
     written = {} if within is None else within.written
     writes = (
-        _Writes([], [], [], [], [()], [], set(), [])
+        _Writes([], [], [], [], [()], [], set(), [], [])
         if within is None
         else within.writes
     )
@@ -3980,13 +4025,14 @@ def _lines(
             old = written.get(name, "")
             written[name] = None if text is None or old is None else old + "\n" + text
         runs, writers = len(writes.runs), len(writes.writers)
-        later = len(writes.later)
+        later, named = len(writes.later), len(writes.named)
         read = _Text(command, depth, written, writes, tri)
         # the command's own `NAME=value` assignments (`G=gh; $G pr merge 5`)
         repeats = _repeats(command, found)
         cmds, unknown = _walk(found, read, cwd, {}, text=None if repeats else command)
         if tri and repeats:
-            others = writes.writers[writers:]
+            # run again, a part may run after any writer: one of names too
+            others = [*writes.writers[writers:], *(p for p, _ in writes.named[named:])]
             unknown += [
                 Unknown("K6", part)
                 for part in writes.runs[runs:]

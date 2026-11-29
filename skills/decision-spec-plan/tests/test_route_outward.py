@@ -1416,6 +1416,26 @@ UNPROVEN_ROWS = (
     ("python3 -c 'print(1)'; source ./p.sh", "K6"),
     ('echo x > "$L"; python3 ok.py', "K6"),
     ("for i in 1 2; do bash ./p.sh; python3 -c 'print(1)'; done", "K6"),
+    # an interpreter run on a program file it reads may write only the names its
+    # words, the file's text or the line's variables hold; a body, stdin, a module, a
+    # computed word or a file it cannot read may write any
+    ("python3 ok.py; bash ./p.sh", None),
+    ("python3 ok.py; python3 two.py", None),
+    ("python3 ok.py & bash ./p.sh", None),
+    ("cd d && python3 ../ok.py; bash ./p.sh", None),
+    ("python3 ok.py && python3 ok.py", "K6"),
+    ("python3 ok.py p.sh; bash ./p.sh", "K6"),
+    ("python3 ok.py --out=./p.sh; bash ./p.sh", "K6"),
+    ("python3 w.py; bash ./p.sh", "K6"),
+    ("export O=./p.sh; python3 ok.py; bash ./p.sh", "K6"),
+    ('python3 ok.py "$F"; bash ./p.sh', "K6"),
+    ("python3 ok.py; bash ./link.sh", "K6"),
+    ("python3 ok.py; bash $S", "K6"),
+    ("python3 -m ok; bash ./p.sh", "K6"),
+    ("python3 - < ok.py; bash ./p.sh", "K2"),
+    ("python3 site.py; PYTHONPATH=. python3 two.py", "K4"),
+    ("for i in 1 2; do bash ./p.sh; python3 ok.py; done", "K6"),
+    ("bash ./p.sh | python3 ok.py", "K6"),
     # a part's own redirect is told by the part it is, never by its words' text
     ('bash ./p.sh > "$F"; bash ./p.sh', "K6"),
     # a redirect in a body a shell, a runner or `eval` runs writes like any other
@@ -1467,6 +1487,21 @@ UNPROVEN_ROWS = (
     ('echo "$X" > $S/x.txt; S=./d; bash ./p.sh', "K6"),
     ('(S=./d); echo "$X" > $S/x.txt; bash ./p.sh', "K6"),
     ('S=./d; for i in 1; do echo "$X" > $S/x.txt; done; bash ./p.sh', "K6"),
+    # nor one the line may set again before the redirect, by any means bash has
+    ('T=./a; echo "$X" > $T; bash ./p.sh', None),
+    ('T=./a; read T < ok.py; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; printf -v T %s p.sh; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; for T in p.sh; do :; done; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; eval T\\=p.sh; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; declare -n T=Q; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; mapfile T < ok.py; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; getopts T x; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; source ./s.sh; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; f() { T=p.sh; }; f; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('T=./a; $C; echo "$X" > $T; bash ./p.sh', "K3"),
+    ('T=$PWD/a; cd d; echo "$X" > $T; bash ./p.sh', "K6"),
+    ('cd d; T=$OLDPWD/p.sh; echo "$X" > $T; bash ../p.sh', "K6"),
+    ('echo p.sh; T=$_; echo "$X" > $T; bash ./p.sh', "K6"),
     # a command that removes, makes a directory, names a path or a date writes no text
     ("rm -f x.txt; rmdir e; mkdir -p e/f; bash ./p.sh", None),
     ('T=$(mktemp -d); basename "$T"; dirname "$T"; date +%s; bash ./p.sh', None),
@@ -1668,6 +1703,9 @@ class WrittenThenRun(support.Route):
             (root / "link.sh").symlink_to(root / "s.sh")
             (root / "hard.sh").hardlink_to(root / "h.sh")
             _ = (root / "ok.py").write_text("print(1)\n")
+            _ = (root / "two.py").write_text("print(2)\n")
+            _ = (root / "w.py").write_text('open("p.sh", "w").write("x")\n')
+            _ = (root / "site.py").write_text('open("sitecustomize.py", "w")\n')
             for command, kind in UNPROVEN_ROWS:
                 with self.subTest(command):
                     held = line_state(command.replace("<W>", d.lstrip("/")), d)
