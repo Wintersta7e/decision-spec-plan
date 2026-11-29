@@ -265,7 +265,8 @@ TEXT_WORDS = 40
 # Commands that run the command after their options (`xargs -I{} bash -c '…'`), with
 # the options that take the next word as their value; find runs one after each
 # FIND_RUNS word. The reader unwraps neither, so a shell or `eval` they run is read
-# here. sudo, doas, su, ssh and `uv run` are read by their own grammar (shell_cmd.runs).
+# here. sudo, doas, su, ssh, `uv run`, watch and parallel are read by their own grammar
+# (shell_cmd.runs).
 RUNNERS = {
     "xargs": {"-I", "-n", "-L", "-P", "-s", "-d", "-E", "-a"},
 }

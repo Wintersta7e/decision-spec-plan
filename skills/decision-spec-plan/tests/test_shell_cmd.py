@@ -65,6 +65,8 @@ WORDS = [
     f"echo $'{BS}u263a' $'{BS}u' $'{BS}U'",
     r"echo $'\cA' $'\cz' $'\c'",
     r"echo $'\q' $'\x' $'p\ush'",
+    # inside double quotes `$'` and `$"` are plain text
+    'echo "$\'x\'" "a$"\'b\' "$\'"',
 ]
 
 # Lines of several commands, every word static and no command a builtin: the commands

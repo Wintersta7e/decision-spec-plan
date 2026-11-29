@@ -319,6 +319,10 @@ class GuardGateLogs(support.Route):
         _ = g(2, wt, "echo `git push origin feature`")
         _ = g(2, wt, "sudo git push origin feature")
         _ = g(2, wt, "echo feature | xargs git push origin")
+        # watch runs its words as a `sh -c` line, parallel its template, quoted or not
+        _ = g(2, wt, "watch -n1 'git push origin feature'")
+        _ = g(2, wt, "watch -x git push origin feature")
+        _ = g(2, wt, "parallel 'git push origin {}' ::: feature")
         _ = g(2, wt, "if true; then git push origin feature; fi")
         _ = g(2, repo, "if true; then git push origin main; fi")
         _ = g(0, repo, 'git push origin "main"')
