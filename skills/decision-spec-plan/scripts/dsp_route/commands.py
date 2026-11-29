@@ -2080,7 +2080,9 @@ def _value(c: shell_cmd.Cmd, var: str, read: _Text, env: dict[str, str]) -> str 
     """Return the value of var a command c runs with: set on c or by the line before.
 
     Empty when the line sets it nowhere; None when computed, or set where the reader
-    cannot follow it (`export`, a loop, after a part that may set any variable).
+    cannot follow it (`export`, a loop, after a part that may set any variable). c's
+    own arguments are data to c, never its environment (`gate.py -- 'V=x cmd'`): their
+    text is not searched.
     """
     on = [v for n, v in c.assigns if n == var]
     if on:
@@ -2089,7 +2091,10 @@ def _value(c: shell_cmd.Cmd, var: str, read: _Text, env: dict[str, str]) -> str 
         return env[var]
     if read.writes.blind:
         return None
-    return None if re.search(rf"(?<![\w$]){var}=", read.command) else ""
+    rest = read.command
+    for w in c.words[1:]:
+        rest = rest.replace(w.text, "", 1)
+    return None if re.search(rf"(?<![\w$]){var}=", rest) else ""
 
 
 def _set(c: shell_cmd.Cmd, var: str, read: _Text, env: dict[str, str]) -> bool:
