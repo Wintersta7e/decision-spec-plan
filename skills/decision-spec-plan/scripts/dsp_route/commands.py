@@ -1490,12 +1490,8 @@ def _resolve(
 ) -> shell_cmd.Cmd | list[shell_cmd.Cmd] | None:
     """Return c with its computed name read (_computed), and record what it assigns.
 
-    A bare assignment sets env, and so does a static `NAME=value` or array word of a
-    declaration (`export P=npm; $P publish`, DECLARES) and a `for` list (_assign). A
-    bare name a declaration gives (`export V`, `readonly V`) keeps its value; one with
-    an option the reader does not follow (DECLARE_SETS, a computed one) or a computed
-    value leaves it unread (_unnamed). The case options of `declare`, `typeset` and
-    `local` add readings: the name's later values are cased beside them (_attrs).
+    A bare assignment sets env, and so does a declaration (_declare) and a `for` list
+    (_assign).
     """
     if not c.words:
         if c.listed:
@@ -1505,36 +1501,50 @@ def _resolve(
                 _assign(read, env, [a])
         return c
     if c.name in DECLARES:
-        attributed = c.name in ATTRIBUTED
-        sets = frozenset[str]() if attributed else DECLARE_SETS
-        changes = any(
-            not w.static or (w.text[:1] in "-+" and bool(set(w.text[1:]) & sets))
-            for w in c.words[1:]
-            if "=" not in w.text
-        )
-        on = _attrs(c) if attributed else frozenset[str]()
-        for w in c.words[1:]:
-            name, eq, value = w.text.partition("=")
-            if not re.fullmatch(r"[A-Za-z_]\w*", name):
-                continue
-            if on:
-                read.attrs[name] = read.attrs.get(name, frozenset()) | on
-            if eq and not changes and (w.static or w.array is not None):
-                _assign(
-                    read, env, [(name, shell_cmd.literal(value) if w.static else w)]
-                )
-            elif eq or changes or on & COMPUTES:  # the name may hold anything
-                _unnamed(read, env, name)
-            else:
-                _mention(read, name)
+        _declare(c, env, read)
         return c
     return c if c.words[0].static else _computed(c, read.command, tri=read.tri)
 
 
+def _declare(c: shell_cmd.Cmd, env: dict[str, str], read: _Text) -> None:
+    """Record what a declaration c (DECLARES) assigns.
+
+    A static `NAME=value` or array word assigns as a bare one (`export P=npm; $P
+    publish`, _assign). A bare name (`export V`, `readonly V`) keeps its value; one
+    with an option the reader does not follow (DECLARE_SETS, a computed one) or a
+    computed word beside it, or a computed value, leaves it unread (_unnamed); a static
+    value so declared is kept, the unread value added (`export -n V=publish`). The
+    case options of `declare`, `typeset` and `local` add readings: the name's later
+    values are cased beside them (_attrs).
+    """
+    attributed = c.name in ATTRIBUTED
+    sets = frozenset[str]() if attributed else DECLARE_SETS
+    changes = any(
+        not w.static or (w.text[:1] in "-+" and bool(set(w.text[1:]) & sets))
+        for w in c.words[1:]
+        if "=" not in w.text
+    )
+    on = _attrs(c) if attributed else frozenset[str]()
+    for w in c.words[1:]:
+        name, eq, value = w.text.partition("=")
+        if not re.fullmatch(r"[A-Za-z_]\w*", name):
+            continue
+        if on:
+            read.attrs[name] = read.attrs.get(name, frozenset()) | on
+        if eq and (w.static or w.array is not None):
+            _assign(read, env, [(name, shell_cmd.literal(value) if w.static else w)])
+            if changes:  # its static value kept: the option only adds the unread
+                read.unfilled.add(name)
+        elif eq or changes or on & COMPUTES:  # the name may hold anything
+            _unnamed(read, env, name)
+        else:
+            _mention(read, name)
+
+
 # The declaration options: integer, lower or upper case, a reference to another name,
 # an associative array. Those of `declare`, `typeset` and `local` add readings
-# (_attrs); `export`'s and `readonly`'s leave the value unread (export's `-n`
-# unexports).
+# (_attrs); `export`'s and `readonly`'s add the value unread beside each static one
+# (export's `-n` unexports).
 DECLARE_SETS = frozenset("ilunA")
 # The declarations whose options the reader follows (_attrs), the case ones (CASES),
 # and those after which a name may hold a value unread: integer, reference,
