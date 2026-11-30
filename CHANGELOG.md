@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.7.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.6.0...v1.7.0) (2026-11-30)
+
+
+### Features
+
+* **budget,next-groups:** size each task group by its measured fit ([dec5501](https://github.com/Wintersta7e/decision-spec-plan/commit/dec5501f62cf95dfb4ff6deef74e0c9e5de94558))
+* **commands,outward:** refuse commands the check cannot read ([341f465](https://github.com/Wintersta7e/decision-spec-plan/commit/341f465b1c2d2a63e75f3a2e2aabb1cdaf4aa886))
+* **next-groups,usage-report:** name effort high on every dispatch ([2f529fe](https://github.com/Wintersta7e/decision-spec-plan/commit/2f529feb81d3e374d322d6f8310bc6ee595c5b8e))
+* **outward:** hold forge, HTTP, release and publish writes ([6864e2a](https://github.com/Wintersta7e/decision-spec-plan/commit/6864e2aa244e34e4e8c4609c65c8fc4951370952))
+* **push-guard,route-state:** install the pre-push hook, name its dir ([ab86ce5](https://github.com/Wintersta7e/decision-spec-plan/commit/ab86ce55e39153f2c8d560dfab5883a99eda3d57))
+* **push-guard:** honour rulings, gated rebases and an asked pair review ([7ac4013](https://github.com/Wintersta7e/decision-spec-plan/commit/7ac401329734f8b67aef86a061dd99a9e087cf59))
+* **route-state:** record the user's gate rulings from their own words ([da29fd7](https://github.com/Wintersta7e/decision-spec-plan/commit/da29fd722d9a33107b7a5b6fff0198ec308c8bb6))
+* **route-state:** refuse a message to a review seat past 150k ([8e18a0c](https://github.com/Wintersta7e/decision-spec-plan/commit/8e18a0c2dcee878b4f4275234e6984e2971c26d9))
+* **shell-cmd:** read sudo, su, ssh and uv run options as each tool does ([cb16061](https://github.com/Wintersta7e/decision-spec-plan/commit/cb1606152fc2d8c5395284dc89facad5d532b8c5))
+
+
+### Bug Fixes
+
+* **commands,outward,shell_cmd:** read what a line runs, not its prose ([abaa5d2](https://github.com/Wintersta7e/decision-spec-plan/commit/abaa5d224cf34346d8862c730a040b400a0383f3))
+* **commands,outward:** read arguments a static assignment fills ([97dd341](https://github.com/Wintersta7e/decision-spec-plan/commit/97dd3414e553cc9659928f60ddfd90327628b87d))
+* **commands,push-guard,shell-cmd:** read git options that run programs ([2fbf772](https://github.com/Wintersta7e/decision-spec-plan/commit/2fbf7721eed57442f0f14b8bb182e62dd6fd073c))
+* **commands,shell-cmd:** read watch, parallel and setsid lines ([69fcfa3](https://github.com/Wintersta7e/decision-spec-plan/commit/69fcfa35d06fb1a04a232796b69a4a56b19f4135))
+* **commands,shell-cmd:** skip only an argument's own scanned span ([31a2c57](https://github.com/Wintersta7e/decision-spec-plan/commit/31a2c5732c68fb10d153edaef5bacc3506101bfe))
+* **commands:** let a read program file write only the names it holds ([9d9d26b](https://github.com/Wintersta7e/decision-spec-plan/commit/9d9d26b039da253751f6cead0136621898c2a093))
+* **commands:** read a program's arguments as data, not its environment ([00d9ab2](https://github.com/Wintersta7e/decision-spec-plan/commit/00d9ab2e6f88ea5dd6f109501a0514676bed9200))
+* **commands:** read the gate runner's words after -- as its command ([ecd93ab](https://github.com/Wintersta7e/decision-spec-plan/commit/ecd93ab532a648caf6570a3dfc28f6634d590f23))
+* **commands:** stop refusing scripts whose writes the check can place ([c769f41](https://github.com/Wintersta7e/decision-spec-plan/commit/c769f4126129ec6e0a280f50d739fd49a9727de9))
+* **dsp_route,push_guard,gate:** lock budget saves and correct five holds ([a68f9d9](https://github.com/Wintersta7e/decision-spec-plan/commit/a68f9d9fdff0873c72290750eeb82cebf7887cf1))
+* **dsp_route,push_guard:** read pwsh shebangs and order lane gate runs ([d26bf93](https://github.com/Wintersta7e/decision-spec-plan/commit/d26bf93f80ad9f47e8931aa84cfa331b9fb4b18c))
+* **dsp_route:** keep static values a declaration assigns ([9cc1c81](https://github.com/Wintersta7e/decision-spec-plan/commit/9cc1c81c0d597a94bb190d4968cee2859d5ea64f))
+* **holds,gates:** hold a marker named to rg or to file -C ([371b964](https://github.com/Wintersta7e/decision-spec-plan/commit/371b964655d1c7387136e1c67ee11087b9bc2e23))
+* **hook,outward:** hold only outward actions, let unreadable ones run ([ee1111f](https://github.com/Wintersta7e/decision-spec-plan/commit/ee1111fc9dbc44462263e353155c41fa9fb470f6))
+* **push-guard,route-state:** bound guard git calls, ask on forge writes ([3910176](https://github.com/Wintersta7e/decision-spec-plan/commit/3910176ad2af4a01d7bea2b76052074944902640))
+* **push-guard,shell-cmd:** check every shape that runs or hides a push ([422ebbe](https://github.com/Wintersta7e/decision-spec-plan/commit/422ebbe8c18d88e8a72162907405aed13ea27947))
+* **push-guard:** hold send-pack and http-push pushes ([808098d](https://github.com/Wintersta7e/decision-spec-plan/commit/808098d9a53fac801c4646de96ee2fcfbb23405d))
+
 ## [1.6.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.5.0...v1.6.0) (2026-11-26)
 
 
