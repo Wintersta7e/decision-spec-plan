@@ -1909,6 +1909,15 @@ FILL_ROWS = (
     ("declare -n X; X=--version; gh $X pr merge 1", "O1"),
     ("declare -n V; V=publish; npm $V", "O2"),
     ("declare -i V; V=view; npm $V", None),
+    # an option the reader does not follow, or a computed word, keeps the static
+    # value the declaration assigns and adds the value unread
+    ("export -n V=publish; npm $V", "O2"),
+    ("export V=publish $W; npm $V", "O2"),
+    ('declare -x V=publish "$W"; npm $V', "O2"),
+    ("declare $OPT V=publish; npm $V", "O2"),
+    ("local $OPT V=publish; npm $V", "O2"),
+    ("readonly $OPT V=publish; npm $V", "O2"),
+    ("declare $OPT V=view; npm $V", "K4"),
     ("V=publish; unset V; npm $V", None),
     ("V=; npm ${V:+publish}", None),
     ("npm ${V:+publish}", None),
@@ -1943,6 +1952,11 @@ FILE_ROWS = (
     ("printf 'gh pr merge 1\\n' >> pclean.ps1; ./pclean.ps1", "O1"),
     ("printf 'h pr merge 1\\n' >> pnoeol.ps1; ./pnoeol.ps1", "O1"),
     ("./pnoeol.ps1", None),
+    # the stated limit: a pwsh script is read as one word list, so a program word and
+    # an outward verb anywhere in it hold the call, on separate lines or statements too
+    ("./pready.ps1", "O2"),
+    ("./psemi.ps1", "O2"),
+    ("pwsh -File psemi.ps1", "O2"),
     (
         "printf \"Invoke-Expression 'gh pr merge 1'\\n\" >> pclean.ps1; ./pclean.ps1",
         "O1",
@@ -2232,6 +2246,13 @@ def file_tree(root: pathlib.Path) -> None:
     (root / "pclean.ps1").chmod(0o755)
     _ = (root / "pnoeol.ps1").write_text("#!/usr/bin/env pwsh\ng")
     (root / "pnoeol.ps1").chmod(0o755)
+    words_apart = {
+        "pready.ps1": "# don't\nnpm ci\nWrite-Host 'ready'\nWrite-Host 'publish'\n",
+        "psemi.ps1": 'npm test; Write-Host publish\nWrite-Host "passed; publish"\n',
+    }
+    for name, text in words_apart.items():
+        _ = (root / name).write_text("#!/usr/bin/env pwsh\n" + text)
+        (root / name).chmod(0o755)
 
 
 def task_tree(root: pathlib.Path) -> None:
