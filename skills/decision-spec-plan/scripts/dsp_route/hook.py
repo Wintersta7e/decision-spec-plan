@@ -672,8 +672,35 @@ def _unregistered(name: str, event: Mapping[str, object]) -> int:
 
     While a repository on this account has the gate on alone (--gate-only), its gate
     logs are what a push is judged on, whoever writes them: a hand-written one is
-    refused (F97).
+    refused (F97), and a call that turns the gate off or edits its state goes to the
+    user (an agent's is refused).
     """
-    if name == "PreToolUse" and common.gate_markers():
-        return _forged_log(event) or 0
-    return 0
+    if name != "PreToolUse" or not common.gate_markers():
+        return 0
+    if (refused := _forged_log(event)) is not None:
+        return refused
+    return _gate_state(event) or 0
+
+
+def _gate_state(event: Mapping[str, object]) -> int | None:
+    """Ask the user about a call that turns a gate off or edits its state; None if none.
+
+    The session a gate holds is the one that would turn it off: unlike a route's lead,
+    it is never trusted with the gate's state. An agent's call is refused outright.
+    """
+    from .holds import gate_state_write
+
+    # a check that raises lets the call run, as marker_write's (Msg37)
+    how = checked(gate_state_write, event)
+    if not how:
+        return None
+    if event.get("agent_id"):
+        return deny(
+            f"{how}: only the user turns a gate off (route_state.py --gate-only)."
+        )
+    return deny(
+        f"{how}: a gate is on (route_state.py --gate-only), and its marker and its "
+        "entry under ~/.claude/dsp-routes/gates/ are what hold an unproven push. Only "
+        "the user turns it off or changes it: run this only on their explicit word.",
+        "ask",
+    )

@@ -56,6 +56,8 @@ then on:
   committed, on a clean tree. The held push's message tells Claude how to run it.
 - A push from your terminal passes.
 - A gate log written by hand rather than by `gate.py` is refused.
+- Claude turning the gate off, or editing its marker or its entry under `~/.claude/dsp-routes/`,
+  waits for your approval; a subagent's attempt is refused.
 - A bypass (`DSP_SKIP_PUSH_GUARD=1`) needs your approval, and a subagent's is refused.
 - A push the guard cannot read (`sudo`, `ssh`, `git --git-dir=…`, a `cd "$(…)"` first) is held in
   every repository on the account while any gate is on, as during a route. Push as plain

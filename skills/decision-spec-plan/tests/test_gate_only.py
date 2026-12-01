@@ -104,6 +104,7 @@ class GateOnly(support.Sandbox):
         self.passes_a_gated_push()
         self.refuses_a_hand_written_log()
         self.asks_for_a_bypass()
+        self.asks_before_its_state_changes()
         self.turns_off()
 
     def turns_on(self) -> None:
@@ -182,6 +183,34 @@ class GateOnly(support.Sandbox):
         cmd = "DSP_SKIP_PUSH_GUARD=1 git push origin main"
         _ = self.guard("ask", self.R, cmd)
         _ = self.guard(2, self.R, cmd, agent="a1")
+
+    def bash_event(self, command: str, *, agent: bool = False) -> str:
+        """A PreToolUse Bash call by session x, from agent a1 when agent."""
+        extra = f'"tool_name":"Bash","tool_input":{json.dumps({"command": command})}'
+        return support.ev(
+            "PreToolUse", "x", ('"agent_id":"a1",' if agent else "") + extra
+        )
+
+    def asks_before_its_state_changes(self) -> None:
+        """Turning the gate off, or editing its marker or entry, is the user's call."""
+        off = f"python3 {RS} --gate-only --off --repo {self.R}"
+        asked = "ask:only[\\s\\S]*the user turns it off"
+        for command in (
+            off,
+            f"rm {self.ENTRY}",
+            f"rm -rf {self.HOME}/.claude/dsp-routes",
+            f"echo '{{}}' > {self.HOME}/.claude/dsp-routes/gates/x.json",
+        ):
+            _ = self.hook(asked, self.bash_event(command))
+        tool = {"file_path": str(self.MARKER), "content": "{}"}
+        write = f'"tool_name":"Write","tool_input":{json.dumps(tool)}'
+        _ = self.hook(asked, support.ev("PreToolUse", "x", write))
+        _ = self.hook(
+            "deny:only the user turns a gate off", self.bash_event(off, agent=True)
+        )
+        _ = self.hook("silent", self.bash_event(f"cat {self.ENTRY}"))
+        _ = self.hook("silent", self.bash_event("git status"))
+        _ = self.hook("silent", self.bash_event(f"find {self.HOME}/.claude/dsp-routes"))
 
     def turns_off(self) -> None:
         """--off removes the marker and the entry; the push and the log write pass."""
