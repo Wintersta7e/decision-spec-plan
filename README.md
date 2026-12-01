@@ -10,11 +10,40 @@
 [![Python 3](https://img.shields.io/badge/python-3.11%2B%20%C2%B7%20stdlib%20only-3776ab.svg?logo=python&logoColor=white)](skills/decision-spec-plan/scripts)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20WSL2-lightgrey.svg)](#requirements)
 
-[What it checks](#what-it-checks) · [Is it worth it](#is-it-worth-it) · [How a route runs](#how-a-route-runs) · [Hooks](#hooks) · [Monitor](#monitor) · [Cost](#cost) · [Install](#install) · [Development](#development)
+[Just the gate](#just-the-gate) · [What it checks](#what-it-checks) · [Is it worth it](#is-it-worth-it) · [How a route runs](#how-a-route-runs) · [Hooks](#hooks) · [Monitor](#monitor) · [Cost](#cost) · [Install](#install) · [Development](#development)
 
 </div>
 
 ---
+
+## Just the gate
+
+The push gate works on its own, without the route and its other checks. In the repository, from a
+terminal:
+
+```bash
+DSP=$(ls -d ~/.claude/plugins/cache/decision-spec-plan/decision-spec-plan/*/scripts | sort -V | tail -1)
+python3 "$DSP/route_state.py" --gate-only
+```
+
+(From a [manual install](INSTALL.md) the scripts are in `~/.claude/skills/decision-spec-plan/scripts`.)
+That writes a marker into the repository's git directory and installs git's pre-push hook. From
+then on:
+
+- A push Claude Code runs is held until `gate.py` has run the full test command on that commit,
+  committed, on a clean tree. The held push's message tells Claude how to run it.
+- A push from your terminal passes.
+- A gate log written by hand rather than by `gate.py` is refused.
+- A bypass (`DSP_SKIP_PUSH_GUARD=1`) needs your approval, and a subagent's is refused.
+- A push the guard cannot read (`sudo`, `ssh`, `git --git-dir=…`, a `cd "$(…)"` first) is held in
+  every repository on the account while any gate is on, as during a route. Push as plain
+  `git push <remote> <ref>`.
+
+The logs live under `.git/dsp-gate/lanes/`, where no commit picks them up. Where `core.hooksPath` is
+set (husky and the like) nothing is written there: the command prints how to add the hook to that
+directory, and until then the Bash hook checks each push command itself.
+`python3 "$DSP/route_state.py" --gate-only --off` turns it off; the pre-push hook stays and passes
+every push while no gate or route is on.
 
 ## What it checks
 

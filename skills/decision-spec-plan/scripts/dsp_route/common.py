@@ -26,6 +26,9 @@ except ImportError:  # Windows: budget saves go unlocked
 
 MARKER = "dsp-route.json"
 REGISTRY = pathlib.Path.home() / ".claude" / "dsp-routes"
+# One entry per repository with the gate on alone (route_state.py --gate-only), naming
+# its marker. Apart from REGISTRY's session entries: those arm the route's other hooks.
+GATES = REGISTRY / "gates"
 # The entry point the messages name: hooks.json and the docs call it, never this
 # package.
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "route_state.py"
@@ -493,6 +496,16 @@ def load_json(path: pathlib.Path) -> dict[str, object]:
         return as_dict(parse_json(path.read_text())) or {}
     except (OSError, ValueError):
         return {}
+
+
+def gate_markers() -> list[str]:
+    """Return the markers of this account's gate-only repositories that still exist."""
+    found: list[str] = []
+    for f in sorted(GATES.glob("*.json")):
+        marker = load_json(f).get("marker")
+        if isinstance(marker, str) and marker and pathlib.Path(marker).is_file():
+            found.append(marker)
+    return found
 
 
 def write_atomic(path: pathlib.Path, text: str) -> None:
