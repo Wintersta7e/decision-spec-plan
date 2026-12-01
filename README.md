@@ -2,7 +2,7 @@
 
 # decision-spec-plan
 
-**Evidence-based gates for multi-agent Claude Code work.**
+**Claude Code says "all tests pass" and pushes. This makes it prove it first.**
 
 [![CI](https://github.com/Wintersta7e/decision-spec-plan/actions/workflows/ci.yml/badge.svg)](https://github.com/Wintersta7e/decision-spec-plan/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -15,6 +15,28 @@
 </div>
 
 ---
+
+You ask Claude Code for a fix. It reports "all tests pass", commits and pushes, and CI goes red:
+it ran a subset of the tests, or ran them on a tree with changes it never committed, or a pipe
+swallowed the failing exit status. Its word was all you had to go on.
+
+With this plugin, a push Claude Code runs goes out only when a log written by the gate runner shows
+that exact commit passing your full test command on a clean tree. A push from your own terminal is
+never touched.
+
+<p align="center">
+  <img src="docs/demo.svg" width="803" alt="A push from Claude Code is blocked because no gate log names the commit; the gate runner runs the tests and writes the log; the same push then goes out.">
+</p>
+
+Install, inside Claude Code:
+
+```text
+/plugin marketplace add Wintersta7e/decision-spec-plan
+/plugin install decision-spec-plan@decision-spec-plan
+```
+
+Then turn on [just the gate](#just-the-gate) in a repository, or hand Claude a task with **"dsp"**
+to run the whole [route](#how-a-route-runs) and every check below.
 
 ## Just the gate
 
