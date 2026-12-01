@@ -115,6 +115,10 @@ holds one with `--no-verify`; where it is not, the command guard checks that pus
 refs against the gate logs itself, and holds one with no refspec or the matching
 refspec `:`.
 
+`route_state.py --gate-only` turns the gate on with no route: its marker, in the
+repository's git directory, counts as a route's everywhere above, with no rung, harness,
+ruling or review, and its gate logs under `<git-common-dir>/dsp-gate/lanes/`.
+
 Every git call of one run shares a 30 s deadline (`HOOK_GIT_SECONDS` in
 dsp_route/common.py); past it a route's command or push is blocked, naming the timeout.
 
@@ -742,7 +746,8 @@ def reviewed(
 def active_route() -> str | None:
     """Return the marker of any route registered on this account that is still active.
 
-    A route is registered by route_state.py --activate.
+    A route is registered by route_state.py --activate; a repository with the gate on
+    alone, by route_state.py --gate-only.
     """
     for f in sorted(REGISTRY.glob("*.json")):
         try:
@@ -751,7 +756,8 @@ def active_route() -> str | None:
             continue
         if isinstance(marker, str) and marker and _is_file(marker):
             return marker
-    return None
+    gates = common.gate_markers()
+    return gates[0] if gates else None
 
 
 def route_marker(repo: StrPath, session: str) -> str | None:
@@ -2552,11 +2558,13 @@ class Guard:
     def report(self, blocked: Blocked) -> str:
         """Return the message of the push that failed, blocked naming its route."""
         marker, planning, rung, harness = blocked
+        gate_only = common.load_json(pathlib.Path(marker)).get("gate_only") is True
+        active = "gate on" if gate_only else "route active"
         out: list[str] = []
         if self.forms:
             out.append(
                 "[push_guard] a push whose target the guard cannot read from the "
-                f"command — BLOCKED (decision-spec-plan route active: {marker}).\n"
+                f"command — BLOCKED (decision-spec-plan {active}: {marker}).\n"
             )
             out += [f"  held: {s}" for s in self.forms]
             out.append("""
@@ -2569,7 +2577,7 @@ DSP_SKIP_PUSH_GUARD=1.""")
         if self.missing:
             out.append(
                 "[push_guard] `git push` of a commit no full gate has passed — BLOCKED "
-                f"(decision-spec-plan route active: {marker}).\n"
+                f"(decision-spec-plan {active}: {marker}).\n"
             )
             out += [f"  not gated: {s}" for s in self.missing]
             out.append(f"""

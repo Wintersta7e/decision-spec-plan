@@ -437,6 +437,7 @@ SAFETY: dict[str, str] = {
 DISCIPLINE: dict[str, str] = {
     "outward": "it holds only what it read as outward; a push is the pre-push hook's",
     "marker_write": "it catches an agent's mistake, as the outward check (Msg37)",
+    "gate_state_write": "it catches a gate turned off by mistake, as marker_write",
     "agent_pre": "its hunt- branch refuses inside hunter_pre; exec- is discipline",
     "dead_recipient": "a message to an ended agent is only named",
     "stale_seat": "a resumed review seat costs tokens, never publishes",

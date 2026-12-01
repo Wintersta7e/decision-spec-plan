@@ -31,6 +31,7 @@ Usage:
     route_state.py --budget LABEL --estimate M [--agents N --tasks T] [--phase P]
         [--repo R] [--base pin|catch-up|merge]
     route_state.py --fingerprint REPO
+    route_state.py --gate-only [--repo DIR] [--off]
 
 --main defaults to the repository's default branch. --sections `38-` counts every
 section from §38 on (a phase whose last section is not known yet). --all lists every
@@ -78,6 +79,16 @@ the files under its `info/`, and its hooks dir's path, names and bytes
 (`core.hooksPath` honoured); global and system config stay out. The lead prints it
 before a hunt's first dispatch and after its last return; a different digest stops
 the route for the user (prompts.md §8, F109). Exit 2 when REPO is no git repository.
+
+--gate-only turns the push gate on by itself, with no route: the repository (default:
+the current directory) gets a marker whose planning dir is `<git-common-dir>/dsp-gate`,
+an entry under ~/.claude/dsp-routes/gates/ and the pre-push hook --activate installs.
+No session is registered, so no other hold of the route applies: push_guard.py holds a
+push Claude Code runs of a commit no gate log in `<git-common-dir>/dsp-gate/lanes/`
+passed (gate.py writes them), and the hook refuses a gate log written by hand in every
+session. A push from a terminal passes. --off removes the marker and the entry; the
+pre-push hook stays and passes every push while no gate or route is on. Exit 2 outside
+a git work tree, or when that planning dir's marker is a route's.
 
 --budget records the route's estimate in M units (costs.md) — the lead, every review and
 agent of the stages left — in <planning-dir>/route-budget.json, one budget a route
@@ -204,6 +215,21 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         ap.error(f"--gate-unrule {a.gate_unrule}: give a ruling's id, GR<n>")
 
 
+def own_arguments(argv: list[str]) -> int:
+    """Run --gate-only, --budget or --fingerprint, which parse argv themselves."""
+    if "--gate-only" in argv:
+        from dsp_route.gate_only import gate_only
+
+        return gate_only(argv)
+    if "--budget" in argv:
+        from dsp_route.budget import budget
+
+        return budget(argv)
+    from dsp_route.fingerprint import fingerprint_cli
+
+    return fingerprint_cli(argv)
+
+
 def main() -> int:
     """Run the hook, the budget mode or the report (and --activate); the exit status."""
     # Each mode imports only its own modules: the hook runs on every tool call of every
@@ -213,14 +239,8 @@ def main() -> int:
         from dsp_route.hook import hook
 
         return hook()
-    if "--budget" in argv:
-        from dsp_route.budget import budget
-
-        return budget(argv)
-    if "--fingerprint" in argv:
-        from dsp_route.fingerprint import fingerprint_cli
-
-        return fingerprint_cli(argv)
+    if {"--gate-only", "--budget", "--fingerprint"} & set(argv):
+        return own_arguments(argv)
     from dsp_route.activate import activate, end
     from dsp_route.report import report
 

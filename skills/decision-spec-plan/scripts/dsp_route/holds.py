@@ -63,8 +63,14 @@ MARKER_MODES = (
     "--end",
     "--gate-rule",
     "--gate-unrule",
+    "--gate-only",
     "--install-pre-push",
 )
+# the account's registry: route sessions' entries and, under gates/, each gate's
+REGISTRY_WORD = re.compile(r"(?<![\w-])dsp-routes(?![\w-])")
+# the programs that remove or move what they name: one naming the registry turns a
+# gate off (a search or a read of it is no hold)
+REMOVERS = frozenset({"rm", "rmdir", "mv", "unlink", "shred", "truncate"})
 # The programs that only read the files they name, with no output-file operand or
 # option: a marker named as their argument, not as a `>` target, is no write. Not
 # xxd (its second operand is written), less (`-o`/`--log-file` write a file) nor rg
@@ -268,6 +274,39 @@ def marker_write(event: Mapping[str, object]) -> str | None:
     if event.get("tool_name") != "Bash":
         return None
     return _bash_writes_marker(str(tool_input.get("command") or ""))
+
+
+def gate_state_write(event: Mapping[str, object]) -> str | None:
+    """Return how a call would turn a gate off or change its state (--gate-only).
+
+    marker_write (the gate's marker and its entry are both named `dsp-route*.json`,
+    and `--gate-only` is a marker-writing mode), or a call that names the registry
+    `dsp-routes` as an edit tool's file, a `>` target, or a word of a program that
+    removes or moves files (REMOVERS). Like marker_write it catches a mistake; it is
+    not a sandbox.
+    """
+    if how := marker_write(event):
+        return how
+    tool_input = _tool_input(event)
+    if event.get("tool_name") in EDITS:
+        path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+        hit = REGISTRY_WORD.search(path)
+        return (
+            f"{event['tool_name']} of {path} edits the routes' registry"
+            if hit
+            else None
+        )
+    if event.get("tool_name") != "Bash":
+        return None
+    for _, c in shell_cmd.events(str(tool_input.get("command") or "")):
+        if not isinstance(c, shell_cmd.Cmd):
+            continue
+        words = [w.text for op, w in c.redirects if ">" in op]
+        words += c.argv if c.name in REMOVERS else []
+        if word := next((w for w in words if REGISTRY_WORD.search(w)), None):
+            part = " ".join(c.argv)[:EXCERPT]
+            return f"`{part}` names {word}, the registry that holds a gate's entry"
+    return None
 
 
 def dead_recipient(event: Mapping[str, object], entry: RegistryEntry) -> str | None:

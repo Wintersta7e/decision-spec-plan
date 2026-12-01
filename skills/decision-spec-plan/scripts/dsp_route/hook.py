@@ -225,26 +225,33 @@ def _unfinished(act: str) -> int:
     )
 
 
+def _forged_log(event: Mapping[str, object]) -> int | None:
+    """Refuse a call that writes a gate log by hand; None when it writes none (F97)."""
+    from .gate_log import gate_log_edit
+
+    how, error = failed_closed(gate_log_edit, event)
+    if error == common.timed_out():
+        how = f"this call may write a gate log, and its check did not finish ({error})"
+    if not how:
+        return None
+    return deny(
+        f"{how}: a gate log holds only what the gate printed — it is the evidence "
+        "a push and a lane return are judged on. Re-run the gate through the "
+        "runner, which writes every line the push check reads (`<skill-dir>/"
+        "scripts/gate.py <planning-dir> <name> -- '<gate>'`), or copy a real run's "
+        "output in. A gate that cannot pass goes back to the lead and the user: "
+        "escalating is a success, an edited log is not (F97)."
+    )
+
+
 def _pre_tool_use(
     event: Mapping[str, object], session: str, entry: RegistryEntry
 ) -> int:
     """Run the PreToolUse checks of a registered session."""
-    from .gate_log import gate_log_edit
-
     if (refused := _review(event, entry)) is not None:
         return refused
-    how, error = failed_closed(gate_log_edit, event)
-    if error == common.timed_out():
-        how = f"this call may write a gate log, and its check did not finish ({error})"
-    if how:
-        return deny(
-            f"{how}: a gate log holds only what the gate printed — it is the evidence "
-            "a push and a lane return are judged on. Re-run the gate through the "
-            "runner, which writes every line the push check reads (`<skill-dir>/"
-            "scripts/gate.py <planning-dir> <name> -- '<gate>'`), or copy a real run's "
-            "output in. A gate that cannot pass goes back to the lead and the user: "
-            "escalating is a success, an edited log is not (F97)."
-        )
+    if (refused := _forged_log(event)) is not None:
+        return refused
     if (held := _outward_hold(event, entry)) is not None:
         return held
     if event.get("agent_id"):
@@ -613,6 +620,10 @@ def hook() -> int:
     bubblewrap cannot run: a backstop against a slip, not a sandbox, that checks spend
     at the dispatch and reserves nothing (F109).
 
+    In a session no route registered, while a repository on this account has the gate
+    on alone (route_state.py --gate-only), PreToolUse refuses a gate log written by hand
+    (F97) and checks nothing else.
+
     Returns:
         The hook's exit code: 2 sends an agent back to its running job, else 0.
     """
@@ -653,4 +664,43 @@ def hook() -> int:
             common.git_deadline(common.HOOK_GIT_SECONDS),
         ):
             return _registered(name, event, session, entry_path, t0)
-    return 0
+    return _unregistered(name, event)
+
+
+def _unregistered(name: str, event: Mapping[str, object]) -> int:
+    """Run the one check of a session no route registered; the hook's exit code, 0.
+
+    While a repository on this account has the gate on alone (--gate-only), its gate
+    logs are what a push is judged on, whoever writes them: a hand-written one is
+    refused (F97), and a call that turns the gate off or edits its state goes to the
+    user (an agent's is refused).
+    """
+    if name != "PreToolUse" or not common.gate_markers():
+        return 0
+    if (refused := _forged_log(event)) is not None:
+        return refused
+    return _gate_state(event) or 0
+
+
+def _gate_state(event: Mapping[str, object]) -> int | None:
+    """Ask the user about a call that turns a gate off or edits its state; None if none.
+
+    The session a gate holds is the one that would turn it off: unlike a route's lead,
+    it is never trusted with the gate's state. An agent's call is refused outright.
+    """
+    from .holds import gate_state_write
+
+    # a check that raises lets the call run, as marker_write's (Msg37)
+    how = checked(gate_state_write, event)
+    if not how:
+        return None
+    if event.get("agent_id"):
+        return deny(
+            f"{how}: only the user turns a gate off (route_state.py --gate-only)."
+        )
+    return deny(
+        f"{how}: a gate is on (route_state.py --gate-only), and its marker and its "
+        "entry under ~/.claude/dsp-routes/gates/ are what hold an unproven push. Only "
+        "the user turns it off or changes it: run this only on their explicit word.",
+        "ask",
+    )

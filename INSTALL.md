@@ -26,6 +26,9 @@ shell while a route is active in the repository, so a push from your terminal pa
 `!git push` typed in the session does not (prefix it with `DSP_SKIP_PUSH_GUARD=1`). To remove it,
 delete `.git/hooks/pre-push` and rename `pre-push.dsp-orig` back.
 
+`route_state.py --gate-only` installs the same hook with only the push gate on, no route (README,
+Just the gate); `--gate-only --off` turns it off.
+
 **Upgrading**: the copy overwrites `agents/dsp-*.md`, so save each file's `tools:` line first if you
 edited it, and put it back after. A file this package no longer ships stays behind: compare
 `ls -R ~/.claude/skills/decision-spec-plan` with the package. Then run the hook suite (last
