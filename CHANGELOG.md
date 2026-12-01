@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.7.0...v1.8.0) (2026-12-01)
+
+
+### Features
+
+* **route-state,push-guard:** run the push gate alone with --gate-only ([#32](https://github.com/Wintersta7e/decision-spec-plan/issues/32)) ([bfdd7e3](https://github.com/Wintersta7e/decision-spec-plan/commit/bfdd7e35886a2692cd585e9c223e7c694b570c91))
+
 ## [1.7.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.6.0...v1.7.0) (2026-11-30)
 
 
