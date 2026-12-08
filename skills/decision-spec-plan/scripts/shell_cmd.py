@@ -362,7 +362,8 @@ class Opaque(str):
     may push whatever its words say; fed_to, the shell that reads script on its stdin
     (`bash < x`), else empty; fed_text, the static text a shell reads on stdin instead
     (`echo ls | bash`, `bash <<'EOF'`), else None; option, the wrapper option word the
-    reader does not know (`env --frobnicate`), else None; redirects and at, as Cmd's.
+    reader does not know (`env --frobnicate`), else None; redirects and at, as Cmd's;
+    args, the words after a script a shell runs (`bash x a b`), else empty.
     """
 
     __slots__: tuple[str, ...] = ("__dict__",)
@@ -376,6 +377,7 @@ class Opaque(str):
     option: str | None
     redirects: tuple[tuple["Redirect", Word], ...]
     at: At
+    args: list[Word]
 
     def __new__(  # noqa: PLR0913 - one keyword per field
         cls,
@@ -399,6 +401,7 @@ class Opaque(str):
         self.option = None
         self.redirects = ()
         self.at = ()
+        self.args = []
         return self
 
 
@@ -1128,7 +1131,9 @@ def _shell(
         yield "opaque", opaque
     else:
         what = f"`{name}` running a script"
-        yield "opaque", Opaque(what, words[i], assigns=assigns)
+        opaque = Opaque(what, words[i], assigns=assigns)
+        opaque.args = words[i + 1 :]
+        yield "opaque", opaque
 
 
 def _eval(words: list[Word], assigns: list[Assign]) -> Iterator[Event]:

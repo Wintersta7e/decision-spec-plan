@@ -5,6 +5,7 @@ Read as bash reads it (shell_cmd.py), with a word-by-word fallback for text the 
 cannot follow.
 """
 
+import functools
 import os
 import pathlib
 import re
@@ -15,6 +16,7 @@ from typing import NamedTuple, cast
 
 import shell_cmd
 
+from . import common
 from .common import SKILL_DIR, parse_json
 
 # Git commands that make a commit: one made before the agent re-reads a ruling skips it
@@ -1443,8 +1445,11 @@ def _sets(word: shell_cmd.Word, command: str) -> int:
 
 
 def _mentions(name: str, command: str) -> int:
-    """Return how often the command names the variable name, not as `$name`."""
-    return len(re.findall(rf"(?<![\w${{]){name}(?!\w)", command))
+    """Return how often the command names the variable name, not as `$name`.
+
+    A `-` beside the name makes another word: `base-url` does not name `url`.
+    """
+    return len(re.findall(rf"(?<![\w${{-]){name}(?![\w-])", command))
 
 
 def _filled(
@@ -1602,7 +1607,8 @@ def _assign(
     last one unnamed leaves the name unset in env. An attribute declared on the line
     (_attrs) only adds readings, for the reader does not follow where it holds: a
     case each value cased beside it (_cased), integer, a reference or associative
-    the value unread.
+    the value unread. A lone lookup of the WSL gateway gives the gateway
+    (common.gateway_word).
     """
     name = assigns[0][0]
     attrs = read.attrs.get(name, frozenset())
@@ -1612,7 +1618,9 @@ def _assign(
         words = v.array if v.array is not None else [v]
         listing = v.array is not None or listed
         got = [
-            None if listing and (_globbed(w) or not w.static) else w.expand(env)
+            None
+            if listing and (_globbed(w) or not w.static)
+            else _assigned_value(w, env, read)
             for w in words
         ]
         known = tuple(x for x in got if x is not None)
@@ -1633,6 +1641,78 @@ def _assign(
         _ = env.pop(name, None)
     else:
         env[name] = last[0] if last else ""
+
+
+def _assigned_value(w: shell_cmd.Word, env: dict[str, str], read: _Text) -> str | None:
+    """Return the value w gives a name (Word.expand), or None when it is unknown.
+
+    A word that is one lookup of the WSL gateway gives the gateway where the line
+    cannot change what the lookup runs (_gateway, common.gateway_word); outside WSL it
+    stays unknown.
+    """
+    value = w.expand(env)
+    if value is None and [k for k, _ in w.parts] == ["exp"]:
+        return _gateway(w.parts[0][1], read)
+    return value
+
+
+# Shell builtins and reserved words that may change what a later command of the line
+# runs or runs with: a function, an alias, a variable, the directory, the options
+SHELL_STATE = frozenset(
+    {
+        *(".", "alias", "bind", "builtin", "caller", "cd", "command", "compgen"),
+        *("complete", "compopt", "declare", "dirs", "disown", "enable", "eval"),
+        *("exec", "export", "fc", "getopts", "hash", "history", "jobs", "let"),
+        *("local", "mapfile", "popd", "printf", "pushd", "read", "readarray"),
+        *("readonly", "set", "shift", "shopt", "source", "trap", "type", "typeset"),
+        *("ulimit", "umask", "unalias", "unset", "wait"),
+        *("case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for"),
+        *("function", "if", "in", "select", "then", "until", "while", "{", "}"),
+        *("[[", "]]", "!", "time"),
+    }
+)
+# The variables that change which program a name runs, or how a line splits
+RESOLVING = frozenset({"PATH", "BASH_ENV", "ENV", "IFS"})
+
+
+def _gateway(part: str, read: _Text) -> str | None:
+    """Return the WSL gateway a substitution part looks up (common.gateway_word).
+
+    Only on the line itself, never in text it runs (a script, a `-c` body), and only
+    where the line cannot change what the lookup runs (_redefines); else None.
+    """
+    near = common.gateway_word(part)
+    return near if near and read.depth == 0 and not _redefines(read.command) else None
+
+
+@functools.cache
+def _redefines(command: str) -> bool:
+    """Return whether a line may change what a command it runs resolves to.
+
+    A function definition (`name()`, `function`), a builtin or reserved word that
+    changes the shell's state (SHELL_STATE), a computed command name, or an
+    assignment to a RESOLVING variable, anywhere in it; text the reader cannot scan
+    may too. Words read out of a static string (`bash -c '…'`) run in another shell.
+    """
+    if re.search(r"\(\s*\)|(?<![\w-])function(?![\w-])", command):
+        return True
+    try:
+        simples = shell_cmd.simple_commands(command)
+    except Exception:  # noqa: BLE001 — unreadable text may redefine anything
+        return True
+    for s in simples:
+        if s.quoted:
+            continue
+        for w in s.words:
+            m = re.match(r"([A-Za-z_]\w*)(?:\[[^]]*\])?\+?=", w.text)
+            if m and w.parts and w.parts[0][0] == "lit":
+                if m[1] in RESOLVING:
+                    return True
+                continue
+            if not w.static or w.text in SHELL_STATE:
+                return True
+            break
+    return False
 
 
 def _cased(value: str, case: Callable[[str], str]) -> str:
@@ -1667,11 +1747,14 @@ def _variants(
     A word the line's static assignments fill is read as each value its names may
     take (_choices), split into words as bash splits it: `V=test; V=publish; npm $V`
     and `for V in publish; do npm $V; done` run `npm publish`, `a="pr merge 1"; gh
-    $a` runs `gh pr merge 1`. Any other computed word stays as it is.
+    $a` runs `gh pr merge 1`. A word they do not fill whole may have its leading
+    expansions filled (_head_filled). Any other computed word stays as it is.
     """
     alts: list[list[list[shell_cmd.Word]]] = []
     for w in c.words:
         got = None if w.static else _choices(w, env, read)
+        if got is None and not w.static and (head := _head_filled(w, env, read)):
+            got = [[head]]
         alts.append([[w]] if got is None else got)
     if all(a == [[w]] for a, w in zip(alts, c.words, strict=True)):
         return [c]
@@ -1685,6 +1768,48 @@ def _variants(
         filled.fed_text, filled.redirects, filled.at = c.fed_text, c.redirects, c.at
         out.append(filled)
     return out
+
+
+# A value a word's head or a script's argument is read as: plain URL text, no space,
+# quote, glob or expansion in it
+HEAD_VALUE = re.compile(r"[\w.:/@%+=,~-]*")
+
+
+def _head_filled(
+    w: shell_cmd.Word, env: dict[str, str], read: _Text
+) -> shell_cmd.Word | None:
+    """Return w with its leading expansions filled and its tail computed, or None.
+
+    `u=http://127.0.0.1:1; curl -X POST "$u/$x"` posts to `http://127.0.0.1:1/$x`:
+    each expansion up to the first that is not one static value of HEAD_VALUE text
+    (_choices) or a lookup of the WSL gateway (common.gateway_word) is filled, the rest
+    kept, so the word stays computed. None when no expansion was filled, or every one
+    was by a name (_choices read the whole word).
+    """
+    head = shell_cmd.Word()
+    filled = gateway = False
+    for k, (kind, s) in enumerate(w.parts):
+        if kind != "exp":
+            head.add(kind, s)
+            continue
+        if (near := _gateway(s, read)) is not None:
+            head.add("q", near)
+            filled = gateway = True
+            continue
+        one = shell_cmd.Word()
+        one.add("exp", s)
+        one.source, one.end = f'"{s}"', len(s) + 2  # in place: never split
+        got = _choices(one, env, read)
+        value = got[0][0] if got and len(got) == 1 and len(got[0]) == 1 else None
+        if not (
+            value is not None and value.static and HEAD_VALUE.fullmatch(value.text)
+        ):
+            for rest in w.parts[k:]:
+                head.add(*rest)
+            return head if filled else None
+        head.add("q", value.text)
+        filled = True
+    return head if gateway else None
 
 
 def _choices(
@@ -1842,14 +1967,53 @@ def _ifs_split(value: str, env: dict[str, str], command: str) -> list[str]:
 def _script(
     target: shell_cmd.Cmd | shell_cmd.Opaque, here: str | None, depth: int
 ) -> tuple[shell_cmd.Word | None, str | None]:
-    """Return the script file target runs and its text, None where it cannot be read."""
+    """Return the script file target runs and its text, None where it cannot be read.
+
+    The text has its top-level `name=$N` read from the arguments it runs with (_bound).
+    """
     if isinstance(target, shell_cmd.Opaque):
-        script = target.script
-        return script, (
-            shell_cmd.read_script(script, here) if depth < SCRIPT_DEPTH else None
-        )
-    script = target.words[0] if target.words and depth < SCRIPT_DEPTH else None
-    return script, shell_cmd.run_script(script, here)
+        script, args = target.script, target.args
+        text = shell_cmd.read_script(script, here) if depth < SCRIPT_DEPTH else None
+    else:
+        script = target.words[0] if target.words and depth < SCRIPT_DEPTH else None
+        args, text = target.words[1:], shell_cmd.run_script(script, here)
+    return script, None if text is None else _bound(text, args)
+
+
+# A script's column-0 `name=$N`, `name="$N"`, `name="${N:?…}"` or `${N:-…}` (N 1–9)
+BOUND = re.compile(
+    r"([A-Za-z_]\w*)=(\"?)\$(?:([1-9])|\{([1-9])(?::?[-?][^}]*)?\})\2(?=\s|$)"
+)
+# What moves a script's arguments: its `$N` is then not the argument it ran with
+MOVES = re.compile(r"(?<![\w-])(?:shift|getopts)(?![\w-])|(?<![\w-])set\s+--(?!\S)")
+
+
+def _bound(text: str, args: Sequence[shell_cmd.Word]) -> str:
+    """Return a script's text with its top-level `name=$N` set to argument N.
+
+    `bash k.sh http://127.0.0.1:1` runs k.sh's `url=$1` as `url='http://127.0.0.1:1'`:
+    a column-0 line outside a function body (from `f() {` or `function f` to a
+    column-0 `}`), argument N static HEAD_VALUE text. A script that moves its
+    arguments (MOVES) is left as it is.
+    """
+    if MOVES.search(text):
+        return text
+    lines = text.splitlines(keepends=True)
+    inside = False
+    for k, line in enumerate(lines):
+        if inside:
+            inside = not line.startswith("}")
+            continue
+        if re.match(r"function\s|[A-Za-z_][\w-]*\s*\(\s*\)", line):
+            inside = True
+            continue
+        if not (m := BOUND.match(line)):
+            continue
+        n = int(m[3] or m[4])
+        arg = args[n - 1] if n <= len(args) else None
+        if arg and arg.static and arg.text and HEAD_VALUE.fullmatch(arg.text):
+            lines[k] = f"{m[1]}='{arg.text}'{line[m.end() :]}"
+    return "".join(lines)
 
 
 def _nested(
