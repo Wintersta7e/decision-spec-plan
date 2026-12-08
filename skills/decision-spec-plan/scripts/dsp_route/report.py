@@ -53,7 +53,6 @@ FULL_SHA = re.compile(r"[0-9a-f]{40}")
 MergedLane = TypedDict(
     "MergedLane", {"main": str, "how": str, "as": str | None, "record": str | None}
 )
-SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
 FINAL_SHA = re.compile(
     r"^\W*Final SHA:\W*([0-9a-f]{7,40})\b", re.MULTILINE | re.IGNORECASE
 )
@@ -726,6 +725,50 @@ def _worktrees(repo: StrPath) -> dict[str, Worktree]:
     return worktrees
 
 
+WINDOWS_DRIVE = re.compile(r"/mnt/[a-z]/")  # how WSL mounts a Windows drive
+
+
+def lane_dir(top: pathlib.Path, plan: str) -> pathlib.Path:
+    """Return where `execution.md` puts a new lane worktree of the repo at top.
+
+    Beside the repo, or under `~/dsp-worktrees` when the repo is on a Windows drive:
+    WSL ran the same tests 3.7 times slower from `/mnt/<drive>`.
+    """
+    if WINDOWS_DRIVE.match(f"{top}/"):
+        return pathlib.Path.home() / "dsp-worktrees" / f"{top.name}-{plan}"
+    return top.with_name(f"{top.name}-{plan}")
+
+
+def own_worktree(path: str, top: pathlib.Path, lane: str, checkpoint: str) -> bool:
+    """Return whether the worktree at path is this route's lane's.
+
+    It is when it sits at lane_dir of the repo at top, or the lane's checkpoint text
+    names its path, as listed or resolved (`~` for the home directory too): a worktree
+    another route of the same branch name checked out is not.
+    """
+    resolved = pathlib.Path(path).resolve()
+    if resolved == lane_dir(top, lane).resolve():
+        return True
+    home = str(pathlib.Path.home())
+    names = {path, str(resolved)}
+    names |= {"~" + n.removeprefix(home) for n in names if n.startswith(home + "/")}
+    # a path ends where no path character follows: /x/a is not named by /x/ab
+    return any(re.search(re.escape(n) + r"(?![\w/-]|\.\w)", checkpoint) for n in names)
+
+
+def foreign_worktree(repo: StrPath, lane: str, checkpoint: pathlib.Path) -> str | None:
+    """Return the path of the lane branch's worktree when it is not the lane's.
+
+    None when the branch has no worktree, or it is the lane's (own_worktree).
+    """
+    wt = _worktrees(repo).get(lane)
+    if not wt or not wt[0]:
+        return None
+    text = checkpoint.read_text(errors="replace") if checkpoint.exists() else ""
+    top = pathlib.Path(repo).resolve()
+    return None if own_worktree(wt[0], top, lane, text) else wt[0]
+
+
 def _merge_records(lanes: pathlib.Path) -> dict[str, tuple[str, str, str]]:
     """Return the integrator's record of each lane it rebased or squashed.
 
@@ -810,6 +853,8 @@ class _Lanes:
     repo: str
     main: str
     worktrees: dict[str, Worktree]
+    # {lane id: its checkpoint's text}: a worktree it names is the lane's
+    checkpoints: dict[str, str]
     records: dict[str, tuple[str, str, str]]
     # each checkpoint SHA's full commit SHA, and every commit on main: one git call
     # each for all lanes the cache does not answer, where one per lane cost a hook
@@ -928,9 +973,14 @@ def _lane_check(
 def _git_lane(lanes: _Lanes, lane_id: str, sha: str) -> GitLane:
     """Return what git says of one lane's checkpoint SHA.
 
-    A lane the cache answers takes its commit and how it merged from the entry.
+    A lane the cache answers takes its commit and how it merged from the entry. Its
+    branch's worktree counts only when it is the lane's (own_worktree).
     """
     wt = lanes.worktrees.get(lane_id)
+    top = pathlib.Path(lanes.repo).resolve()
+    text = lanes.checkpoints.get(lane_id, "")
+    if wt and wt[0] and not own_worktree(wt[0], top, lane_id, text):
+        wt = None
     fact: GitLane = {
         "sha": sha,
         "commit": None,
@@ -1082,6 +1132,13 @@ def _git_facts(
         repo=repo,
         main=main,
         worktrees=_worktrees(repo),
+        checkpoints={
+            c["id"]: (pathlib.Path(a.planning_dir) / c["path"]).read_text(
+                errors="replace"
+            )
+            for c in state["checkpoints"]
+            if c["id"] in found
+        },
         records=records,
         commits=commits,
         on_main=frozenset(on_main),
@@ -1106,10 +1163,12 @@ def _git_facts(
 
 
 def _checkpoint_sha(text: str) -> tuple[str | None, bool]:
-    """Return a checkpoint's SHA, and whether a `Final SHA:` line gave it."""
+    """Return a checkpoint's SHA, and whether a `Final SHA:` line gave it.
+
+    Only that line: a SHA in prose may be a merge or an earlier head, never the lane's.
+    """
     final = [m[1] for m in FINAL_SHA.finditer(text)]
-    shas = final or [m[0] for m in SHA.finditer(text)]
-    return (shas[-1] if shas else None), bool(final)
+    return (final[-1] if final else None), bool(final)
 
 
 def _rel(path: pathlib.Path, base: pathlib.Path) -> str:
@@ -1531,7 +1590,7 @@ def _checkpoint_flags(c: CheckpointFact, lane: Lane, g: GitFacts | None) -> list
     path, lane_id = c["path"], c["id"]
     if not c["final_sha_line"]:
         what = "no `Final SHA:` line"
-        line = f"{what:<34} {path} (last SHA in the text used)"
+        line = f"{what:<34} {path} (no SHA read)"
         out.append(_flag("no-final-sha", path, line))
     if lane["basis"] == "unknown":
         what = "checkpoint SHA not in the repo"

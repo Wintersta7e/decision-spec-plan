@@ -9,8 +9,8 @@ gates      0 green · 0 red · 0 without exit= · 0 integration files
     lanes/p1-02-a-checkpoint.md                         0.1 KB    3d  'Final SHA: a3dde8f3befd40ecc62772fdc35d55ce788eafd4'
     p1-02-a                                          a3dde8f3befd40ecc62772fdc35d55ce788eafd4 not merged, branch 2 not on main · 1 commits · no gate log at this SHA · trailers none
     lanes/p1-03-a-checkpoint.md                         0.6 KB    3d  '- [x] step 38'
-    p1-03-a                                          f3703bf9594a5c46b229c095a927328edfd0d103 not merged · 1 commits · no gate log at this SHA · trailers none
+    p1-03-a                                          no SHA
 flags      3
-  no `Final SHA:` line               lanes/p1-03-a-checkpoint.md (last SHA in the text used)
+  no `Final SHA:` line               lanes/p1-03-a-checkpoint.md (no SHA read)
   checkpoint over 35 lines           lanes/p1-03-a-checkpoint.md (40 — the next group overwrites it with the lane's state and map)
   rulings over 12 KB                 lanes/p1-03-a-rulings.md (13 KB — between groups, move the applied ones to p1-03-a-rulings-archive.md)

@@ -17,6 +17,7 @@ from unittest import mock
 
 from typing_extensions import override
 
+import report_shapes
 import support
 from support import RS, jline
 
@@ -226,7 +227,7 @@ class Next(_Next):
 
     def test_lane_dir(self) -> None:
         """A repo on a Windows drive gets its lane worktree on WSL's own disk."""
-        from dsp_route.next_groups import lane_dir
+        from dsp_route.report import lane_dir
 
         cases = {
             "/mnt/c/src/app": Path.home() / "dsp-worktrees/app-p1-01",
@@ -237,6 +238,130 @@ class Next(_Next):
         for top, want in cases.items():
             got = lane_dir(Path(top), "p1-01")
             self.ok(f"{top}: {got}", got == want, f"want {want}")
+
+
+class NextWorktree(_Next):
+    """AC-P14-4-16: a lane takes its branch's worktree only at this route's path.
+
+    One plan, p1-01; its branch checked out elsewhere (another route's of that name)
+    is refused unless the lane's checkpoint names that path.
+    """
+
+    @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Write the one-plan index, its plan and the brief."""
+        super().setUpClass()
+        _ = cls.write(
+            cls.P / "plans/p1-00-index.md",
+            "| Plan | Wave | Depends on |\n|---|---|---|\n| p1-01 | 1 | — |\n",
+        )
+        _ = cls.write(cls.P / "plans/p1-01-x.md", plan(2))
+        _ = cls.write(cls.P / "GROUP-BRIEF-p1.md", "# brief\nCommit as `t: s`.\n")
+        _ = cls.write(cls.LEAD, jline({"type": "user"}) + "\n")
+
+    def worktree(self, where: Path) -> str:
+        """Branch p1-01 checked out at where, alone; its head."""
+        _ = self.git("-C", self.R, "worktree", "prune")
+        self.rm(self.T / "elsewhere", self.T / "repo-p1-01")
+        _ = self.git("-C", self.R, "worktree", "prune")
+        _ = self.git("-C", self.R, "branch", "-q", "-f", "p1-01", "main")
+        _ = self.git("-C", self.R, "worktree", "add", "-q", where, "p1-01")
+        _ = self.git("-C", where, "commit", "-q", "--allow-empty", "-m", "task 0")
+        return self.rev(where)
+
+    def lane_worktree(self) -> str | None:
+        """The path of report.collect's git worktree fact of lane p1-01, or None."""
+        state = report_shapes.collect_json(
+            type(self), [str(self.P), "--phase", "1", "--repo", str(self.R)]
+        )
+        g = state["git"]
+        wt = g["lanes"]["p1-01"]["worktree"] if g else None
+        return wt["path"] if wt else None
+
+    def test_foreign_worktree(self) -> None:
+        """Elsewhere: refused unless the checkpoint names it; the lane path: a call."""
+        checkpoint = self.P / "lanes/p1-01-checkpoint.md"
+        elsewhere = self.T / "elsewhere"
+        own = self.T / "repo-p1-01"
+        refusal = (
+            f"p1-01: branch p1-01 is checked out at {elsewhere}, "
+            f"not this route's lane path {own}"
+        )
+        head = self.worktree(elsewhere)
+        out = self.next_().out
+        self.ok(
+            "no checkpoint, elsewhere: refused, no call",
+            refusal in out and not self.calls(out),
+            out,
+        )
+        _ = self.write(checkpoint, f"Next task: 1\nFinal SHA: {head}\n")
+        out = self.next_().out
+        self.ok(
+            "a checkpoint not naming elsewhere: refused, no call",
+            refusal in out and not self.calls(out),
+            out,
+        )
+        wt = self.lane_worktree()
+        self.ok("the report keeps no foreign worktree", wt is None, wt)
+        _ = self.write(
+            checkpoint, f"Worktree: {elsewhere}\nNext task: 1\nFinal SHA: {head}\n"
+        )
+        out = self.next_().out
+        prompt = str(self.calls(out).get("exec-p1-01-g1", {}).get("prompt", ""))
+        self.ok(
+            "the checkpoint names elsewhere: a call naming it",
+            f"Worktree: {elsewhere} " in prompt and "checked out at" not in out,
+            out,
+        )
+        head = self.worktree(own)
+        _ = self.write(checkpoint, f"Next task: 1\nFinal SHA: {head}\n")
+        out = self.next_().out
+        prompt = str(self.calls(out).get("exec-p1-01-g1", {}).get("prompt", ""))
+        self.ok(
+            "at the lane path: a call naming it",
+            f"Worktree: {own} " in prompt and "checked out at" not in out,
+            out,
+        )
+        wt = self.lane_worktree()
+        self.ok(
+            "the report keeps the lane path's worktree",
+            wt == str(own),
+            wt,
+        )
+
+    def test_prose_sha_and_no_lane(self) -> None:
+        """A SHA in prose is no lane head; a plan with no lane is told what to write."""
+        checkpoint = self.P / "lanes/p1-01-checkpoint.md"
+        _ = self.write(
+            checkpoint, "merged abc1234 earlier\nhead deadbeef1\nNext task: 1\n"
+        )
+        state = report_shapes.collect_json(
+            type(self), [str(self.P), "--phase", "1", "--repo", str(self.R)]
+        )
+        shas = [c["sha"] for c in state["checkpoints"]]
+        self.ok("a prose SHA is not the checkpoint's", shas == [None], shas)
+        out = self.py(RS, self.P, "--phase", "1", "--repo", self.R).out
+        self.ok(
+            "the report says no SHA was read",
+            "no `Final SHA:` line               lanes/p1-01-checkpoint.md (no SHA read)"
+            in out,
+            out,
+        )
+        # a checkpoint under another lane id of the plan: the plan itself has no lane
+        self.rm(checkpoint)
+        other = self.P / "lanes/p1-01-x-checkpoint.md"
+        _ = self.write(other, "Next task: 1\n")
+        try:
+            out = self.next_().out
+        finally:
+            self.rm(other)
+        self.ok(
+            "no lane: the checkpoint to write and its shape",
+            f"p1-01: no lane — checkpoint {checkpoint}; write it in the checkpoint "
+            "shape of references/briefs/group-brief.md" in out,
+            out,
+        )
 
 
 class NextGreen(_Next):

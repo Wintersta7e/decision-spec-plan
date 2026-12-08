@@ -223,8 +223,12 @@ def _open(cls: type[Shapes], root: Path) -> tuple[list[str], list[str]]:
     _ = cls.write(root / "wt-01/f1", "changed\n")
     _ = cls.git("-C", r, "worktree", "add", "-q", root / "wt-02", "p1-02-a")
     _ = cls.commit(root / "wt-02", "g2", "more\n", "p1-02-a more")
-    _ = cls.write(lanes / "p1-01-a-checkpoint.md", f"Final SHA: {s1}\n")
-    _ = cls.write(lanes / "p1-02-a-checkpoint.md", f"Final SHA: {s2}\n")
+    # each checkpoint names its worktree: neither is at this route's lane path
+    for n, sha in ((1, s1), (2, s2)):
+        _ = cls.write(
+            lanes / f"p1-0{n}-a-checkpoint.md",
+            f"Worktree: {root / f'wt-0{n}'}\nFinal SHA: {sha}\n",
+        )
     # no `Final SHA:` line, 40 lines, and a rulings file past 12 KB
     _ = cls.write(
         lanes / "p1-03-a-checkpoint.md",
@@ -347,7 +351,9 @@ def lane_states(cls: type[Shapes], root: Path) -> list[str]:
     for n, body in gates.items():
         _ = cls.write(lanes / f"p1-0{n}-a-gate.log", f"sha={shas[n]} {body}")
     for n, sha in shas.items():
-        _ = cls.write(lanes / f"p1-0{n}-a-checkpoint.md", f"Final SHA: {sha}\n")
+        # p1-01-a names its worktree: it is not at this route's lane path
+        wt = f"Worktree: {root / 'wt-01'}\n" if n == 1 else ""
+        _ = cls.write(lanes / f"p1-0{n}-a-checkpoint.md", f"{wt}Final SHA: {sha}\n")
     _ = cls.write(lanes / "p1-07-a-checkpoint.md", "- [ ] Task 1\n")
     _ = cls.write(lanes / "p1-08-a-checkpoint.md", f"Final SHA: {'deadbeef' * 5}\n")
     _ = cls.write(plan / "reviews/p1-verdict.md", "## Routed\n- FAB-1 → fix group\n")
