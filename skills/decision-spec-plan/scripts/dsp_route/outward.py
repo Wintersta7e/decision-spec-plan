@@ -61,7 +61,6 @@ Stated limits (references/gates.md), read as local; it reads files, never runs o
 """
 
 import functools
-import ipaddress
 import os
 import pathlib
 import re
@@ -82,7 +81,7 @@ from .commands import (
     read_line,
     text_commands,
 )
-from .common import as_dict
+from .common import as_dict, near_url
 
 # The subcommands of each forge CLI that change nothing on the host: each noun and the
 # verbs it reads with, `*` any verb, `` none. Any other subcommand, an alias or an
@@ -455,21 +454,13 @@ def _loopback(url: tuple[str, bool]) -> bool:
     host. `:8080/x` is httpie's localhost.
     """
     text, static = url
-    m = re.fullmatch(
-        r"(?:[A-Za-z][\w+.-]*://)?(?:[^/?#@]*@)?(\[[^\]]*\]|[^/?#:\[\]]*)(?::\d*)?"
-        r"(?:[/?#].*)?",
-        text,
-        re.DOTALL,
+    if not static:
+        return False
+    kind = near_url(text)
+    # a `file:` URL with a named loopback host stays local; an empty host is held
+    return kind == "loopback" or (
+        kind == "file" and near_url(f"http{text[4:]}") == "loopback"
     )
-    if not (static and m):
-        return False
-    host = m[1].strip("[]").lower()
-    if host == "localhost" or (not host and text.startswith(":")):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 @functools.cache
