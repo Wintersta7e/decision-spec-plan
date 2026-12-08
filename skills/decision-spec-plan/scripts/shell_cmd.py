@@ -321,10 +321,13 @@ class Cmd:
     reads instead (`echo ls | sudo bash`); redirects, each (operator, target word) of
     the simple command it was parsed from and of each one whose body holds it
     (`bash -c 'a' > f`); at, where it runs among the commands of its text (At);
-    listed, whether it is a `for` list's head: its assigns, the values of one name.
+    listed, whether it is a `for` list's head: its assigns, the values of one name;
+    origin, where a part read from other text came from (a script's file and line, a
+    body read word by word), as a hold names it.
     """
 
     loose: bool = False
+    origin: str = ""
     via: tuple[str, ...] = ()
     fed: "Word | None" = None
     fed_text: str | None = None

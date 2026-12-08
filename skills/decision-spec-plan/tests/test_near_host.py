@@ -15,6 +15,8 @@ import sys
 import tempfile
 from unittest import mock
 
+import pytest
+
 import support
 from dsp_route import common
 from dsp_route.commands import PROXY_VARS
@@ -260,3 +262,37 @@ class NearHost(support.Sandbox):
                     got and got.kind == "O4",
                     got,
                 )
+
+    def test_push_urls(self) -> None:
+        """Git resolves a remote's push URLs; a literal one it would rewrite is none."""
+        repo = self.init_repo(self.T / "push-urls")
+        config = self.T / "push-urls.gitconfig"
+        env = {**self.env, "GIT_CONFIG_GLOBAL": str(config)}
+        _ = self.git(
+            "config", "--file", config, "url.https://h.example.net/.insteadOf", "hx:"
+        )
+        far = "https://far.example.net/o/r.git"
+        for name, url, push in (
+            ("pushed", far, ["https://far.example.net/o/push.git"]),
+            ("two", far, [far, "https://h.example.net/o/r.git"]),
+            ("rewritten", "hx:o/r", []),
+        ):
+            _ = self.git("-C", repo, "remote", "add", name, url)
+            for p in push:
+                _ = self.git(
+                    "-C", repo, "remote", "set-url", "--add", "--push", name, p
+                )
+        rows: list[tuple[str, list[str] | None]] = [
+            ("pushed", ["https://far.example.net/o/push.git"]),
+            ("two", [far, "https://h.example.net/o/r.git"]),
+            ("rewritten", ["https://h.example.net/o/r"]),
+            ("hx:o/r", None),  # a literal URL git would rewrite
+            ("https://far.example.net/x/y", ["https://far.example.net/x/y"]),
+            ("nosuch", None),
+        ]
+        print(f"{len(rows)} push_urls rows")  # noqa: T201
+        for remote, want in rows:
+            with self.subTest(remote):
+                assert common.push_urls(repo, remote, env) == want
+        with common.git_deadline(-1), pytest.raises(common.GitDeadlineError):
+            _ = common.push_urls(repo, "pushed", env)

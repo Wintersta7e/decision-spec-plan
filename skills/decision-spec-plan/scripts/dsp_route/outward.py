@@ -65,10 +65,14 @@ import os
 import pathlib
 import re
 import types
+import urllib.parse
 from collections.abc import Mapping, Sequence
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import shell_cmd
+
+if TYPE_CHECKING:
+    from . import grants
 
 from . import common
 from .commands import (
@@ -301,6 +305,69 @@ REVIEW_SHAPES = {"gh": ("pr", {"review"})}
 REVIEW_SHAPE_PATHS = {"gh": re.compile(r"\bpulls/[^/\s]+/reviews\b")}
 REVIEW_SHAPE_MUTATION = re.compile(
     r"\b(?:addPullRequestReview\w*|submitPullRequestReview)\b"
+)
+
+
+_PR_VERBS = {
+    "mr-create": ("create",),
+    "mr-edit": ("edit", "ready"),
+    "mr-comment": (
+        "comment",
+        "review",
+    ),  # `review --approve`: mr-approve (_forge_action)
+    "mr-merge": ("merge",),
+    "mr-close": ("close", "reopen"),
+}
+_MR_VERBS = {
+    "mr-create": ("create",),
+    "mr-edit": ("update",),
+    "mr-comment": ("note",),
+    "mr-approve": ("approve",),
+    "mr-merge": ("merge",),
+    "mr-close": ("close", "reopen"),
+}
+_ISSUE_VERBS = {"issue-create": ("create",), "issue-close": ("close", "reopen")}
+_GH_ISSUE = {**_ISSUE_VERBS, "issue-edit": ("edit",), "issue-comment": ("comment",)}
+_GLAB_ISSUE = {**_ISSUE_VERBS, "issue-edit": ("update",), "issue-comment": ("note",)}
+# The forge subcommands a held part names as a grant's verb (grants.VERBS): (tool, noun,
+# verb) to that verb. Any other subcommand names none: the user is asked each time.
+FORGE_VERBS: Mapping[tuple[str, str, str], str] = types.MappingProxyType(
+    {
+        **{("gh", "pr", w): v for v, ws in _PR_VERBS.items() for w in ws},
+        **{("glab", "mr", w): v for v, ws in _MR_VERBS.items() for w in ws},
+        **{("gh", "issue", w): v for v, ws in _GH_ISSUE.items() for w in ws},
+        **{("glab", "issue", w): v for v, ws in _GLAB_ISSUE.items() for w in ws},
+        ("gh", "workflow", "run"): "ci-run",
+        ("gh", "run", "rerun"): "ci-run",
+        **{("glab", "ci", w): "ci-run" for w in ("run", "retry", "trigger")},
+        **{("gh", "release", w): "release" for w in ("create", "upload", "edit")},
+        **{("glab", "release", w): "release" for w in ("create", "upload")},
+    }
+)
+# The options that name an action's ref, by tool and verb; glab's `ci run` names its
+# branch with `--branch`
+REF_OPTIONS = {
+    ("gh", "mr-create"): ("--head", "-H"),
+    ("glab", "mr-create"): ("--source-branch", "-s"),
+    ("gh", "ci-run"): ("--ref", "-r"),
+    ("glab", "ci-run"): ("--ref", "-r", "--branch", "-b"),
+}
+COMPUTED = re.compile(r"[$`]")
+# the assignments a line may lead with and still name its action: the forge CLIs' host
+# and repository, which the action reads; any other (HOME, GITLAB_CONFIG_DIR) may change
+# what git or the CLI reads past what the hook's own environment resolves
+LONE_ASSIGNS = frozenset({"GH_HOST", "GH_REPO", "GITLAB_HOST", "GITLAB_URI"})
+ASSIGN = re.compile(r"([A-Za-z_]\w*)(?:\[[^]]*\])?\+?=")
+# the `git push` options a delete's action may carry: none pushes another ref
+PUSH_OPTIONS = frozenset(
+    {
+        "--delete",
+        "--force",
+        "--force-with-lease",
+        "--dry-run",
+        "--no-verify",
+        "--atomic",
+    }
 )
 
 
@@ -591,7 +658,7 @@ def _option(tool: str, t: str) -> tuple[str | None, str | None, set[str]]:
 
 def _http_parts(
     tool: str, words: Sequence[shell_cmd.Word]
-) -> tuple[bool, bool, list[tuple[str, bool]]]:
+) -> tuple[bool, bool, list[tuple[str, bool]], str]:
     """Return an HTTP client's words read by its options (HTTP_OPTIONS[tool]).
 
     Whether they send a write (a body, or a static method other than GET or HEAD: a
@@ -599,10 +666,13 @@ def _http_parts(
     the request may go past the hosts they name (a proxy, a name resolved elsewhere, a
     file of options or URLs, a redirect it may follow), and each word that may name a
     host, with whether it is static. Option clusters and `--opt=value` are read as
-    their parts; an option the table does not know is unread, never a write.
+    their parts; an option the table does not know is unread, never a write. Last, why
+    it may go past them, as a hold names it: the first far option word's name (never
+    its value), else the redirect it may follow; empty when it may not.
     """
     write = far = False
     follows = tool == "wget"
+    far_cause, follow_cause = "", "a redirect it may follow (wget's default)"
     targets: list[tuple[str, bool]] = []
     i = 0
     while i < len(words):
@@ -615,7 +685,15 @@ def _http_parts(
             targets.append((t, w.static))
             continue
         role, value, found = _option(tool, t)
+        # the option's own name: a long one's before `=`, a cluster's up to its value
+        name = (
+            t.partition("=")[0]
+            if t.startswith("--")
+            else t[: len(t) - len(value or "")]
+        )
+        followed = f"a redirect it may follow (`{name}`)"
         write |= "body" in found
+        follow_cause = followed if "follow" in found and not follows else follow_cause
         follows |= "follow" in found
         if role in (None, "unknown"):
             continue
@@ -629,14 +707,20 @@ def _http_parts(
         elif role == "url":
             targets.append((value, static))
         elif role == "redirects":
+            follow_cause = follow_cause if follows else followed
             follows = not (static and value.strip() == "0")
         write |= role in ("write", "config")
         far |= role in ("far", "config")
-    return write, far or follows, targets
+        far_cause = far_cause or (f"`{name}`" if role in ("far", "config") else "")
+    cause = far_cause or (follow_cause if follows else "")
+    return write, far or follows, targets, cause
 
 
-def _http_writes(cmd: shell_cmd.Cmd) -> bool:
-    """Return whether cmd, an HTTP client's command, sends a write past loopback.
+def _http_writes(cmd: shell_cmd.Cmd) -> tuple[bool, str, str | None]:
+    """Return whether cmd, an HTTP client's command, sends a write past loopback, why.
+
+    Third, the one static URL it sends to when no option may take it elsewhere (a
+    proxy option, a redirect, a file of options), else None: what a grant may name.
 
     curl and wget send to each word that is no option; httpie and xh take a method
     word first (with a URL after it), then the URL and request items, each `k=v`,
@@ -645,11 +729,13 @@ def _http_writes(cmd: shell_cmd.Cmd) -> bool:
     from text, only an upper-case method word or a URL-shaped word opens an httpie
     request: `from http import client` names none. A backslash keeps the character
     after it from being an item's separator: an escaped `:` leaves a body field.
+    The why is set when every URL it names is local: what may take the write further
+    (_http_parts' cause, else _proxied's), empty otherwise.
     """
     if cmd.name in ("curl", "wget"):
-        write, far, urls = _http_parts(cmd.name, cmd.words[1:])
+        write, far, urls, cause = _http_parts(cmd.name, cmd.words[1:])
     else:
-        write, far, pos = _http_parts("http", cmd.words[1:])
+        write, far, pos, cause = _http_parts("http", cmd.words[1:])
         args = cmd.argv[1:]
         ignored = {"-I", "--ignore-stdin"} & set(args) and not any(
             w.startswith("--no-ignore-s") for w in args
@@ -667,7 +753,7 @@ def _http_writes(cmd: shell_cmd.Cmd) -> bool:
         elif cmd.loose and not (
             pos and (not pos[0][1] or re.search(r"[.:/]", pos[0][0]))
         ):
-            return False
+            return False, "", None
         write |= method is not None and (
             method[1] and method[0].upper() not in ("GET", "HEAD")
         )
@@ -678,20 +764,46 @@ def _http_writes(cmd: shell_cmd.Cmd) -> bool:
                 unescaped = re.sub(r"\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`", "", unescaped)
             sep = re.search(r":=@?|==|=@?|@|:", unescaped)
             write |= sep is not None and sep[0] not in ("==", ":")
-    far |= _proxied(cmd)
-    return write and (far or not urls or not all(map(_loopback, urls)))
+    one = urls[0][0] if len(urls) == 1 and urls[0][1] and not far else None
+    cause = cause or _proxied(cmd)
+    near = bool(urls) and all(map(_loopback, urls))
+    # far is set only with its cause; a write with one, or to a URL not near, is held
+    holds = write and (far or bool(cause) or not near)
+    return holds, cause if write and near else "", one
 
 
-def _proxied(cmd: shell_cmd.Cmd) -> bool:
-    """Return whether an HTTP client's cmd may send through a proxy past loopback.
+def _proxied(cmd: shell_cmd.Cmd) -> str:
+    """Return the proxy an HTTP client's cmd may send through past loopback, or "".
 
     A PROXY_VARS variable the line sets for it (commands._proxies: its assigns), or the
     hook's own environment holds, that is computed or not empty: a proxy on loopback
     may forward anywhere (a SOCKS tunnel). A no-proxy setting brings no request back.
+    It is named by where it is set, never by its value (a proxy URL may hold a
+    password).
     """
-    values = [(w.text, w.static) for n, w in cmd.assigns if n in PROXY_VARS]
-    values += [(os.environ.get(n, ""), True) for n in PROXY_VARS]
-    return any(text or not static for text, static in values)
+    for n, w in cmd.assigns:
+        if n in PROXY_VARS and (w.text or not w.static):
+            return f"the proxy variable `{n}` (the line)"
+    for n in PROXY_VARS:
+        if os.environ.get(n):
+            return f"the proxy variable `{n}` (the hook's environment)"
+    return ""
+
+
+def _named(cmd: shell_cmd.Cmd) -> shell_cmd.Cmd:
+    """Return cmd with its program read by name (program_name: `gh.exe` is `gh`).
+
+    What it reads on stdin and the operator before it are kept: httpie sends them.
+    """
+    # the first word alone: argv reads every word, and a line may hold a thousand parts
+    name = program_name(cmd.words[0].text) if cmd.words else ""
+    if name == cmd.name:
+        return cmd
+    words = [shell_cmd.literal(name), *cmd.words[1:]]
+    named = shell_cmd.Cmd(cmd.assigns, words, cmd.after)
+    named.loose, named.fed, named.fed_text = cmd.loose, cmd.fed, cmd.fed_text
+    named.redirects = cmd.redirects
+    return named
 
 
 def outward_kind(cmd: shell_cmd.Cmd) -> str | None:
@@ -704,12 +816,7 @@ def outward_kind(cmd: shell_cmd.Cmd) -> str | None:
     the line runs. A computed body (Body) is no class here: line_state reads it as
     unknown.
     """
-    # the first word alone: argv reads every word, and a line may hold a thousand parts
-    name = program_name(cmd.words[0].text) if cmd.words else ""
-    if name != cmd.name:
-        named = shell_cmd.Cmd(cmd.assigns, [shell_cmd.literal(name), *cmd.words[1:]])
-        named.loose = cmd.loose
-        cmd = named
+    cmd = _named(cmd)
     if cmd.name in PUBLISHERS:
         published = any(publish_word(cmd.name, w) for w in cmd.words[1:])
         return "O2" if published else None
@@ -719,7 +826,7 @@ def outward_kind(cmd: shell_cmd.Cmd) -> str | None:
     if cmd.name in RELEASERS:
         return "O2"
     if cmd.name in HTTP_TOOLS:
-        return "O4" if _http_writes(cmd) else None
+        return "O4" if _http_writes(cmd)[0] else None
     # remote refs deleted by `git push`: --delete, -d (alone or grouped), --prune,
     # --mirror, or a refspec with no source (`:<ref>`, `+:<ref>`)
     g = shell_cmd.git_args(cmd)
@@ -793,13 +900,367 @@ class Held(NamedTuple):
 
     state is "unknown" when a part cannot be read, else "outward"; kind, the part's
     class (O1–O3, K1–K8); part, the excerpt a hold quotes (_excerpt); reason, REASONS'
-    text for an unknown part, empty for an outward one.
+    text for an unknown part, and for an O4 part whose URLs are all local, what may
+    take its write to another host (_http_writes); else empty; line, the Bash line
+    when it has exactly one outward part, else empty: held_action reads its action
+    from it, as reading the line starts no process.
     """
 
     state: Literal["outward", "unknown"]
     kind: str
     part: str
     reason: str
+    line: str = ""
+
+
+def _opt(args: Sequence[str], names: Sequence[str]) -> tuple[bool, str | None]:
+    """Return whether args give an option of names, and its last value.
+
+    As `--name value`, `--name=value`, `-x value` or `-xvalue`; the value is None when
+    it is computed or missing.
+    """
+    found, value = False, None
+    for i, w in enumerate(args):
+        for n in names:
+            long = n.startswith("--")
+            if w == n:
+                found, value = True, args[i + 1] if i + 1 < len(args) else None
+            elif w.startswith(f"{n}=" if long else n):
+                found, value = True, w[len(n) + 1 :] if long else w[len(n) :]
+    return found, None if value is None or COMPUTED.search(value) else value
+
+
+def _branch(here: str | None) -> str | None:
+    """Return the branch checked out in here; None when detached or here is unknown."""
+    if here is None:
+        return None
+    code, out = common.git(here, "symbolic-ref", "--short", "-q", "HEAD")
+    return out if code == 0 and out else None
+
+
+def _cwd_repo(here: str | None, tool: str) -> str | None:
+    """Return here's repository: its one remote's one push URL, canonical, else None.
+
+    A forge CLI (tool) acts on the remote's fetch URL and a grant names its push URL:
+    None when the two name different repositories, or when the CLI resolves the
+    remote to another one (`remote.<name>.<tool>-resolved` set, but not to `base`).
+    """
+    from . import grants
+
+    if here is None:
+        return None
+    code, out = common.git(here, "remote")
+    names = out.split()
+    if code != 0 or len(names) != 1:
+        return None
+    key = f"remote.{names[0]}.{tool}-resolved"
+    code, resolved = common.git(here, "config", "--get", key)
+    if code != 1 and (code != 0 or resolved != "base"):  # 1: not set
+        return None
+    urls = common.push_urls(here, names[0], os.environ)
+    if not urls or len(urls) != 1:
+        return None
+    code, fetch = common.git(here, "remote", "get-url", names[0])
+    push = grants.canonical(urls[0])
+    return push if code == 0 and grants.canonical(fetch) == push else None
+
+
+def _forge_repo(c: shell_cmd.Cmd, here: str | None) -> str | None:
+    """Return the repository a gh or glab command acts on, canonical, else None.
+
+    gh's `-R`/`--repo` or `GH_REPO` as `[HOST/]OWNER/REPO`, its host else from
+    `--hostname` or `GH_HOST`; glab's `-R` as `OWNER/REPO` or a URL, its host from
+    `GITLAB_HOST` or `GITLAB_URI`: the line's own assignments first, then the hook's
+    environment. An owner and repo with no host name none (the CLI's default host is
+    never guessed), nor does a longer glab `-R` (a group path or a host: not told
+    apart). With no owner and repo, the cwd repository's (_cwd_repo), unless the line
+    names a host. A computed value names none.
+    """
+    from . import grants
+
+    rest = c.argv[1:]
+    gh = c.name == "gh"
+    hosts = ("GH_HOST",) if gh else ("GITLAB_HOST", "GITLAB_URI")
+    if any(not w.static for n, w in c.assigns if n in ("GH_REPO", *hosts)):
+        return None
+    env = {**os.environ, **{n: w.text for n, w in c.assigns}}
+    named, repo = _opt(rest, ("-R", "--repo"))
+    if not named and gh and env.get("GH_REPO"):
+        named, repo = True, env["GH_REPO"]
+    flagged, host = _opt(rest, ("--hostname",))
+    if not named:
+        line_host = flagged or any(n in hosts for n, _ in c.assigns)
+        return None if line_host else _cwd_repo(here, c.name)
+    if repo is None or (flagged and host is None):
+        return None
+    if grants.SCHEME.match(repo):
+        return grants.canonical(repo)
+    host = host or next((env[n] for n in hosts if env.get(n)), None)
+    match repo.split("/"):
+        case [h, owner, name] if gh:
+            host = h
+        case [owner, name]:
+            pass
+        case _:
+            return None
+    if host and grants.SCHEME.match(host):
+        host = urllib.parse.urlsplit(host).netloc
+    named = bool(host and owner and name)
+    return grants.canonical(f"https://{host}/{owner}/{name}") if named else None
+
+
+def _forge_action(c: shell_cmd.Cmd, here: str | None) -> "grants.Action | None":
+    """Return a gh or glab command's action: its FORGE_VERBS verb, repo, ref and item.
+
+    A number after the verb is the item, `!<n>` a pull or merge request's and `#<n>` an
+    issue's; with none, gh and glab take the current branch's request (`@<branch>`),
+    and an issue verb names none. A release's ref is its tag; a request's source branch
+    and a run's ref come from REF_OPTIONS, a new request's else from the current
+    branch. An `api` write's item is its endpoint. None when an option before the verb
+    may take it (_opted), a word it needs is computed or may be an option's value, the
+    subcommand is unmapped, or a merge or close also deletes the branch.
+    """
+    from . import grants
+
+    rest = c.argv[1:]
+    # the positional words' indexes, as _positional reads them
+    at = [
+        i
+        for i, w in enumerate(rest)
+        if not w.startswith("-")
+        and (i == 0 or rest[i - 1] not in ("-R", "--repo", "--hostname"))
+    ]
+    match at:
+        case [n, *_] if rest[n] == "api":
+            endpoint = _api_endpoint(rest) or ""
+            name, ref, item = "api-write", None, endpoint.lstrip("/")
+            ok = bool(endpoint) and not COMPUTED.search(endpoint)
+        case [n, v, *more] if not _opted(rest):
+            name = _forge_verb(c.name, rest[n], rest[v], rest[v + 1 :])
+            # the first positional word after the verb: none when an option may take it
+            nxt = rest[more[0]] if more else None
+            before = rest[more[0] - 1] if more else ""
+            if name is None:
+                return None
+            numbered = rest[n] in ("pr", "mr", "issue") and not name.endswith("-create")
+            if (
+                before.startswith("-")
+                and "=" not in before
+                and (numbered or name == "release")
+            ):
+                return None
+            ok_item, item = _forge_item(rest[n], name, nxt, here)
+            ok_ref, ref = _forge_ref(c.name, name, nxt, rest[v + 1 :], here)
+            ok = ok_item and ok_ref
+        case _:
+            return None
+    repo = _forge_repo(c, here) if ok else None
+    return grants.Action(name, repo, ref, item) if repo else None
+
+
+def _forge_verb(tool: str, noun: str, verb: str, after: Sequence[str]) -> str | None:
+    """Return the FORGE_VERBS verb of a forge subcommand, its words after it read.
+
+    `gh pr review` that approves (`--approve`, a short cluster with `a`) is
+    `mr-approve`. A merge or close that also deletes the branch is none: one grant
+    must not carry a branch delete.
+    """
+    name = FORGE_VERBS.get((tool, noun, verb))
+    deletes = r"--(?:delete-branch|remove-source-branch)(?:=.*)?|-[A-Za-z]*d.*"
+    if name in ("mr-merge", "mr-close") and any(
+        re.fullmatch(deletes, w) for w in after
+    ):
+        return None
+    approves = r"--approve(?:=.*)?|-[A-Za-z]*a.*"
+    if verb == "review" and any(re.fullmatch(approves, w) for w in after):
+        return "mr-approve"
+    return name
+
+
+def _forge_item(
+    noun: str, name: str, nxt: str | None, here: str | None
+) -> tuple[bool, str | None]:
+    """Return whether a forge action's item is named, and the item.
+
+    A request or issue verb's number word (`!<n>`, `#<n>`); with none, a request's
+    current branch (`@<branch>`, gh's and glab's own default), an issue's none. A
+    create or another noun's verb has no item.
+    """
+    if noun not in ("pr", "mr", "issue") or name.endswith("-create"):
+        return True, None
+    if nxt is None:
+        branch = _branch(here) if noun != "issue" else None
+        return branch is not None, f"@{branch}"
+    return bool(re.fullmatch(r"[0-9]+", nxt)), ("#" if noun == "issue" else "!") + nxt
+
+
+def _forge_ref(
+    tool: str, name: str, nxt: str | None, after: Sequence[str], here: str | None
+) -> tuple[bool, str | None]:
+    """Return whether a forge action's ref is named, and the ref.
+
+    A release's tag word; a request's source branch and a run's ref by REF_OPTIONS, a
+    new request's else the current branch; a run with none names the default branch
+    (None). A computed ref names none.
+    """
+    given, ref = _opt(after, REF_OPTIONS.get((tool, name), ()))
+    if name == "release":
+        given, ref = True, nxt
+    elif name == "mr-create" and not given:
+        given, ref = True, _branch(here)
+    return not given or (ref is not None and not COMPUTED.search(ref)), ref
+
+
+def _delete_action(c: shell_cmd.Cmd, here: str | None) -> "grants.Action | None":
+    """Return a `git push` delete's action: one ref on one URL git resolves (push_urls).
+
+    The remote is the first positional word; the refs, `:<ref>` sources or the
+    `--delete`/`-d` operands, `refs/heads/` or `refs/tags/` cut. None with no known
+    directory (here), a git option (`-C`, `-c`, `--git-dir`), a push option but
+    PUSH_OPTIONS', a computed word, a ref pushed beside the delete, or more than one URL
+    or ref.
+    """
+    from . import grants
+
+    g = shell_cmd.git_args(c)
+    if g is None or g[0] or here is None:
+        return None
+    words = _push_words(g[2])
+    if words is None:
+        return None
+    delete, pos = words
+    refs: list[str] = []
+    for s in pos[1:]:
+        m = re.fullmatch(r"\+?:(.+)", s)
+        if (delete and ":" in s) or not (delete or m):
+            return None
+        refs.append(re.sub(r"^refs/(?:heads|tags)/", "", m[1] if m else s))
+    if not pos or len(refs) != 1:
+        return None
+    urls = common.push_urls(here, pos[0], os.environ)
+    repo = grants.canonical(urls[0]) if urls and len(urls) == 1 else None
+    return grants.Action("delete-ref", repo, refs[0], None) if repo else None
+
+
+def _push_words(words: Sequence[shell_cmd.Word]) -> tuple[bool, list[str]] | None:
+    """Return whether `git push`'s words delete (`--delete`, `-d`), and its positionals.
+
+    None for a computed word or any option but PUSH_OPTIONS' (`--tags`, `--all`, `-o`,
+    `--`): another ref may go beside the deleted one, or the positionals are not known.
+    """
+    delete, pos = False, list[str]()
+    for w in words:
+        t, name = w.text, w.text.partition("=")[0]
+        if not w.static:
+            return None
+        if t.startswith("--"):
+            valued = "=" in t and name != "--force-with-lease"
+            if name not in PUSH_OPTIONS or valued:
+                return None
+            delete |= name == "--delete"
+        elif t.startswith("-") and t != "-":
+            if not re.fullmatch(r"-[dfvqn]+", t):
+                return None
+            delete |= "d" in t
+        else:
+            pos.append(t)
+    return delete, pos
+
+
+def _http_action(c: shell_cmd.Cmd) -> "grants.Action | None":
+    """Return an HTTP write's action: the host of its one static http(s) URL, its path.
+
+    None when it may send elsewhere (_http_writes' third value), or a URL glob
+    (`{a,b}`, `[1-3]`) may name more than one.
+    """
+    from . import grants
+
+    url = _http_writes(c)[2]
+    if url is None or not re.match(r"(?i)https?://", url) or re.search(r"[][{}]", url):
+        return None
+    repo = grants.canonical(url)
+    path = urllib.parse.urlsplit(url).path or "/"
+    return (
+        grants.Action("http-write", repo.partition("/")[0], None, path)
+        if repo
+        else None
+    )
+
+
+def _action(c: shell_cmd.Cmd, cwd: str | None) -> "grants.Action | None":
+    """Return what a grant must name to cover outward part c (grants.Action), or None.
+
+    cwd is the directory the line runs in, None when it may change it. None for a part
+    read loose (words in no known order, a body read word by word), a publish (no
+    repository) and any part its readers name no action for. A part read from a script
+    or run through a wrapper is not known to run in cwd: only a repository its own
+    words name. A git call past its deadline names none: the hold stays.
+    """
+    if c.loose:
+        return None
+    here = None if c.origin or c.via else cwd
+    named = _named(c)
+    try:
+        kind = outward_kind(named)
+        if kind == "O1":
+            return _forge_action(named, here)
+        if kind == "O3":
+            return _delete_action(named, here)
+        if kind == "O4":
+            return _http_action(named)
+    except common.GitDeadlineError:
+        return None
+    return None
+
+
+def held_action(held: Held, cwd: str | None) -> "grants.Action | None":
+    """Return what a grant must name to cover a held line (grants.Action), or None.
+
+    cwd is the directory the line runs in, as it was read. None for a line held unknown,
+    one that is not one lone command (_lone), or a part a proxy may carry (_proxied):
+    what git or the client reads, or where the body goes, is then not what the hook
+    resolves. Only here does a hold's action run git (the remotes, their push URLs, the
+    current branch): the check starts no process.
+    """
+    if not held.line:
+        return None
+    parts = [
+        c
+        for c in read_line(held.line, cwd).cmds
+        if not isinstance(c, Body) and outward_kind(c)
+    ]
+    if len(parts) != 1 or _proxied(parts[0]) or not _lone(held.line, parts[0]):
+        return None
+    return _action(parts[0], cwd)
+
+
+def _lone(line: str, part: shell_cmd.Cmd) -> bool:
+    """Return whether line is part alone: one simple command, as the reader read it.
+
+    Its words are part's own, after leading assignments of LONE_ASSIGNS names to static
+    values only; a redirect may follow, but no heredoc. Any operator (`;`, `&&`, `|`,
+    `&`, a newline, a subshell's parentheses), command or process substitution,
+    compound command, wrapper, `eval` or `source` makes it no lone command: what such a
+    line sets or runs before the part is not read here.
+    """
+    words: list[shell_cmd.Word] = []
+    target = False
+    for t in shell_cmd.scan(line)[0]:
+        if isinstance(t, shell_cmd.Redirect):
+            if t.startswith("<<"):
+                return False
+            target = True
+        elif isinstance(t, str) or t.subs or (target and not t.static):
+            return False
+        elif target:
+            target = False
+        else:
+            words.append(t)
+    while words and (m := ASSIGN.match(words[0].text)):
+        if m[0] != f"{m[1]}=" or m[1] not in LONE_ASSIGNS or not words[0].static:
+            return False
+        words = words[1:]
+    return not part.via and [w.text for w in words] == part.argv
 
 
 def _held(command: str, cwd: str | None) -> tuple[Held, str] | None:
@@ -808,20 +1269,32 @@ def _held(command: str, cwd: str | None) -> tuple[Held, str] | None:
     The first outward action, else the first part the reader cannot read (or a
     computed body, K3): the hook holds only an outward part, so an unreadable part
     beside it, or in it (`npm publish $X`), must not hide it. A name the line's own
-    assignment fills is read as its value (`R=gh; $R pr merge 1`).
+    assignment fills is read as its value (`R=gh; $R pr merge 1`). A part read from
+    other text names its origin (shell_cmd.Cmd.origin). Only a line with one outward
+    part is kept for its action (held_action): a grant for one act must not carry
+    another.
     """
     reading = read_line(command, cwd)
-    for c in reading.cmds:
-        if not isinstance(c, Body) and (kind := outward_kind(c)):
-            found = " ".join(c.argv)
-            return Held("outward", kind, _excerpt(found, command), ""), found
+    held = [
+        (c, kind)
+        for c in reading.cmds
+        if not isinstance(c, Body) and (kind := outward_kind(c))
+    ]
+    if held:
+        c, kind = held[0]
+        found = " ".join(c.argv)
+        cause = _http_writes(_named(c))[1] if kind == "O4" else ""
+        part = _excerpt(found, command, c.origin)
+        line = command if len(held) == 1 else ""
+        return Held("outward", kind, part, cause, line), found
     if reading.unknown:
         u = reading.unknown[0]
         reason = REASONS[f"{u.kind}-deep" if u.deep else u.kind]
         return Held("unknown", u.kind, _excerpt(u.part, command), reason), u.part
     if body := next((c for c in reading.cmds if isinstance(c, Body)), None):
         found = " ".join(body.argv)
-        return Held("unknown", "K3", _excerpt(found, command), REASONS["K3"]), found
+        part = _excerpt(found, command, body.origin)
+        return Held("unknown", "K3", part, REASONS["K3"]), found
     return None
 
 
@@ -837,13 +1310,16 @@ def outward_in(command: str, cwd: str | None = None) -> str | None:
     return held[1] if held else None
 
 
-def _excerpt(found: str, command: str) -> str:
+def _excerpt(found: str, command: str, origin: str = "") -> str:
     """Return found as a hold quotes it: then the command it is in, where they differ.
 
-    An excerpt alone once showed no gh at all.
+    An excerpt alone once showed no gh at all. A part read from other text names its
+    origin right after it, inside the code span pair the hook wraps the part in.
     """
     line = " ".join(command.split())
     excerpt = found[:EXCERPT]
+    if origin:
+        return f"{excerpt}` ({origin}) in `{line[:EXCERPT]}"
     return (
         excerpt
         if found in (line, line[:EXCERPT])

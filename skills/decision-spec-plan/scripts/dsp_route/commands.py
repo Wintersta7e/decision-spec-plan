@@ -93,6 +93,8 @@ PROXY_VARS = (
     *("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"),
     *("ALL_PROXY", "all_proxy"),
 )
+# The variables a forge CLI reads for the host or repository it acts on
+FORGE_VARS = {"gh": ("GH_HOST", "GH_REPO"), "glab": ("GITLAB_HOST", "GITLAB_URI")}
 # With tri, the programs that run no command their arguments name: none of their words
 # is searched for one (`echo npm publish` was held as a publish). Never a wrapper,
 # shell, interpreter, task runner, `xargs`, `find`, `watch` or `timeout`; `rg --pre X`
@@ -1766,6 +1768,7 @@ def _variants(
         filled = shell_cmd.Cmd(c.assigns, words, c.after)
         filled.loose, filled.via, filled.fed = c.loose, c.via, c.fed
         filled.fed_text, filled.redirects, filled.at = c.fed_text, c.redirects, c.at
+        filled.origin = c.origin
         out.append(filled)
     return out
 
@@ -2029,7 +2032,9 @@ def _nested(
     (text_commands): read from the command's text, its `eval "$CMD"` passed unseen.
     Without tri a part of it the reader cannot read adds its words, as bash_commands
     does; with tri it is the line's unknown part, and a script the reader fails on is
-    K8: bash runs its lines up to the error.
+    K8: bash runs its lines up to the error. Each command it returns names the script
+    as its origin, with the line its first word is on where that word was read from
+    text; an inner script's own origin is kept.
     """
     if text is None or script is None:  # script is set wherever text was read
         return None
@@ -2039,6 +2044,12 @@ def _nested(
     inner, unknown = found if found is not None else (text_commands(text), [])
     if unknown and not read.tri:
         inner, unknown = inner + text_commands(text), []
+    for c in inner:
+        if c.origin:
+            continue
+        w = c.words[0] if c.words else None
+        line = text.count("\n", 0, w.start) + 1 if w and w.source == text else None
+        c.origin = f"`{script.text}`" if line is None else f"`{script.text}:{line}`"
     return inner, unknown
 
 
@@ -2181,8 +2192,9 @@ def _tools(c: shell_cmd.Cmd, *, tri: bool = False) -> list[shell_cmd.Cmd] | None
     push`); only the first `gh`, `glab`, publisher, release tool or HTTP client, whose
     check reads all the words after it (each later one took the line to quadratic
     time). Each is named by its program (program_name: `gh.exe` is `gh`) and keeps its
-    own words, an HTTP client its stdin too. With tri, a DATA_ONLY program's words are
-    searched for none.
+    own words and c's wrappers (via; one c's own program runs adds that program), an
+    HTTP client its stdin too. With tri, a DATA_ONLY program's words are searched for
+    none.
     """
     out: list[shell_cmd.Cmd] = []
     names = [program_name(w) for w in c.argv]
@@ -2195,6 +2207,8 @@ def _tools(c: shell_cmd.Cmd, *, tri: bool = False) -> list[shell_cmd.Cmd] | None
             if (g := shell_cmd.git_args(named)) and g[1] is None:
                 return None
             tool = shell_cmd.Cmd([], c.words[i:])
+            # run by the program before it, the tool is not known to run here
+            tool.via = (*c.via, names[0]) if i else c.via
             if name in HTTP_TOOLS:  # its stdin, which httpie sends as a body
                 tool.after, tool.fed, tool.fed_text = c.after, c.fed, c.fed_text
                 tool.redirects = c.redirects
@@ -2571,9 +2585,15 @@ def _word_read(text: str) -> list[shell_cmd.Cmd]:
     return text_commands(" ".join(_split(text)))
 
 
-def _said(text: str, part: str) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
-    """Return what an interpreter body names, and K7 when it may start a process."""
-    return _word_read(text), [Unknown("K7", part)] if SPAWNS.search(text) else []
+def _said(text: str, part: str, lang: str) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what an interpreter body names, and K7 when it may start a process.
+
+    Each command names the body of lang, the interpreter's program, as its origin.
+    """
+    said = _word_read(text)
+    for c in said:
+        c.origin = f"a `{lang}` body the check could not read"
+    return said, [Unknown("K7", part)] if SPAWNS.search(text) else []
 
 
 def _skill_script(text: str, here: str | None) -> bool:
@@ -2705,7 +2725,9 @@ def _interpreted(
     if p.state not in ("", "stdin"):
         return [], [] if p.state == "idle" else [Unknown("K4", part)]
     found: list[tuple[list[shell_cmd.Cmd], list[Unknown]]] = [
-        ([], [Unknown("K3", part)]) if text is None else _said(text, part)
+        ([], [Unknown("K3", part)])
+        if text is None
+        else _said(text, part, program_name(c.name))
         for text in (
             w.text if w.static else _filled([w], env, read.command) for w in p.bodies
         )
@@ -2851,11 +2873,13 @@ def _stdin(
     Static text fed (a heredoc too, _heredoc) is a body; a file, read as _fed reads
     one (the line alone, or written by it); else K2.
     """
-    part = _part(c)
+    part, lang = _part(c), program_name(c.name)
     if c.fed_text is not None:
-        return _said(c.fed_text, part)
+        return _said(c.fed_text, part, lang)
     if (doc := _heredoc(c, read.command)) is not None:
-        return ([], [Unknown("K3", part)]) if doc.expands else _said(doc.body, part)
+        if doc.expands:
+            return [], [Unknown("K3", part)]
+        return _said(doc.body, part, lang)
     if c.fed is not None and (
         _basename(c.fed.text) in read.written or _alone(read.command)
     ):
@@ -2970,12 +2994,13 @@ def _proxies(
 
     As its assigns, which outward.py reads: a value set (_value) as a static word, or
     a computed one where the reader cannot follow it (`export`, a part that may set
-    any variable): that proxy may be any host.
+    any variable): that proxy may be any host. A forge CLI gets its FORGE_VARS so:
+    the host or repository it acts on.
     """
     for tool in tools:
-        if program_name(tool.words[0].text) not in HTTP_TOOLS:
-            continue
-        for var in PROXY_VARS:
+        name = program_name(tool.words[0].text)
+        names = PROXY_VARS if name in HTTP_TOOLS else FORGE_VARS.get(name, ())
+        for var in names:
             value = _value(c, var, read, env)
             if value is None:
                 word = shell_cmd.Word()
@@ -3059,7 +3084,9 @@ def _inlined(
             else _filled([w], env, read.command)
         )
         found: tuple[list[shell_cmd.Cmd], list[Unknown]] = (
-            ([], [Unknown("K3", part)]) if text is None else _said(text, part)
+            ([], [Unknown("K3", part)])
+            if text is None
+            else _said(text, part, program_name(c.name))
         )
         if text is not None and not found[1] and extra.search(text):
             found = found[0], [Unknown("K7", part)]

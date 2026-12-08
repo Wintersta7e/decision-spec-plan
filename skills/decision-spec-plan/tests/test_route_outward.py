@@ -2890,6 +2890,9 @@ FORM_ROWS = (
     ("http api.example.invalid/x <<'EOF'\nx\nEOF", "O4"),
     ("cat body.json | xh api.example.invalid/x", "O4"),
     ("echo x | sudo http api.example.invalid/x", "O4"),
+    # ...and so does its Windows program, read by its name
+    ("echo x | http.exe api.example.invalid/x", "O4"),
+    ("http.exe api.example.invalid/x < body.json", "O4"),
     ("echo x | http --ignore-stdin api.example.invalid/x", None),
     ("http -I api.example.invalid/x < body.json", None),
     ("echo x | http :8080/x", None),
@@ -3527,6 +3530,67 @@ class LocalTargets(support.Route):
             _ = self.hook("silent", tool("Bash", command))
         for command in LOCAL_TARGET_HOLDS:
             _ = self.hook("ask:sends an HTTP write", tool("Bash", command))
+
+
+# A write to loopback held for what may take it further: the line, the hook's own
+# environment (with a credential the hold must not print), and the far option itself
+HOLD_CAUSES: tuple[tuple[str, dict[str, str] | None, str], ...] = (
+    (
+        "HTTPS_PROXY=http://proxy.example.net:3128 curl -d x http://127.0.0.1:1/",
+        None,
+        "the proxy variable `HTTPS_PROXY` (the line)",
+    ),
+    (
+        "curl -d x http://127.0.0.1:1/",
+        {"HTTPS_PROXY": "http://u:s3cret@proxy.example.net:3128"},
+        "the proxy variable `HTTPS_PROXY` (the hook's environment)",
+    ),
+    ("curl -d x -x http://proxy.example.net:3128 http://127.0.0.1:1/", None, "`-x`"),
+    (
+        "curl -d x --connect-to 127.0.0.1:1:far.example.net:443 http://127.0.0.1:1/",
+        None,
+        "`--connect-to`",
+    ),
+    ("curl -L -d x http://127.0.0.1:1/", None, "a redirect it may follow (`-L`)"),
+    ("curl -K proxy.cfg -d x http://127.0.0.1:1/", None, "`-K`"),
+)
+
+
+class HoldCause(support.Route):
+    """AC-P14-3-11: a write to loopback held as far names what may take it further."""
+
+    def test_o4_cause(self) -> None:
+        """Each hold names its cause, never its value; a far URL keeps today's text."""
+        print(f"{len(HOLD_CAUSES)} causes")  # noqa: T201
+        for command, env, cause in HOLD_CAUSES:
+            want = f"`{re.escape(command)}` sends an HTTP write that {re.escape(cause)}"
+            out = self.hook(
+                f"ask:{want} may send to another host", tool("Bash", command), env=env
+            )
+            self.ok(f"no loopback text  {command}", "not loopback" not in out, out)
+            self.ok(f"no proxy value  {command}", "s3cret" not in out, out)
+        _ = self.hook(
+            "ask:sends an HTTP write to a host that is not loopback",
+            tool("Bash", "curl -d x https://far.example.net/"),
+        )
+
+
+class HoldSources(support.Route):
+    """AC-P14-3-13: a part read from other text names where it came from."""
+
+    def test_sources(self) -> None:
+        """A script's part names its file and line; a word-read body, its program."""
+        _ = self.write(
+            self.T / "src" / "pubs.sh", "#!/bin/sh\necho start\nnpm publish\n"
+        )
+        _ = self.hook(
+            f"ask:{re.escape('(`pubs.sh:3`)')}",
+            bash_at("bash pubs.sh", self.T / "src"),
+        )
+        _ = self.hook(
+            f"ask:{re.escape('(a `python3` body the check could not read)')}",
+            tool("Bash", "python3 -c \"print('gh release create v1')\""),
+        )
 
 
 if __name__ == "__main__":
