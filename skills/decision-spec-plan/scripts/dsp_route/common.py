@@ -160,6 +160,50 @@ def as_list(value: object) -> list[object] | None:
     return cast("list[object]", value) if isinstance(value, list) else None
 
 
+NearKind = Literal["loopback", "WSL host", "file", "no host", "path"]
+
+
+def near_url(text: str, *, gateway: str | None = None) -> NearKind | None:
+    """Return which near place a static URL or host word names, or None.
+
+    `loopback`: localhost, httpie's `:<port>/…`, or a loopback IP that is not
+    IPv4-mapped (3.11 and 3.12 disagree on `::ffff:127.0.0.1`; it is held on both).
+    `WSL host`: the host is gateway, compared as text. `file`: a `file:` URL whose host
+    is empty, localhost or loopback. `no host`: `-`. `path`: no scheme and no `:`
+    before the first `/`, which git reads as a local path. Any other host is None.
+    """
+    import ipaddress  # noqa: PLC0415 — only the reader that meets a URL pays for it
+
+    if text == "-":
+        return "no host"
+    m = re.fullmatch(
+        r"(?:[A-Za-z][\w+.-]*://)?(?:[^/?#@]*@)?(\[[^\]]*\]|[^/?#:\[\]]*)(?::\d*)?"
+        r"(?:[/?#].*)?",
+        text,
+        re.DOTALL,
+    )
+    if not m:
+        return None
+    host = m[1].strip("[]").lower()
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    mapped = getattr(ip, "ipv4_mapped", None) is not None
+    loopback = host == "localhost" or bool(ip and not mapped and ip.is_loopback)
+    scheme = re.match(r"([A-Za-z][\w+.-]*)://", text)
+    kind: NearKind | None = None
+    if scheme and scheme[1].lower() == "file":
+        kind = "file" if not host or loopback else None
+    elif loopback or (not host and text.startswith(":")):
+        kind = "loopback"
+    elif gateway is not None and host == gateway:
+        kind = "WSL host"
+    elif text and "://" not in text and ":" not in text.split("/", 1)[0]:
+        kind = "path"
+    return kind
+
+
 def _budget_list(value: object) -> list[Budget]:
     """Return the budget records of a JSON array, an empty list for anything else."""
     return [cast("Budget", b) for b in as_list(value) or [] if as_dict(b) is not None]
