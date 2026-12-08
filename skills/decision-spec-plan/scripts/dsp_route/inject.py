@@ -22,7 +22,7 @@ from .common import (
     as_dict,
     as_list,
     budgets,
-    parse_json,
+    update_marker,
     write_atomic,
 )
 from .transcript import skill_loaded
@@ -149,14 +149,19 @@ def took(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
     asked = as_dict(event.get("tool_input")) or {}
     response = as_dict(event.get("tool_response")) or {}
     answers = as_dict(response.get("answers")) or {}
-    path = pathlib.Path(entry["marker"])
-    marker = as_dict(parse_json(path.read_text()))
-    tally = as_list(marker.setdefault("asks", [])) if marker is not None else None
-    if marker is None or tally is None:
-        return None
     added = _taken(asked, answers)
-    tally += added
-    write_atomic(path, json.dumps(marker) + "\n")
+    tally: list[object] = []
+
+    def change(m: dict[str, object]) -> int:
+        """Append this answer's tally to the marker m's; 1 when m is no route's."""
+        held = as_list(m.setdefault("asks", [])) if "args" in m else None
+        if held is None:
+            return 1
+        held += added
+        tally[:] = held
+        return 0
+
+    _ = update_marker(pathlib.Path(entry["marker"]), change)
     last = tally[-TAKE_WINDOW:]
     took_n = sum(bool(t) for t in last)
     if not any(added) or len(last) < TAKE_WINDOW or took_n < TAKE_RATE:

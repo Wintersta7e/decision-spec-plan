@@ -15,7 +15,6 @@ from typing import cast
 
 from . import common
 from .common import (
-    ABSENT_RETRY_S,
     LEDGER_CHECKS,
     MARKER,
     REGISTRY,
@@ -30,13 +29,15 @@ from .common import (
     as_list,
     checked,
     default_branch,
+    exclusive,
     git_deadline,
     load_json,
+    marker_lock,
     marker_path,
-    parse_json,
     route_args,
     routes,
     timed_out,
+    update_marker,
     write_atomic,
 )
 from .transcript import now, session_transcripts, shape_line, user_words
@@ -573,9 +574,10 @@ def end(a: RouteArgs) -> int:
         if load_json(f).get("marker") == str(path):
             f.unlink(missing_ok=True)
             removed.append(f)
-    if path.exists():
-        path.unlink()
-        removed.insert(0, path)
+    with exclusive(marker_lock(path)):
+        if path.exists():
+            path.unlink()
+            removed.insert(0, path)
     for f in removed:
         print(f"removed {f}")
     if not removed:
@@ -586,23 +588,6 @@ def end(a: RouteArgs) -> int:
 def new_run() -> str:
     """Return a new run id: the UTC time, sortable across zones, and 16 hex digits."""
     return time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + secrets.token_hex(8)
-
-
-def _old_marker(path: pathlib.Path) -> dict[str, object]:
-    """Return the marker this activation replaces, or {} when there is none.
-
-    A file missing or unreadable is read once more after ABSENT_RETRY_S: on drvfs an
-    os.replace'd file looks briefly missing, and taking it for absent would mint a
-    second run for a live route. A file that does not parse is no marker, at once.
-    """
-    try:
-        try:
-            return as_dict(parse_json(path.read_text())) or {}
-        except OSError:
-            time.sleep(ABSENT_RETRY_S)
-            return as_dict(parse_json(path.read_text())) or {}
-    except (OSError, ValueError):
-        return {}
 
 
 def _identity(old: Mapping[str, object], marker: dict[str, object]) -> None:
@@ -639,25 +624,33 @@ def activate(a: RouteArgs, main: str) -> int:
         return 2
     # A route activated before markers were per planning dir moves to its own.
     legacy = path.with_name(MARKER)
-    old = _old_marker(path)
-    if not old and load_json(legacy).get("planning_dir") == planning:
-        old = load_json(legacy)
-        legacy.unlink()
-    prev = route_args(old) if old.get("args") else None
-    same_phase = prev is not None and prev.phase == a.phase
-    args = _marker_args(a, prev, planning, main)
-    marker: dict[str, object] = {
-        "args": args,
-        "planning_dir": planning,
-        "activated": time.time(),
-    }
-    _kept_fields(a, old, marker, same_phase=same_phase)
-    if code := _gate_ruling(a, marker, args[4], repo):
+    prev: RouteArgs | None = None
+    marker: dict[str, object] = {}
+    ledger: dict[str, int] = {}
+
+    def change(m: dict[str, object]) -> int:
+        """Rebuild the marker m from the old one it holds; _gate_ruling's refusal."""
+        nonlocal prev, ledger
+        old = dict(m)
+        if not old and load_json(legacy).get("planning_dir") == planning:
+            old = load_json(legacy)
+            legacy.unlink()
+        prev = route_args(old) if old.get("args") else None
+        same_phase = prev is not None and prev.phase == a.phase
+        args = _marker_args(a, prev, planning, main)
+        marker.update(args=args, planning_dir=planning, activated=time.time())
+        _kept_fields(a, old, marker, same_phase=same_phase)
+        if code := _gate_ruling(a, marker, args[4], repo):
+            return code
+        _identity(old, marker)
+        ledger = _ledger(a, old, planning)
+        marker["ledger"] = ledger
+        m.clear()
+        m.update(marker)
+        return 0
+
+    if code := update_marker(path, change, create=True):
         return code
-    _identity(old, marker)
-    ledger = _ledger(a, old, planning)
-    marker["ledger"] = ledger
-    write_atomic(path, json.dumps(marker) + "\n")
     print(f"route active: {path}")
     import push_guard  # only --activate needs it: the hook runs on every tool call
 
