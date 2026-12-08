@@ -5,14 +5,19 @@ Lanes and how each merged, spec sections, base drift, odd inputs, lanes that mov
 their merged SHA (F41), and the hook's delta on a changed lane line.
 """
 
+import json
 import shutil
+import time
 import unittest
 from pathlib import Path
 
 from typing_extensions import override
 
+import scope_check
 import support
-from support import RS, ev, grep
+from dsp_route import common
+from support import RS, ev, grep, human
+from test_route_budget import endturn
 
 
 def x_text(n: int) -> str:
@@ -418,6 +423,287 @@ class BaseDriftMergedAndUpstream(support.Sandbox):
         self.ok(
             "base drift: the base's upstream moved, fetched not pulled",
             grep(out, f"main@{{upstream}} 1 commits past {c0[:9]}", F=True),
+            out,
+        )
+
+
+class BaseMoves(support.Sandbox):
+    """What moved the base past its recorded SHA that the route did not merge itself.
+
+    AC-P14-4-15: the report's base line, the hold's input and the hook agree.
+    """
+
+    def route(self, name: str) -> tuple[Path, Path]:
+        """A repository whose main merged lane p1-01-x, and its planning dir.
+
+        The integrator's record names the merge; the base has no upstream.
+        """
+        repo = self.init_repo(self.T / name, commits=("base",))
+        plan = repo / ".plan"
+        _ = self.write(
+            plan / "decisions/phase1/00-index.md",
+            f"> **Base**: `main` at `{self.rev(repo, 'main')}`\n",
+        )
+        _ = self.git("-C", repo, "checkout", "-q", "-b", "p1-01-x")
+        self.commit(repo, "lib/own.py")
+        lane = self.rev(repo)
+        _ = self.git("-C", repo, "checkout", "-q", "main")
+        _ = self.git("-C", repo, "merge", "-q", "--no-ff", "-m", "merge", "p1-01-x")
+        _ = self.write(
+            plan / "lanes/wave1-integration.md",
+            f"- Merged p1-01-x {lane} → {self.rev(repo, 'main')[:9]}\n",
+        )
+        return repo, plan
+
+    def commit(self, repo: Path, path: str) -> None:
+        """A commit on repo's checked-out branch that writes path."""
+        _ = self.write(repo / path, f"{path}\n", "a")
+        _ = self.git("-C", repo, "add", path)
+        _ = self.git("-C", repo, "commit", "-q", "-m", path)
+
+    def report(self, repo: Path, plan: Path) -> str:
+        """route_state.py's report on phase 1 of repo."""
+        return self.py(RS, plan, "--phase", "1", "--repo", repo).out
+
+    def moved(self, repo: Path, plan: Path) -> list[str]:
+        """report.round_moved of phase 1 of repo: what the base hold reads."""
+        from dsp_route import report  # lazy, as the hook imports it (TID253)
+
+        return report.round_moved(plan, common.RouteArgs(repo=str(repo), phase="1"))
+
+    def activate(self, repo: Path, plan: Path, session: str) -> Path:
+        """Session's route on repo with one answered budget; its lead's transcript."""
+        _ = self.py(
+            RS, plan, "--phase", "1", "--repo", repo, "--activate", session=session
+        )
+        lead = self.HOME / f".claude/projects/p/{session}.jsonl"
+        _ = self.write(lead, human(-3600) + "\n")
+        self.append(lead, endturn(0))
+        _ = self.py(RS, "--budget", "w1", "--estimate", "10", session=session)
+        time.sleep(1)
+        self.append(lead, support.said(0, "w1: 10M?"), human(0))
+        return lead
+
+    def dispatch(self, session: str, lead: Path) -> str:
+        """The hook's output on an exec-p1-01-a dispatch of session's lead."""
+        return self.hook_out(
+            ev(
+                "PreToolUse",
+                session,
+                '"tool_name":"Agent","tool_input":{"name":"exec-p1-01-a"},'
+                f'"tool_use_id":"t1","transcript_path":"{lead}"',
+            )
+        ).out
+
+    def test_own_merges_never_move_the_base(self) -> None:
+        """The route's own merge moves nothing; a foreign commit moves it by one."""
+        repo, plan = self.route("own")
+        lead = self.activate(repo, plan, "s1")
+        out = self.report(repo, plan)
+        self.ok("own merge: no base moved line", "base moved" not in out, out)
+        moved = self.moved(repo, plan)
+        self.ok("own merge: round_moved is empty", moved == [], moved)
+        out = self.dispatch("s1", lead)
+        self.ok("own merge: no hold", "planned on moved" not in out, out)
+        self.commit(repo, "docs/b.md")
+        out = self.report(repo, plan)
+        self.ok(
+            "foreign commit: base moved by it alone",
+            grep(out, "base moved *main 1 commits past"),
+            out,
+        )
+        moved = self.moved(repo, plan)
+        self.ok(
+            "foreign commit: round_moved names it",
+            len(moved) == 1 and "main 1 commits past" in moved[0],
+            moved,
+        )
+        out = self.dispatch("s1", lead)
+        self.ok(
+            "foreign commit: held", "what this round was planned on moved" in out, out
+        )
+        _ = self.write(
+            plan / "lanes/wave1-integration.md",
+            "- Merged p1-02-y deadbeef0 → deadbeef0\n",
+            "a",
+        )
+        again = self.moved(repo, plan)
+        self.ok("a record naming a missing SHA changes nothing", again == moved, again)
+
+    def planned(self, plan: Path, name: str, *rows: str) -> None:
+        """Plan name of phase 1, its File structure section listing rows."""
+        table = "".join(f"| `{r}` | change |\n" for r in rows)
+        _ = self.write(
+            plan / f"plans/{name}.md",
+            f"# {name}\n\n## File structure\n| File | Change |\n|---|---|\n{table}\n"
+            "## Task 1 — x\n",
+        )
+
+    def case(self, repo: Path, plan: Path, lead: Path, path: str, *, held: bool) -> str:
+        """Main reset to the route's merge plus one foreign commit writing path.
+
+        The hook holds a dispatch when held; the report's output.
+        """
+        _ = self.git("-C", repo, "reset", "-q", "--hard", "p1-01-x-merged")
+        self.commit(repo, path)
+        out = self.dispatch("s1", lead)
+        self.ok(
+            f"{path}: {'held' if held else 'not held'}",
+            ("what this round was planned on moved" in out) == held,
+            out,
+        )
+        moved = self.moved(repo, plan)
+        self.ok(f"{path}: round_moved {moved}", bool(moved) == held, moved)
+        return self.report(repo, plan)
+
+    def test_unrelated_moves_never_hold(self) -> None:
+        """A foreign move that shares no route file is one report line, never a hold."""
+        repo, plan = self.route("files")
+        _ = self.git("-C", repo, "tag", "p1-01-x-merged")
+        self.planned(plan, "p1-01-x", "src/a.py")
+        lead = self.activate(repo, plan, "s1")
+        out = self.case(repo, plan, lead, "docs/b.md", held=False)
+        self.ok(
+            "docs/b.md: no shared file",
+            grep(out, "base moved, no shared file *main 1 commits, 1 files")
+            and not grep(out, "base moved  *main"),
+            out,
+        )
+        out = self.case(repo, plan, lead, "src/a.py", held=True)
+        self.ok("src/a.py: base moved", grep(out, "base moved  *main 1 commits"), out)
+        _ = self.case(repo, plan, lead, "lib/own.py", held=True)
+        self.planned(plan, "p1-02-y", "src/")
+        _ = self.case(repo, plan, lead, "src/c.py", held=True)
+        (plan / "plans/p1-02-y.md").unlink()
+        self.planned(plan, "p1-01-x")
+        out = self.case(repo, plan, lead, "docs/b.md", held=True)
+        self.ok(
+            "no plan row: every move counts",
+            grep(out, "base moved  *main 1 commits"),
+            out,
+        )
+        clone = self.T / "clone"
+        _ = self.git("-C", repo, "reset", "-q", "--hard", "p1-01-x-merged")
+        _ = self.git("clone", "-q", repo, clone)
+        cplan = clone / ".plan"
+        _ = self.write(
+            cplan / "decisions/phase1/00-index.md",
+            f"> **Base**: `main` at `{self.rev(clone, 'main')}`\n",
+        )
+        self.planned(cplan, "p1-01-x", "src/a.py")
+        self.commit(repo, "docs/b.md")
+        _ = self.git("-C", clone, "fetch", "-q")
+        clead = self.activate(clone, cplan, "s2")
+        out = self.report(clone, cplan)
+        self.ok(
+            "upstream: no shared file",
+            grep(out, "base moved, no shared file *main@{upstream} 1 commits, 1 files"),
+            out,
+        )
+        moved = self.moved(clone, cplan)
+        self.ok("upstream: round_moved is empty", moved == [], moved)
+        out = self.dispatch("s2", clead)
+        self.ok("upstream: no hold", "planned on moved" not in out, out)
+
+    def test_unknown_base_sha(self) -> None:
+        """A recorded base SHA the repository lacks moves the base by ? and holds."""
+        repo, plan = self.route("unknown")
+        _ = self.write(
+            plan / "decisions/phase1/00-index.md",
+            f"> **Base**: `main` at `{'deadbeef' * 5}`\n",
+        )
+        self.planned(plan, "p1-01-x", "src/a.py")
+        self.commit(repo, "docs/b.md")
+        lead = self.activate(repo, plan, "s1")
+        out = self.report(repo, plan)
+        self.ok(
+            "unknown SHA: ? commits, no file count",
+            grep(out, "base moved  *main ? commits past deadbeefd")
+            and "no shared file" not in out,
+            out,
+        )
+        moved = self.moved(repo, plan)
+        self.ok("unknown SHA: round_moved names it", len(moved) == 1, moved)
+        out = self.dispatch("s1", lead)
+        self.ok("unknown SHA: held", "what this round was planned on moved" in out, out)
+
+    def test_planned_matcher(self) -> None:
+        """No plan row: no matcher; a directory row covers the files under it."""
+        self.ok("no plans: None", scope_check.planned_matcher({}) is None)
+        plans = {"p1-01.md": "## File structure\n| `src/` | new |\n## Task 1\n"}
+        planned = scope_check.planned_matcher(plans)
+        self.ok(
+            "src/ covers src/x/y.py, not docs/b.md",
+            planned is not None and planned("src/x/y.py") and not planned("docs/b.md"),
+        )
+
+
+class BasePinned(support.Sandbox):
+    """A base move the user answered with --base is one report line.
+
+    AC-P14-4-15: the hold already passes it; the report reads the record's answer
+    stamp, never the transcript.
+    """
+
+    def test_answered_choice_is_one_line(self) -> None:
+        """Pin and a catch-up that covers the move collapse it; the rest flag it."""
+        repo = self.init_repo(self.T / "pin", commits=("base",))
+        plan = repo / ".plan"
+        _ = self.write(
+            plan / "decisions/phase1/00-index.md",
+            f"> **Base**: `main` at `{self.rev(repo, 'main')}`\n",
+        )
+        _ = self.write(
+            plan / "plans/p1-01-x.md",
+            "# p1-01-x\n\n## File structure\n| `src/a.py` | change |\n\n## Task 1\n",
+        )
+        _ = self.write(repo / "src/a.py", "a\n")
+        _ = self.git("-C", repo, "add", "src/a.py")
+        _ = self.git("-C", repo, "commit", "-q", "-m", "theirs")
+
+        def report(**record: object) -> str:
+            budget: dict[str, object] = {
+                "label": "p1",
+                "estimate": 4.0,
+                "phase": "1",
+                "at": "2026-01-01T00:00:00Z",
+                "session": "s1",
+                **record,
+            }
+            _ = self.write(
+                plan / common.BUDGETS, json.dumps({"budgets": [budget]}) + "\n"
+            )
+            return self.py(RS, plan, "--phase", "1", "--repo", repo).out
+
+        answered = "2026-01-01T00:00:00Z"
+        collapsed = "base moved, answered *1 moves covered by --base"
+        out = report(base="pin", answered=answered)
+        self.ok(
+            "pin answered: one line",
+            grep(out, f"{collapsed} pin")
+            and not grep(out, "base moved  *main")
+            and out.count("base moved") == 1,
+            out,
+        )
+        out = report(base="pin")
+        self.ok(
+            "pin never answered: the move flagged",
+            grep(out, "base moved  *main 1 commits") and "answered" not in out,
+            out,
+        )
+        from dsp_route import report as rep  # lazy, as the hook imports it (TID253)
+
+        moved = rep.round_moved(plan, common.RouteArgs(repo=str(repo), phase="1"))
+        out = report(base="catch-up", answered=answered, moved=moved)
+        self.ok(
+            "catch-up covering the move: one line",
+            grep(out, f"{collapsed} catch-up") and not grep(out, "base moved  *main"),
+            out,
+        )
+        out = report(base="catch-up", answered=answered, moved=[])
+        self.ok(
+            "catch-up not covering the move: the move flagged",
+            grep(out, "base moved  *main 1 commits") and "answered" not in out,
             out,
         )
 

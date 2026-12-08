@@ -78,7 +78,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 
 DEFAULT_EXT = (
     "rs,ts,tsx,mts,cts,js,jsx,mjs,cjs,css,scss,json,sql,yml,yaml,toml,py,go,java,kt,"
@@ -272,6 +272,42 @@ def rev_range(value: str) -> str:
     raise argparse.ArgumentTypeError(msg)
 
 
+def planned_matcher(plans: Mapping[str, str]) -> Callable[[str], bool] | None:
+    """Return whether a path is planned by the plans' File structure sections.
+
+    A row's path, a template's `<domain>` or `*` standing for any one name, a directory
+    row covering everything under it, and a test beside a planned file. None when no
+    section names a path.
+    """
+    covers: list[re.Pattern[str]] = []
+    dirs: set[str] = set()
+    for text in plans.values():
+        m = SECTION_RE.search(text)
+        for path in planned_paths(m.group(1)) if m else ():
+            # a template's `<domain>` or `*` stands for any one name; a directory row
+            # covers everything under it
+            body = re.sub(r"<[^<>/]*>|\\\*", "[^/]+", re.escape(path))
+            covers.append(
+                re.compile(rf"(?:.*/)?{body}{'.+' if path.endswith('/') else ''}")
+            )
+            if not path.endswith("/") and "/" in path:
+                dirs.add(path.rpartition("/")[0])
+    if not covers:
+        return None
+
+    def planned(c: str) -> bool:
+        if any(p.fullmatch(c) for p in covers):
+            return True
+        # a test beside a planned file, or in a test directory under its directory,
+        # tests it
+        if not TEST_FILE.search(c):
+            return False
+        home = TEST_DIR.sub("", c.rpartition("/")[0])
+        return any(home == d or home.endswith("/" + d) for d in dirs)
+
+    return planned
+
+
 def unplanned(plans: dict[str, str], rev_range: str, repo: str) -> int:
     """Print the files a commit range changed that no plan lists; the exit status.
 
@@ -301,30 +337,7 @@ def unplanned(plans: dict[str, str], rev_range: str, repo: str) -> int:
         print(out.stderr.strip())
         return 2
     changed = [c for c in out.stdout.split("\0") if c]
-    covers: list[re.Pattern[str]] = []
-    dirs: set[str] = set()
-    for text in plans.values():
-        m = SECTION_RE.search(text)
-        for path in planned_paths(m.group(1)) if m else ():
-            # a template's `<domain>` or `*` stands for any one name; a directory row
-            # covers everything under it
-            body = re.sub(r"<[^<>/]*>|\\\*", "[^/]+", re.escape(path))
-            covers.append(
-                re.compile(rf"(?:.*/)?{body}{'.+' if path.endswith('/') else ''}")
-            )
-            if not path.endswith("/") and "/" in path:
-                dirs.add(path.rpartition("/")[0])
-
-    def planned(c: str) -> bool:
-        if any(p.fullmatch(c) for p in covers):
-            return True
-        # a test beside a planned file, or in a test directory under its directory,
-        # tests it
-        if not TEST_FILE.search(c):
-            return False
-        home = TEST_DIR.sub("", c.rpartition("/")[0])
-        return any(home == d or home.endswith("/" + d) for d in dirs)
-
+    planned: Callable[[str], bool] = planned_matcher(plans) or (lambda _: False)
     extra = [c for c in changed if not planned(c)]
     for c in extra:
         print(f"   {c}")
