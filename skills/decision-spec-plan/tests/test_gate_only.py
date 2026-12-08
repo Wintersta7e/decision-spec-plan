@@ -253,6 +253,14 @@ class GateOnly(support.Sandbox):
                 r.code == REFUSED and marker.read_text() == route,
                 r.out,
             )
+        unreadable = b"{not json\n"
+        _ = marker.write_bytes(unreadable)
+        r = self.gate_only(repo=other)
+        self.ok(
+            "a marker file that does not parse is left as it was",
+            r.code == REFUSED and marker.read_bytes() == unreadable,
+            r.out,
+        )
 
 
 class GateOnlyHooksPath(support.Sandbox):

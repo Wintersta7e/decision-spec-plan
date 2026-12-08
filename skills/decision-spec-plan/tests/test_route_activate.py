@@ -248,8 +248,8 @@ while not stop.exists():
         bad += 1
 print(json.dumps({"reads": reads, "misses": misses, "bad": bad, "runs": list(runs)}))"""
 
-# activate's read of the old marker with Path.read_text failing as argv[3] says on the
-# marker's first reads: missing<N> (FileNotFoundError N times), enodata (another
+# common.read_marker with Path.read_text failing as argv[3] says on the marker's
+# first reads: missing<N> (FileNotFoundError N times), enodata (another
 # OSError once), brace (a torn "{" once); with argv[4], activate() itself on argv[4]
 OLD_MARKER = """import contextlib, errno, io, json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
@@ -278,7 +278,7 @@ if len(sys.argv) > 4:
     with contextlib.redirect_stdout(io.StringIO()):
         got = activate.activate(a, "main")
 else:
-    got = activate._old_marker(marker)
+    got = common.read_marker(marker)
 print(json.dumps({"calls": calls, "got": got}))"""
 
 
@@ -440,21 +440,21 @@ class RunIdentity(support.Route):
         )
 
     def test_absent_is_read_twice(self) -> None:
-        """The old marker counts as absent only when a second read fails too."""
+        """The marker counts as absent (None) only when a second read fails too."""
         self.clear()
         _ = self.activate_route()
         m = self.marker()
         none: dict[str, object] = {}
-        for mode, want, calls in (
-            ("missing1", m, 2),
-            ("missing2", none, 2),
-            ("enodata", m, 2),
-            ("brace", none, 1),
-        ):
+        cases: list[tuple[str, object, int, str]] = [
+            ("missing1", m, 2, "the marker"),
+            ("missing2", None, 2, "None (absent)"),
+            ("enodata", m, 2, "the marker"),
+            ("brace", none, 1, "{} (no marker)"),
+        ]
+        for mode, want, calls, says in cases:
             got = self.old_marker(mode)
             self.ok(
-                f"{mode}: the marker read {calls} times gives "
-                + ("the marker" if want else "{}"),
+                f"{mode}: the marker read {calls} times gives {says}",
                 got == {"calls": calls, "got": want},
                 got,
             )

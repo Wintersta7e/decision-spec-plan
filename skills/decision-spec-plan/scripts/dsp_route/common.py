@@ -188,15 +188,75 @@ def save_budget(
     save lost the records another had just read (97 trials of 300).
     """
     path = pathlib.Path(planning_dir) / BUDGETS
-    with path.with_name(f"{path.name}.lock").open("a") as lock:
-        if fcntl is not None:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive(path.with_name(f"{path.name}.lock")):
         found = _budget_list(load_json(path).get("budgets")) or _budget_list(
             marker.get("budgets", [])
         )
         found = [b for b in found if b.get("at") != record["at"]] + [record]
         found.sort(key=lambda b: b.get("at") or "")
         write_atomic(path, json.dumps({"budgets": found}, indent=1) + "\n")
+
+
+@contextlib.contextmanager
+def exclusive(lock: pathlib.Path) -> Generator[None, None, None]:
+    """Hold an exclusive lock on the file lock (created, never removed) in the block.
+
+    Unlocked where fcntl is missing (Windows). A holder takes no second lock inside.
+    """
+    with lock.open("a") as f:
+        if fcntl is not None:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def marker_lock(path: pathlib.Path) -> pathlib.Path:
+    """Return the lock file of the marker at path: `<marker>.lock` beside it."""
+    return path.with_name(f"{path.name}.lock")
+
+
+def read_marker(path: pathlib.Path) -> dict[str, object] | None:
+    """Return the marker at path: None when absent, {} when it is no JSON object.
+
+    A file missing or unreadable is read once more after ABSENT_RETRY_S: on drvfs an
+    os.replace'd file looks briefly missing, and taking it for absent would mint a
+    second run for a live route. A file that does not parse is no marker, at once.
+    """
+    try:
+        try:
+            text = path.read_text()
+        except OSError:
+            time.sleep(ABSENT_RETRY_S)
+            text = path.read_text()
+    except OSError:
+        return None
+    try:
+        return as_dict(parse_json(text)) or {}
+    except ValueError:
+        return {}
+
+
+def update_marker(
+    path: pathlib.Path,
+    change: Callable[[dict[str, object]], int],
+    *,
+    create: bool = False,
+) -> int:
+    """Change the marker at path in place under its lock; change's code, else 0.
+
+    The marker is read inside the lock, change edits the dict, and the marker is
+    replaced whole (write_atomic) only when change returns 0. An absent marker is
+    changed from {} only with create: an ended route's marker is never made again.
+    Unlocked, a re-activation and the hook's answer tally overwrote each other.
+    """
+    with exclusive(marker_lock(path)):
+        m = read_marker(path)
+        if m is None and not create:
+            return 0
+        m = m if m is not None else {}
+        if rc := change(m):
+            return rc
+        write_atomic(path, json.dumps(m) + "\n")
+        return 0
 
 
 def is_return(prompt: object) -> bool:

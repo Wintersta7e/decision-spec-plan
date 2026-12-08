@@ -17,7 +17,17 @@ import shlex
 import time
 
 from . import common
-from .common import GATES, SCRIPT, default_branch, load_json, marker_path, write_atomic
+from .common import (
+    GATES,
+    SCRIPT,
+    default_branch,
+    exclusive,
+    marker_lock,
+    marker_path,
+    read_marker,
+    update_marker,
+    write_atomic,
+)
 
 GATE = SCRIPT.with_name("gate.py")
 LOGS = "dsp-gate"
@@ -54,11 +64,6 @@ def gate_only(argv: list[str]) -> int:
     if path is None:  # git answered a moment ago
         print(f"--gate-only: {a.repo} is not inside a git work tree")
         return 2
-    if path.exists() and load_json(path).get("gate_only") is not True:
-        print(
-            f"--gate-only: {path} is a route's marker, not the gate's; nothing changed"
-        )
-        return 2
     entry = GATES / path.name
     if a.off:
         return _off(top, planning, path, entry)
@@ -69,8 +74,18 @@ def gate_only(argv: list[str]) -> int:
         "activated": time.time(),
         "gate_only": True,
     }
+
+    def change(m: dict[str, object]) -> int:
+        """Make m the gate's marker; 2 when it is a route's or does not parse."""
+        if _refused(path, m, unreadable=True):
+            return 2
+        m.clear()
+        m.update(marker)
+        return 0
+
+    if update_marker(path, change, create=True):
+        return 2
     pathlib.Path(planning, "lanes").mkdir(parents=True, exist_ok=True)
-    write_atomic(path, json.dumps(marker) + "\n")
     GATES.mkdir(parents=True, exist_ok=True)
     write_atomic(entry, json.dumps({"marker": str(path), "repo": top}) + "\n")
     import push_guard  # only this mode needs it: the hook runs on every tool call
@@ -90,11 +105,29 @@ def gate_only(argv: list[str]) -> int:
     return 0
 
 
+def _refused(
+    path: pathlib.Path, m: dict[str, object], *, unreadable: bool = False
+) -> bool:
+    """Return whether m, the marker at path, is a route's; say so when it is.
+
+    With unreadable, a file at path that holds no marker (m is {}) is refused too:
+    turning the gate on never replaces a file it cannot read.
+    """
+    if m.get("gate_only") is True or not (m or (unreadable and path.exists())):
+        return False
+    print(f"--gate-only: {path} is a route's marker, not the gate's; nothing changed")
+    return True
+
+
 def _off(top: str, planning: str, path: pathlib.Path, entry: pathlib.Path) -> int:
-    """Remove the gate's marker and entry; 0."""
-    removed = [f for f in (path, entry) if f.exists()]
+    """Remove the gate's marker and entry; 0, or 2 when the marker is a route's."""
+    with exclusive(marker_lock(path)):
+        if _refused(path, read_marker(path) or {}):
+            return 2
+        removed = [f for f in (path, entry) if f.exists()]
+        for f in removed:
+            f.unlink()
     for f in removed:
-        f.unlink()
         print(f"removed {f}")
     if not removed:
         print(f"--gate-only --off: the gate is not on in {top}")
