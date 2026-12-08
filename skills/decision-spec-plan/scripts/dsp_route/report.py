@@ -32,7 +32,7 @@ from .common import (
 )
 
 FRESH_S = 120
-HANDOFF_MAX = 40_000
+HANDOFF_MAX = 12_000
 # the route's handoff (bootstrap.md), or the project's session handoff where it keeps
 # one
 HANDOFFS = ("HANDOFF.md", "SESSION-HANDOFF.md")
@@ -1648,9 +1648,10 @@ def _flags(state: State, lanes: list[Lane]) -> list[Flag]:
         out.append(_flag("main-missing", given, f"{what:<34} using {g['main']}"))
     for h in state["handoffs"]:
         if h["bytes"] > HANDOFF_MAX:
+            what = f"{h['name']} over {HANDOFF_MAX // 1000} KB"
             line = (
-                f"{h['name'] + ' over 40 KB':<34} {h['bytes'] / 1024:.0f} KB — move "
-                "closed lanes and settled history to HANDOFF-archive.md (F76)"
+                f"{what:<34} {h['bytes'] / 1024:.0f} KB — rewrite it as current "
+                "state; history to HANDOFF-archive.md (F76)"
             )
             out.append(_flag("handoff-large", h["name"], line))
 

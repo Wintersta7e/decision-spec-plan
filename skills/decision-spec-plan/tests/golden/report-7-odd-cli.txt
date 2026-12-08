@@ -7,7 +7,7 @@ lanes      0 checkpoints (0 plans) · 0 merged into main · 0 lane worktrees
 gates      0 green · 0 red · 0 without exit= · 0 integration files
 flags      5
   --main nope does not exist         using main
-  HANDOFF.md over 40 KB              40 KB — move closed lanes and settled history to HANDOFF-archive.md (F76)
+  HANDOFF.md over 12 KB              40 KB — rewrite it as current state; history to HANDOFF-archive.md (F76)
   written <n>s ago — still being written? spec/3-c.md  ends: 'Still being written.'
   no manifest                        manifests/p1-01-a.json
   manifest is not valid JSON         manifests/p1-02-a.json

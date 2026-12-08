@@ -23,7 +23,7 @@ four documents the **lead** writes: the decision index, the arbiter, the scope s
   reconcile/   p<P>-<dimension>.md
   plans/       p<P>-00-index.md  p<P>-<nn>-<slug>.md
   manifests/   <plan-id>.json
-  HANDOFF.md   updated at every stage boundary; under 40 KB (bootstrap.md) — HANDOFF-archive.md holds the rest
+  HANDOFF.md   updated at every stage boundary; under 12 KB (bootstrap.md) — current state; history in HANDOFF-archive.md
 ```
 
 **Numbering — get this exactly right; it is what makes every citation unambiguous across phases:**
