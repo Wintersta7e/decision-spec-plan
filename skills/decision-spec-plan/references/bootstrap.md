@@ -14,8 +14,8 @@ the user what you created. To see what each stage's output looks like before wri
   is in flight (which agents, writing which files), the next action, and anything the user owes —
   and its in-flight block at every dispatch and return, since the lead may compact mid-stage. A lost
   session must lose nothing: check each claim (SHA, test result, file state) before writing it. **Keep it
-  under 40 KB — one `Read`**: closed lanes, settled rulings and old gate records move to
-  `HANDOFF-archive.md`, which no one re-reads by default (`route_state.py` flags a larger file).
+  under 12 KB — current state; history in `HANDOFF-archive.md`**: closed lanes, settled rulings and
+  old gate records move there, which no one re-reads by default (`route_state.py` flags a larger file).
   **Why:** one lead re-read an 80 KB handoff — past the `Read` cap, two reads each time — after each
   of seven compactions and rewrote it 38 times: 1.4M (`failure-modes` F76).
 

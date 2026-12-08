@@ -5,13 +5,14 @@ The lead's files grow past one read (F76), the skill changes under a running lea
 and a route that ended (its marker gone) waits for --activate.
 """
 
+import re
 import shutil
 import unittest
 
 from typing_extensions import override
 
 import support
-from support import SCRIPTS, ev
+from support import RS, SCRIPTS, ev
 
 
 class LeadFiles(support.Route):
@@ -38,7 +39,7 @@ class LeadFiles(support.Route):
         )
         self.unthrottle()
         _ = self.hook(
-            r"/HANDOFF.md over 40 KB[\s\S]*checkpoint over 35 lines "
+            r"/HANDOFF.md over 12 KB[\s\S]*checkpoint over 35 lines "
             r"+lanes\/p1-04-checkpoint.md \(40/",
             read,
         )
@@ -52,7 +53,7 @@ class LeadFiles(support.Route):
         # name it
         _ = self.write(p / "SESSION-HANDOFF.md", "x" * 41000)
         self.unthrottle()
-        _ = self.hook("/SESSION-HANDOFF.md over 40 KB/", read)
+        _ = self.hook("/SESSION-HANDOFF.md over 12 KB/", read)
         _ = self.hook(r"/Re-read \S*\/SESSION-HANDOFF.md and,/", compact)
         self.rm(p / "SESSION-HANDOFF.md")
         # `cp -rp` of the plugin: modes and mtimes kept
@@ -95,6 +96,22 @@ class LeadFiles(support.Route):
             ),
         )
         _ = (t / "marker.bak").replace(mk)
+
+    def test_handoff_flag_at_12_kb(self) -> None:
+        """A 13 KB handoff flags with what to do about it; an 11 KB one does not."""
+        p = self.P
+        for size, flagged in ((11_000, False), (13_000, True)):
+            _ = self.write(p / "HANDOFF.md", "x" * size)
+            out = self.py(RS, p, "--phase", "1", "--repo", self.R).out
+            self.rm(p / "HANDOFF.md")
+            self.ok(f"{size} bytes: report", "route state ·" in out, out[:1500])
+            flag = re.search(
+                r"HANDOFF\.md over 12 KB +13 KB — rewrite it as current state; "
+                r"history to HANDOFF-archive\.md \(F76\)",
+                out,
+            )
+            self.ok(f"{size} bytes: flag {flagged}", bool(flag) == flagged, out[:1500])
+            self.ok(f"{size} bytes: one flag", ("HANDOFF.md over" in out) == flagged)
 
 
 if __name__ == "__main__":
