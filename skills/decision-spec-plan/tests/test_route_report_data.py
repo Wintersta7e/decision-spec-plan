@@ -54,8 +54,13 @@ OBJECTS: dict[
         [],
     ),
     "3-open": (
-        [(f"p1-0{n}-a", "open", "running", "none") for n in (1, 2, 3)],
-        [None, None, None],
+        [
+            ("p1-01-a", "open", "running", "none"),
+            ("p1-02-a", "open", "running", "none"),
+            # no `Final SHA:` line: the SHA in its prose is not read
+            ("p1-03-a", "no-sha", "running", None),
+        ],
+        [None, None],
         [],
         ["no-final-sha", "checkpoint-long", "rulings-large"],
     ),

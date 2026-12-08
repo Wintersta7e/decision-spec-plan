@@ -1269,10 +1269,13 @@ class Machine:
         Sandbox.append(path, *map(jline, lines))
         return path
 
-    def lane(self, route: FixtureRoute, plan_id: str, state: str) -> None:
+    def lane(
+        self, route: FixtureRoute, plan_id: str, state: str, text: str = ""
+    ) -> None:
         """A lane of route's repository in state (a `report.LANE_STATES` value).
 
-        A queued lane has only its plan index row, which the caller writes.
+        A queued lane has only its plan index row, which the caller writes. text
+        leads its checkpoint.
         """
         if state == "queued":
             return
@@ -1282,7 +1285,7 @@ class Machine:
         )
         _ = _git(self.env, "-C", r, "branch", plan_id, sha)
         lanes = route.plan / "lanes"
-        _ = self.put(lanes / f"{plan_id}-checkpoint.md", f"Final SHA: {sha}\n")
+        _ = self.put(lanes / f"{plan_id}-checkpoint.md", f"{text}Final SHA: {sha}\n")
         if state == "merged":
             _ = _git(self.env, "-C", r, "merge", "-q", "--no-ff", "-m", "m", plan_id)
         gates = {"red": "exit=1\n", "gating": "running\n", "ready": "exit=0\n"}
@@ -1304,9 +1307,11 @@ def _route_a(m: Machine, now: float) -> None:
         "p1-07-x": ("queued", 1, "p1-02-x"),
         "p1-08-x": ("queued", 2, "all of wave 1"),
     }
+    # the lane's checkpoint names its worktree: it is not at this route's lane path
+    wt = m.root / "wt-a"
     for plan_id, (state, _, _) in states.items():
-        m.lane(a, plan_id, state)
-    _ = _git(m.env, "-C", a.repo, "worktree", "add", "-q", m.root / "wt-a", "p1-05-x")
+        m.lane(a, plan_id, state, f"Worktree: {wt}\n" if plan_id == "p1-05-x" else "")
+    _ = _git(m.env, "-C", a.repo, "worktree", "add", "-q", wt, "p1-05-x")
     rows = "".join(f"| {p} | {w} | {d} |\n" for p, (_, w, d) in states.items())
     _ = m.put(
         a.plan / "plans/p1-00-index.md",

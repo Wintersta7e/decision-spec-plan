@@ -140,7 +140,9 @@ class Lanes(support.Route):
             "-C", wt2, "commit", "-q", "-m", "ui: a", "-m", "Co-Authored-By: t"
         )
         fx = self.rev(wt2)
-        _ = self.write(lanes / "fix-ui-checkpoint.md", f"Final SHA: {fx}\n")
+        _ = self.write(
+            lanes / "fix-ui-checkpoint.md", f"Worktree: {wt2}\nFinal SHA: {fx}\n"
+        )
         _ = self.write(lanes / "p2-01-checkpoint.md", f"Final SHA: {main_sha}\n")
         _ = self.write(lanes / "fix-ui-rulings.md", x_text(13000))
         _ = self.write(lanes / "fix-ui-rulings-archive.md", x_text(20000))
@@ -769,7 +771,10 @@ class LaneMovedPastMerge(support.Sandbox):
         _ = self.git("-C", r, "commit", "-q", "-m", "main2")
         _ = self.git("-C", wt, "rebase", "-q", "main")
         _ = self.git("-C", r, "merge", "-q", "--ff-only", "p1-01-a")
-        cp = self.write(tf / "plan/lanes/p1-01-a-checkpoint.md", f"Final SHA: {c1}\n")
+        cp = self.write(
+            tf / "plan/lanes/p1-01-a-checkpoint.md",
+            f"Worktree: {wt}\nFinal SHA: {c1}\n",
+        )
         self.touch(cp, -3600)
 
         def report() -> str:
@@ -856,7 +861,7 @@ class NoIndexLock(support.Sandbox):
         _ = self.git("-C", r, "worktree", "add", "-q", "-b", "p1-01-a", wt)
         _ = self.git("-C", wt, "commit", "-q", "--allow-empty", "-m", "l1")
         cp = r / ".plan/lanes/p1-01-a-checkpoint.md"
-        _ = self.write(cp, f"Final SHA: {self.rev(wt)}\n")
+        _ = self.write(cp, f"Worktree: {wt}\nFinal SHA: {self.rev(wt)}\n")
         self.touch(cp, -3600)
         _ = self.py(
             RS, r / ".plan", "--phase", "1", "--repo", r, "--activate", session="lk1"
@@ -901,7 +906,7 @@ class DeltaLaneLine(support.Sandbox):
         _ = self.git("-C", r, "worktree", "add", "-q", "-b", "p1-01-a", wt)
         _ = self.git("-C", wt, "commit", "-q", "--allow-empty", "-m", "l1")
         cp = r / ".plan/lanes/p1-01-a-checkpoint.md"
-        _ = self.write(cp, f"Final SHA: {self.rev(wt)}\n")
+        _ = self.write(cp, f"Worktree: {wt}\nFinal SHA: {self.rev(wt)}\n")
         self.touch(cp, -3600)
         _ = self.py(
             RS, r / ".plan", "--phase", "1", "--repo", r, "--activate", session="rc1"

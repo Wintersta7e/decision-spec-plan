@@ -29,7 +29,6 @@ OUT_MIN = 30  # an unfinished agent unwritten this long counts as gone, not out
 ADAPT = "\u2039ADAPT"  # the brief templates' slot, `<ADAPT` in angle quotes
 TASK = re.compile(r"^#{2,3} Task (\d+)\b", re.MULTILINE)
 HEADING = re.compile(r"^(#{1,6})\s")
-WINDOWS_DRIVE = re.compile(r"/mnt/[a-z]/")  # how WSL mounts a Windows drive
 
 
 def _leads(session: str) -> tuple[list[pathlib.Path], pathlib.Path | None]:
@@ -115,19 +114,10 @@ def _start(checkpoint: pathlib.Path, tasks: list[int]) -> int | str | None:
     return None if m[1].lower() == "none" else int(m[1])
 
 
-def lane_dir(top: pathlib.Path, plan: str) -> pathlib.Path:
-    """Return where `execution.md` puts a new lane worktree of the repo at top.
-
-    Beside the repo, or under `~/dsp-worktrees` when the repo is on a Windows drive:
-    WSL ran the same tests 3.7 times slower from `/mnt/<drive>`.
-    """
-    if WINDOWS_DRIVE.match(f"{top}/"):
-        return pathlib.Path.home() / "dsp-worktrees" / f"{top.name}-{plan}"
-    return top.with_name(f"{top.name}-{plan}")
-
-
 def _worktree(state: "State", lane: "Lane", repo: str) -> str:
     """Return the lane's worktree, or where a new one goes."""
+    from .report import lane_dir
+
     g = state["git"]
     facts = g["lanes"].get(lane["id"]) if g else None
     if facts and facts["worktree"] and facts["worktree"]["path"]:
@@ -258,6 +248,7 @@ def _call(
 ) -> str:
     """Return the lane's Agent call and ETA, or the line saying why it has none."""
     from .holds import eta
+    from .report import foreign_worktree, lane_dir
 
     base = pathlib.Path(a.planning_dir).resolve()
     plan = lane["plan"]
@@ -266,6 +257,14 @@ def _call(
         return f"{plan}: no plan file"
     tasks = _tasks(base / rel)
     checkpoint = base / "lanes" / f"{lane['id']}-checkpoint.md"
+    # a branch of this name another route checked out is never the lane's worktree
+    repo = a.repo or "."
+    if foreign := checked(foreign_worktree, repo, plan, checkpoint):
+        own = lane_dir(pathlib.Path(repo).resolve(), plan)
+        return (
+            f"{plan}: branch {plan} is checked out at {foreign}, "
+            f"not this route's lane path {own}"
+        )
     start = _start(checkpoint, tasks)
     if isinstance(start, str):
         return f"{plan}: {start}"
@@ -387,7 +386,10 @@ def next_groups(a: RouteArgs) -> int:
         elif lane:
             lines.append(_call(a, state, lane, agents, found))
         else:
-            lines.append(f"{plan}: no lane")
+            lines.append(
+                f"{plan}: no lane — checkpoint {checkpoint}; write it in the "
+                "checkpoint shape of references/briefs/group-brief.md"
+            )
     if not session:
         lines.append("(no CLAUDE_CODE_SESSION_ID: agents out are not known)")
     print("\n".join(lines) if lines else "no plan in the plan index")

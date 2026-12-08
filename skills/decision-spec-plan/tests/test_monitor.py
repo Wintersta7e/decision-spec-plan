@@ -1973,6 +1973,9 @@ class Derived(support.MonitorSandbox):
         m, _ = self.machine()
         a = m.routes["route-a"]
         _ = self.git("-C", a.repo, "worktree", "add", "-q", m.home / "wt-h", "p1-04-x")
+        checkpoint = a.plan / "lanes/p1-04-x-checkpoint.md"
+        text = f"Worktree: {m.home / 'wt-h'}\n{checkpoint.read_text()}"
+        _ = m.put(checkpoint, text)
         entry = m.registry / "s1.json"
         data = cast("dict[str, object]", json.loads(entry.read_text()))
         data["skill_digests"] = {"SKILL.md": SKILL_DIGEST}
@@ -2124,7 +2127,10 @@ class Isolation(support.MonitorSandbox):
             _ = self.git("-C", wt, "add", "f.txt")
             _ = self.git("-C", wt, "commit", "-q", "-m", "start")
             sha = self.rev(wt)
-            _ = m.put(r.plan / "lanes/p1-01-x-checkpoint.md", f"Final SHA: {sha}\n")
+            _ = m.put(
+                r.plan / "lanes/p1-01-x-checkpoint.md",
+                f"Worktree: {wt}\nFinal SHA: {sha}\n",
+            )
             _ = m.put(
                 r.plan / "plans/p1-00-index.md",
                 "# Phase 1 plans\n\n| Plan | Wave | Depends on |\n|---|---|---|\n"
@@ -2198,7 +2204,8 @@ class Isolation(support.MonitorSandbox):
             # each git refresh then checks the worktree being committed to
             sha = self.rev(wt)
             _ = self.write(
-                r.plan / "lanes/p1-01-x-checkpoint.md", f"Final SHA: {sha}\n"
+                r.plan / "lanes/p1-01-x-checkpoint.md",
+                f"Worktree: {wt}\nFinal SHA: {sha}\n",
             )
             if n in MID_PAIRS:
                 # a refresh runs `git status` only when the worktree's HEAD is the
@@ -2219,7 +2226,10 @@ class Isolation(support.MonitorSandbox):
         _ = self.git("-C", wt, "add", "f.txt")
         _ = self.git("-C", wt, "commit", "-q", "-m", "f")
         sha = self.rev(wt)
-        _ = m.put(a.plan / "lanes/p1-05-x-checkpoint.md", f"Final SHA: {sha}\n")
+        _ = m.put(
+            a.plan / "lanes/p1-05-x-checkpoint.md",
+            f"Worktree: {wt}\nFinal SHA: {sha}\n",
+        )
         # unchanged in HEAD, so only a stat refresh would rewrite the index
         self.stat_dirty(wt / "f.txt")
         roots = [m.home, wt]
