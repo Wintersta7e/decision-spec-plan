@@ -70,6 +70,7 @@ from typing import Literal, NamedTuple
 
 import shell_cmd
 
+from . import common
 from .commands import (
     HTTP_TOOLS,
     PROXY_VARS,
@@ -81,7 +82,7 @@ from .commands import (
     read_line,
     text_commands,
 )
-from .common import as_dict, near_url
+from .common import as_dict
 
 # The subcommands of each forge CLI that change nothing on the host: each noun and the
 # verbs it reads with, `*` any verb, `` none. Any other subcommand, an alias or an
@@ -100,7 +101,7 @@ FORGE_READS: Mapping[str, Mapping[str, frozenset[str]]] = types.MappingProxyType
                 "repo": frozenset({"view", "clone"}),
                 "release": frozenset({"view", "list", "download"}),
                 "workflow": frozenset({"view", "list"}),
-                "auth": frozenset({"status"}),
+                "auth": frozenset({"status", "token"}),
                 "search": frozenset({"*", ""}),
                 "help": frozenset({"*", ""}),
                 "browse": frozenset(),
@@ -110,10 +111,11 @@ FORGE_READS: Mapping[str, Mapping[str, frozenset[str]]] = types.MappingProxyType
             {
                 "mr": frozenset({"view", "list", "diff", "checkout"}),
                 "issue": frozenset({"view", "list"}),
-                "ci": frozenset({"view", "list", "status", "trace"}),
+                "ci": frozenset({"view", "list", "status", "trace", "lint"}),
                 "release": frozenset({"view", "list", "download"}),
                 "repo": frozenset({"view", "clone"}),
-                "auth": frozenset({"status"}),
+                "auth": frozenset({"status", "token"}),
+                "config": frozenset({"get"}),
                 "help": frozenset({"*", ""}),
             }
         ),
@@ -335,13 +337,70 @@ def _api_call(rest: Sequence[str]) -> tuple[str | None, list[str]]:
     return method, fields
 
 
-def _gh_api(rest: Sequence[str], verb: Sequence[str]) -> bool:
+# The `api` options of gh and glab that take a value (the next word, without `=`),
+# and those that take none
+API_VALUE = frozenset(
+    [
+        "-X",
+        "--method",
+        "-H",
+        "--header",
+        "-f",
+        "--raw-field",
+        "-F",
+        "--field",
+        "--input",
+        "-q",
+        "--jq",
+        "-t",
+        "--template",
+        "-p",
+        "--preview",
+        "--cache",
+        "--hostname",
+        "-R",
+        "--repo",
+    ]
+)
+API_FLAGS = frozenset(
+    ["-i", "--include", "--paginate", "--silent", "--slurp", "--verbose"]
+)
+
+
+def _api_endpoint(rest: Sequence[str]) -> str | None:
+    """Return an `api` call's endpoint: its first word that is no option or its value.
+
+    None after an option off API_VALUE and API_FLAGS (an attached short form like
+    `-XPOST` included): it may take the next word as its value.
+    """
+    after = iter(rest[rest.index("api") + 1 :])
+    for w in after:
+        if not w.startswith("-"):
+            return w
+        name, eq, _ = w.partition("=")
+        if name in API_VALUE:
+            if not eq:
+                _ = next(after, None)
+        elif w not in API_FLAGS:
+            return None
+    return None
+
+
+def _gh_api(tool: str, rest: Sequence[str], verb: Sequence[str]) -> bool:
     """Return whether a `gh api` or `glab api` call writes.
 
     A method other than GET or HEAD writes (`-X FOO`), else a field (which makes it a
     POST), but a graphql query only when it is a mutation or read from a file. A
     computed method (`-X $M`) or query (`query="$Q"`) shows no write: the call runs.
+    gh's `markdown` and glab's `ci/lint` render or check the text sent, whatever the
+    method: a read, when the endpoint is read past every option (_api_endpoint).
     """
+    endpoint = _api_endpoint(rest) or ""
+    if (tool == "gh" and endpoint in ("markdown", "/markdown")) or (
+        tool == "glab"
+        and re.fullmatch(r"/?(?:projects/[^/\s$`?#]+/)?ci/lint", endpoint)
+    ):
+        return False
     method, fields = _api_call(rest)
     if method:
         return not re.search(r"[$`]", method) and method not in ("GET", "HEAD")
@@ -351,17 +410,17 @@ def _gh_api(rest: Sequence[str], verb: Sequence[str]) -> bool:
 
 
 def _positional(rest: Sequence[str]) -> list[str]:
-    """Return the words that are no option or `-R`'s value: the noun and verb first.
+    """Return the words that are no option or its value: the noun and verb first.
 
-    (`gh -R o/r pr merge`, `gh pr -R o/r close`); a later word is a value (`--label
-    delete`).
+    (`gh -R o/r pr merge`, `gh pr -R o/r close`, `gh api --hostname h graphql`); a
+    later word is a value (`--label delete`).
     """
     verb: list[str] = []
     skip = False
     for w in rest:
         if not (skip or w.startswith("-")):
             verb.append(w)
-        skip = w in ("-R", "--repo")
+        skip = w in ("-R", "--repo", "--hostname")
     return verb
 
 
@@ -427,7 +486,7 @@ def _forge_writes(tool: str, rest: Sequence[str], *, loose: bool = False) -> boo
     if not verb:
         return False
     if verb[0] == "api":
-        return _gh_api(rest, verb)
+        return _gh_api(tool, rest, verb)
     reads = FORGE_READS[tool].get(verb[0])
     if reads is None:
         return True
@@ -448,19 +507,24 @@ def _forge_writes(tool: str, rest: Sequence[str], *, loose: bool = False) -> boo
 
 
 def _loopback(url: tuple[str, bool]) -> bool:
-    """Return whether a URL word names a loopback host: localhost, 127.0.0.0/8, ::1.
+    """Return whether a URL word names this machine (common.near_url): no far host.
 
-    url is the word's text and whether it is static: a computed word may name any
-    host. `:8080/x` is httpie's localhost.
+    Loopback (localhost, 127.0.0.0/8, ::1, httpie's `:8080/x`), a `file:` URL with no
+    far host, `-`, and under WSL its default-route gateway (common.wsl_gateway); a
+    bare host word curl reads as a host (`path`) is not. url is the word's text and
+    whether it is static: a computed word names the host of its literal head
+    (`http://127.0.0.1:1/$x`: a scheme, a host, a port, then `/`), any host without one.
     """
     text, static = url
     if not static:
-        return False
-    kind = near_url(text)
-    # a `file:` URL with a named loopback host stays local; an empty host is held
-    return kind == "loopback" or (
-        kind == "file" and near_url(f"http{text[4:]}") == "loopback"
-    )
+        head = re.match(
+            r"[A-Za-z][\w+.-]*://(\[[0-9A-Fa-f:.]*\]|[\w.-]+)(?::\d+)?/", text
+        )
+        return head is not None and _loopback((head[0], True))
+    kind = common.near_url(text)
+    if kind is None:  # only a host no other rule makes near asks for the gateway
+        kind = common.near_url(text, gateway=common.wsl_gateway())
+    return kind not in (None, "path")
 
 
 @functools.cache

@@ -9,6 +9,7 @@ import argparse
 import contextlib
 import contextvars
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -164,12 +165,13 @@ NearKind = Literal["loopback", "WSL host", "file", "no host", "path"]
 
 
 def near_url(text: str, *, gateway: str | None = None) -> NearKind | None:
-    """Return which near place a static URL or host word names, or None.
+    r"""Return which near place a static URL or host word names, or None.
 
     `loopback`: localhost, httpie's `:<port>/…`, or a loopback IP that is not
     IPv4-mapped (3.11 and 3.12 disagree on `::ffff:127.0.0.1`; it is held on both).
     `WSL host`: the host is gateway, compared as text. `file`: a `file:` URL whose host
-    is empty, localhost or loopback. `no host`: `-`. `path`: no scheme and no `:`
+    is empty, localhost or loopback and whose path names no network share (no `\`,
+    no `//` or `/\` opening it). `no host`: `-`. `path`: no scheme and no `:`
     before the first `/`, which git reads as a local path. Any other host is None.
     """
     import ipaddress  # noqa: PLC0415 — only the reader that meets a URL pays for it
@@ -194,7 +196,11 @@ def near_url(text: str, *, gateway: str | None = None) -> NearKind | None:
     scheme = re.match(r"([A-Za-z][\w+.-]*)://", text)
     kind: NearKind | None = None
     if scheme and scheme[1].lower() == "file":
-        kind = "file" if not host or loopback else None
+        # a path opening `//` or `/\`, or any `\`, a Windows program reads as a share
+        after = text[len(scheme[0]) :]
+        path = after[after.find("/") :] if "/" in after else ""
+        share = "\\" in text or path.startswith(("//", "/\\"))
+        kind = "file" if (not host or loopback) and not share else None
     elif loopback or (not host and text.startswith(":")):
         kind = "loopback"
     elif gateway is not None and host == gateway:
@@ -202,6 +208,101 @@ def near_url(text: str, *, gateway: str | None = None) -> NearKind | None:
     elif text and "://" not in text and ":" not in text.split("/", 1)[0]:
         kind = "path"
     return kind
+
+
+def wsl_gateway(
+    environ: Mapping[str, str] = os.environ,
+    proc: str = "/proc",
+    wslinfo: str = "wslinfo",
+) -> str | None:
+    """Return the WSL default-route gateway, the Windows host as WSL sees it, or None.
+
+    WSL when environ names a distro (WSL_DISTRO_NAME) or the kernel's version names
+    microsoft; then the one gateway of proc's route table rows with an all-zero
+    destination and mask that are up and through a gateway, while `wslinfo
+    --networking-mode` prints `nat` (mirrored networking's gateway is the LAN's
+    router). None outside WSL, with no such row, rows that disagree, a file that cannot
+    be read, or a wslinfo that is missing, fails or prints anything else. With every
+    default the answer is read once a process (_host_gateway).
+    """
+    if environ is os.environ and proc == "/proc" and wslinfo == "wslinfo":
+        return _host_gateway()
+    return _gateway_read(environ, proc, wslinfo)
+
+
+@functools.cache
+def _host_gateway() -> str | None:
+    """Return this process's own WSL gateway (wsl_gateway), read the first time only."""
+    return _gateway_read(os.environ, "/proc", "wslinfo")
+
+
+def _gateway_read(environ: Mapping[str, str], proc: str, wslinfo: str) -> str | None:
+    """Return the WSL gateway environ, the files under proc and wslinfo name."""
+    gateway = _route_gateway(environ, proc)
+    if gateway is None:
+        return None
+    try:
+        mode = subprocess.run(
+            [wslinfo, "--networking-mode"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return gateway if mode.returncode == 0 and mode.stdout.strip() == "nat" else None
+
+
+def _route_gateway(environ: Mapping[str, str], proc: str) -> str | None:
+    """Return the one default-route gateway under WSL from proc's files."""
+    import ipaddress  # noqa: PLC0415 — only the reader that meets a URL pays for it
+
+    root = pathlib.Path(proc)
+    found: set[str] = set()
+    try:
+        if not environ.get("WSL_DISTRO_NAME") and "microsoft" not in (
+            (root / "version").read_text(encoding="utf-8").lower()
+        ):
+            return None
+        rows = (root / "net" / "route").read_text(encoding="utf-8").splitlines()[1:]
+        for row in rows:
+            cols = [c.strip() for c in row.split("\t")]
+            if (
+                len(cols) > 7  # noqa: PLR2004 — the Mask column
+                and cols[1] == cols[7] == "00000000"
+                and int(cols[3], 16) & 0x3 == 0x3  # noqa: PLR2004 — up, gateway
+            ):
+                raw = int.from_bytes(bytes.fromhex(cols[2]), "little")
+                found.add(str(ipaddress.IPv4Address(raw)))
+    except (OSError, ValueError):
+        return None
+    return found.pop() if len(found) == 1 else None
+
+
+# The one static lookup of the WSL gateway the reader fills: `ip route` narrowed to
+# its default row, its third field taken (gateway_word; `default` named once)
+GATEWAY_FORM = re.compile(
+    r"ip (?:-4 )?route(?: (?:show|list))?(?: default)?"
+    r"(?: \| grep(?: -m ?1)? default \| | \| )"
+    r"(?:awk '\{ ?print \$3 ?\}'|cut -d' ' -f ?3)(?: \| head -(?:n ?)?1)?"
+)
+
+
+def gateway_word(part: str) -> str | None:
+    """Return the WSL gateway a command substitution part looks up, or None.
+
+    part is one `$(…)` or backquoted substitution's text; its inner text, blanks
+    collapsed, must be GATEWAY_FORM naming `default` once, and the machine WSL
+    (wsl_gateway). Nothing is run.
+    """
+    m = re.fullmatch(r"\$\((.*)\)|`(.*)`", part, re.DOTALL)
+    if not m:
+        return None
+    inner = " ".join((m[1] if m[1] is not None else m[2]).split())
+    if inner.count("default") != 1 or not GATEWAY_FORM.fullmatch(inner):
+        return None
+    return wsl_gateway()
 
 
 def _budget_list(value: object) -> list[Budget]:
