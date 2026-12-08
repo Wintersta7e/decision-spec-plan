@@ -15,5 +15,4 @@ gates      0 green · 0 red · 0 without exit= · 1 integration files
     lanes/p1-03-a-checkpoint.md                         0.1 KB    3d  'Final SHA: f3703bf9594a5c46b229c095a927328edfd0d103'
     p1-03-a                                          f3703bf9594a5c46b229c095a927328edfd0d103 merged as 5a166729c (wave1-integration.md)
     lanes/wave1-integration.md                          0.1 KB    3d  'Merged p1-03-a f3703bf9594a5c46b229c095a927328edfd0d103 → 5a'
-flags      1
-  base moved                         main 4 commits past cb98b60d3
+flags      0

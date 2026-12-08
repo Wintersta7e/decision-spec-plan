@@ -51,7 +51,7 @@ OBJECTS: dict[
         ],
         ["ancestor", "patch", "record"],
         [],
-        ["base-drift"],
+        [],
     ),
     "3-open": (
         [(f"p1-0{n}-a", "open", "running", "none") for n in (1, 2, 3)],

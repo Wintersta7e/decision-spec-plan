@@ -11,7 +11,7 @@ import os
 import pathlib
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import TypedDict
 
 import scope_check
@@ -22,6 +22,7 @@ from .common import (
     StrPath,
     ago,
     as_dict,
+    budgets,
     default_branch,
     git,
     load_json,
@@ -496,8 +497,82 @@ def _base_rows(text: str) -> list[tuple[str, str, str]]:
     return [(m[1], m[2], m[3]) for m in BASE.finditer(text)]
 
 
-def _base_moved(repo: StrPath, ref: str, sha: str, head: str) -> list[str]:
-    """Return how far the recorded base and its upstream moved past its SHA."""
+NO_SHARED_FILE = "base moved, no shared file"
+
+
+@dataclasses.dataclass(frozen=True)
+class RouteOwn:
+    """What the route moved the base by itself, and the files it works on.
+
+    shas: the main SHAs its integrator records name. planned: whether a path is one
+    its plans' File structure sections name, None when they name none yet.
+    """
+
+    shas: tuple[str, ...] = ()
+    planned: Callable[[str], bool] | None = None
+
+
+def route_own(planning_dir: StrPath, phase: str) -> RouteOwn:
+    """Return the main SHAs the route's integration records name, and its plans' files.
+
+    Every plan of the phase but its index.
+    """
+    base = pathlib.Path(planning_dir)
+    records = _merge_records(base / "lanes")
+    plans = {
+        p.name: p.read_text(errors="replace")
+        for p in sorted((base / "plans").glob(f"p{phase}-*.md"))
+        if not re.match(r"p\d+-00-", p.name)
+    }
+    return RouteOwn(
+        shas=tuple(sorted({main for _, main, _ in records.values()})),
+        planned=scope_check.planned_matcher(plans),
+    )
+
+
+def _changed(repo: StrPath, *revs: str) -> set[str] | None:
+    """Return the files the commits revs select changed, None when git fails."""
+    # --no-renames: a rename's old path is changed too. -z: a path is never quoted.
+    rc, out = git(
+        repo,
+        "log",
+        "--format=",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "--ignore-missing",
+        *revs,
+        "--",
+    )
+    return None if rc else {p for c in out.split("\0") if (p := c.strip("\n"))}
+
+
+def _unshared(repo: StrPath, tip: str, sha: str, own: RouteOwn) -> int | None:
+    """Return how many files the commits sha..tip the route did not merge changed.
+
+    Only when none of them is a route file: one its plans name or its own merges
+    changed. None when one is, or when the plans name no file yet: then every move
+    counts.
+    """
+    if own.planned is None:
+        return None
+    moved = _changed(repo, tip, f"^{sha}", *(f"^{s}" for s in own.shas))
+    route = _changed(repo, *own.shas, f"^{sha}") if own.shas else set[str]()
+    if moved is None or route is None:
+        return None
+    if any(p in route or own.planned(p) for p in moved):
+        return None
+    return len(moved)
+
+
+def _base_moved(
+    repo: StrPath, ref: str, sha: str, head: str, own: RouteOwn
+) -> list[str]:
+    """Return how far the recorded base and its upstream moved past its SHA.
+
+    Commits the route merged itself (own) do not count; a tip moved by them alone
+    gives no line, one whose other commits share no route file a NO_SHARED_FILE line.
+    """
     # templates.md records the local main branch, which a fetch never moves: its
     # upstream does
     rc, up = git(
@@ -511,21 +586,43 @@ def _base_moved(repo: StrPath, ref: str, sha: str, head: str) -> list[str]:
     if rc == 0 and up != head:
         tips.append(("base moved upstream", f"{ref}@{{upstream}}", up))
     out: list[str] = []
+    # --ignore-missing below would drop an unknown recorded SHA's exclusion and
+    # count the tip's whole history: its count is unknown
+    known = git(repo, "cat-file", "-e", f"{sha}^{{commit}}")[0] == 0
     for label, name, tip in tips:
-        if not tip.startswith(sha):
-            rc, n = git(repo, "rev-list", "--count", f"{sha}..{tip}")
+        if not known:
+            out.append(f"{label:<34} {name} ? commits past {sha[:9]}")
+        elif not tip.startswith(sha):
+            # one call whatever the records: a record naming a SHA the repository
+            # lacks is skipped
+            rc, n = git(
+                repo,
+                "rev-list",
+                "--count",
+                "--ignore-missing",
+                tip,
+                f"^{sha}",
+                *(f"^{s}" for s in own.shas),
+                "--",
+            )
+            if rc == 0 and n == "0":
+                continue
+            if rc == 0 and (m := _unshared(repo, tip, sha, own)) is not None:
+                out.append(f"{NO_SHARED_FILE:<34} {name} {n} commits, {m} files")
+                continue
             out.append(
                 f"{label:<34} {name} {n if rc == 0 else '?'} commits past {sha[:9]}"
             )
     return out
 
 
-def base_drift(repo: StrPath, text: str) -> list[str]:
+def base_drift(repo: StrPath, text: str, own: RouteOwn | None = None) -> list[str]:
     """Return what moved under the round since its decision index recorded it (F91).
 
     The base and the unmerged refs it assumes, as of the last fetch: a round planned on
-    them is planned on a past.
+    them is planned on a past. The route's own merges (own) never move the base.
     """
+    own = own or RouteOwn()
     rows = _base_rows(text)
     base_ref = next((ref for kind, ref, _ in rows if kind == "Base"), None)
     out: list[str] = []
@@ -537,7 +634,7 @@ def base_drift(repo: StrPath, text: str) -> list[str]:
             )
             continue
         if kind == "Base":
-            out += _base_moved(repo, ref, sha, head)
+            out += _base_moved(repo, ref, sha, head, own)
             continue
         landed = base_ref and (
             git(repo, "merge-base", "--is-ancestor", head, base_ref)[0] == 0
@@ -555,20 +652,23 @@ def base_drift(repo: StrPath, text: str) -> list[str]:
     return out
 
 
-def moved_under(repo: StrPath, text: str) -> list[str]:
+def moved_under(repo: StrPath, text: str, own: RouteOwn | None = None) -> list[str]:
     """Return what moved under the round that the route did not move itself (F91).
 
     As of the last fetch: commits the base's upstream has that the local base lacks —
     the route's own merges move only the local one — a base with no upstream past its
-    SHA, an assumed ref moved, merged or gone.
+    SHA but for the commits the route's integration records (own) name, an assumed ref
+    moved, merged or gone. A move that shares no file with the route (NO_SHARED_FILE)
+    is left out: the report shows it, nothing holds on it.
     """
-    drift = base_drift(repo, text)
+    own = own or RouteOwn()
+    drift = base_drift(repo, text, own)
     base = next((ref for kind, ref, _ in _base_rows(text) if kind == "Base"), None)
     rc, n = git(repo, "rev-list", "--count", f"{base}..{base}@{{upstream}}")
     if not base or rc:
-        return drift
+        return [ln for ln in drift if not ln.startswith(NO_SHARED_FILE)]
     out = [ln for ln in drift if not ln.startswith("base moved")]
-    if int(n):
+    if int(n) and _unshared(repo, f"{base}@{{upstream}}", base, own) is None:
         out.append(
             f"{'base behind upstream':<34} {base} lacks {n} commits of its upstream"
         )
@@ -582,7 +682,11 @@ def round_moved(planning_dir: StrPath, route: RouteArgs) -> list[str]:
     )
     if not route.repo or not index.exists():
         return []
-    return moved_under(route.repo, index.read_text(errors="replace"))
+    return moved_under(
+        route.repo,
+        index.read_text(errors="replace"),
+        route_own(planning_dir, route.phase),
+    )
 
 
 def _main_branch(a: RouteArgs, repo: str) -> tuple[str, str | None, str | None]:
@@ -910,6 +1014,45 @@ def superseded(repo: str, lanes: pathlib.Path, logs: list[GateLogFact]) -> list[
     return sorted(out)
 
 
+def _drift(a: RouteArgs, route: pathlib.Path | None, repo: str, text: str) -> list[str]:
+    """Return base_drift, the base moves the user's answered choice covers as one line.
+
+    The choice is the phase's newest `--base` record with an `answered` stamp; the
+    transcript is never read. Pin and merge cover any move, catch-up the moves it was
+    recorded with, as the base hold reads them. Moves sharing no route file and
+    assumed refs stay.
+    """
+    own = route_own(a.planning_dir, a.phase)
+    drift = base_drift(repo, text, own)
+    moves = [
+        ln
+        for ln in drift
+        if ln.startswith("base moved") and not ln.startswith(NO_SHARED_FILE)
+    ]
+    if not moves:
+        return drift
+    marker = load_json(route) if route else {}
+    choice = next(
+        (
+            b
+            for b in reversed(budgets(a.planning_dir, marker, a.phase))
+            if b.get("base") and b.get("answered")
+        ),
+        None,
+    )
+    how = choice.get("base") if choice else None
+    if not choice or how not in ("pin", "merge", "catch-up"):
+        return drift
+    if how == "catch-up" and not set(moved_under(repo, text, own)) <= set(
+        choice.get("moved") or []
+    ):
+        return drift
+    at = drift.index(moves[0])
+    line = f"{'base moved, answered':<34} {len(moves)} moves covered by --base {how}"
+    rest = [ln for ln in drift if ln not in moves]
+    return [*rest[:at], f"{line} ({choice['at']})", *rest[at:]]
+
+
 def _git_facts(
     a: RouteArgs,
     repo: str,
@@ -924,7 +1067,7 @@ def _git_facts(
     """
     as_of = time.time()
     main, tip, missing = _main_branch(a, repo)
-    drift = base_drift(repo, index_text) if index_text is not None else []
+    drift = _drift(a, route, repo, index_text) if index_text is not None else []
     cache = _cache(route, main, tip)
     found = {c["id"]: s for c in state["checkpoints"] if (s := c["sha"])}
     records = {
