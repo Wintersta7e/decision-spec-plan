@@ -707,6 +707,58 @@ class UsageReport(support.Route):
             out,
         )
 
+    def test_fit_under_one_task(self) -> None:
+        """AC-P14-4-17: a fit of zero tasks reads "under one task", never "about 0"."""
+        out = self.groups_of(
+            "u1",
+            {
+                "exec-p1-07-g1": [
+                    urec(-700, "Your tasks: 1, 2."),
+                    grec(-690, "u1a", 190000, tool("u1", "Edit", args={})),
+                    grec(-680, "u1b", 230000),
+                    grec(-660, "u1c", 200000, ckpt("u1d", "Next task: 2")),
+                ],
+            },
+        )
+        self.ok(
+            "usage_report --groups: a fit under one task",
+            "+40k context per task: under one task fits under 200k" in out
+            and "about 0 tasks" not in out,
+            out,
+        )
+
+    def test_doc_groups_stay_out_of_the_fit(self) -> None:
+        """AC-P14-4-21: a group of [doc] tasks is listed, marked, and not measured."""
+        out = self.groups_of(
+            "dg",
+            {
+                "exec-p1-08-g1": [
+                    urec(-700, "Your tasks: 1, 2."),
+                    grec(-690, "dga", 40000, tool("dg1", "Edit", args={})),
+                    grec(-680, "dgb", 80000, ckpt("dgc", "Next task: 3")),
+                ],
+                "exec-p1-08-g2": [
+                    urec(
+                        -600,
+                        "Your tasks: 3, 4, 5, 6, 7. Each is a [doc] task: prose only.",
+                    ),
+                    grec(-590, "dgd", 40000, tool("dg2", "Edit", args={})),
+                    grec(-580, "dge", 60000, ckpt("dgf", "Next task: none")),
+                ],
+            },
+        )
+        self.ok(
+            "usage_report --groups: the code group alone sizes the fit",
+            "+20k context per task: about 8 tasks fit under 200k" in out,
+            out,
+        )
+        self.ok(
+            "usage_report --groups: a doc group's line ends doc, a code group's not",
+            support.grep(out, "^group  exec-p1-08-g2 .* doc$")
+            and not support.grep(out, "^group  exec-p1-08-g1 .* doc$"),
+            out,
+        )
+
 
 class HookSessions(support.Sandbox):
     """Which transcripts are a route's leads, and which the running session's own.

@@ -7,8 +7,10 @@ a task left: from the checkpoint's `Next task:` line, or the plan's first task b
 any checkpoint. A green lane is ready for its integrator only at `Next task: none`. At
 rung S with no plan index, the one plan file is the index. Each
 call names the phase's group brief, which carries the standing rules; a brief with an
-unfilled `ADAPT` slot prints no call. The lead sends each call as printed and writes
-only its rulings; every other lane gets a line saying why it takes none (F48, F102).
+unfilled `ADAPT` slot prints no call. It names the plan lines the group reads: the
+plan's group digest when it has one, else its header, then its gate table and tasks.
+The lead sends each call as printed and writes only its rulings; every other lane gets
+a line saying why it takes none (F48, F102).
 """
 
 import json
@@ -28,6 +30,7 @@ AGENT_TYPE = "decision-spec-plan:dsp-deep"
 OUT_MIN = 30  # an unfinished agent unwritten this long counts as gone, not out
 ADAPT = "\u2039ADAPT"  # the brief templates' slot, `<ADAPT` in angle quotes
 TASK = re.compile(r"^#{2,3} Task (\d+)\b", re.MULTILINE)
+DOC = re.compile(r"^#{2,3} Task (\d+)\b.*\[doc\]\s*$", re.MULTILINE)
 HEADING = re.compile(r"^(#{1,6})\s")
 
 
@@ -73,13 +76,16 @@ def _tasks(plan: pathlib.Path) -> list[int]:
 
 
 def _ranges(text: str, tasks: list[int]) -> str:
-    """Return the plan lines a group reads: its header, gate table and named tasks.
+    """Return the plan lines a group reads: its digest or header, gate table and tasks.
 
-    The header runs to the line before the first task heading, and the gate table is
-    named only after it; a task runs to the line before the next heading of its level
-    or higher, or the file's end. A line inside a ``` fence is never a heading.
+    A plan with a `## Group digest` before its first task is named by the digest
+    (plan_lint.digest_lines), its gate table whenever the digest does not hold it.
+    Without one, the header runs to the line before the first task heading, and the
+    gate table is named only after it. A task runs to the line before the next heading
+    of its level or higher, or the file's end. A line inside a ``` fence is never a
+    heading.
     """
-    from plan_lint import gate_lines
+    from plan_lint import digest_lines, gate_lines
 
     lines = text.splitlines()
     headings: list[tuple[int, int, int | None]] = []  # (line, level, task number)
@@ -91,9 +97,16 @@ def _ranges(text: str, tasks: list[int]) -> str:
             task = TASK.match(line)
             headings.append((n, len(h[1]), int(task[1]) if task else None))
     first = next((n for n, _, t in headings if t is not None), len(lines) + 1)
-    parts = [f"1-{first - 1} (header)"] if first > 1 else []
-    if (gate := gate_lines(text)) and gate[0] >= first:
-        parts.append(f"{gate[0]}-{gate[1]} (gate table)")
+    gate = gate_lines(text)
+    if digest := digest_lines(text):
+        parts = [f"{digest[0]}-{digest[1]} (group digest)"]
+        held = gate and digest[0] <= gate[0] and gate[1] <= digest[1]
+        if gate and not held:
+            parts.append(f"{gate[0]}-{gate[1]} (gate table)")
+    else:
+        parts = [f"1-{first - 1} (header)"] if first > 1 else []
+        if gate and gate[0] >= first:
+            parts.append(f"{gate[0]}-{gate[1]} (gate table)")
     for k, (n, level, task) in enumerate(headings):
         if task in tasks:
             after = (m for m, lv, _ in headings[k + 1 :] if lv <= level)
@@ -164,8 +177,12 @@ def _why_not(
     }.get(state)
 
 
-def _prompt(fields: dict[str, str], tasks: list[int], *, last: bool) -> str:
-    """Return the group's dispatch prompt."""
+def _prompt(
+    fields: dict[str, str], tasks: list[int], *, last: bool, doc: bool = False
+) -> str:
+    """Return the group's dispatch prompt; a doc group's says its tasks are prose."""
+    from usage_report import DOC_TASKS
+
     f = fields
     lines = [
         f"You are task group {f['name']} of lane {f['plan']}, phase {f['phase']}.",
@@ -178,6 +195,7 @@ def _prompt(fields: dict[str, str], tasks: list[int], *, last: bool) -> str:
             "points to it."
         ),
         f"Your tasks: {', '.join(map(str, tasks))}."
+        + (f" {DOC_TASKS}" if doc else "")
         + (
             " They include the plan's last: run its final gate task as the brief says."
             if last
@@ -213,22 +231,30 @@ def _no_task(paths: list[pathlib.Path], plan: str) -> str | None:
 
 
 def _size(
-    a: RouteArgs, plan: str, leads: tuple[list[pathlib.Path], pathlib.Path | None]
+    a: RouteArgs,
+    plan: str,
+    leads: tuple[list[pathlib.Path], pathlib.Path | None],
+    docs: int = 0,
 ) -> tuple[int, str, str]:
     """Return the group's task count, why, and the line a one-task floor adds.
 
-    The measured fit sizes it, `--group-size` caps it, five at most; after a group that
-    finished no task, one.
+    The measured fit sizes it, `--group-size` caps it, five at most; a run of `docs`
+    [doc] tasks from the start is one group under the cap, whatever the fit; after a
+    group that finished no task, one.
     """
     from .budget import measured_fit
 
     paths, marker = leads
     cap = a.group_size or 5
-    fit = checked(measured_fit, marker, plan) if marker else None
-    size = max(1, min(cap, fit["tasks"] if fit else 5, 5))
-    why = f"fit {fit['tasks']}: {fit['source']}" if fit else "no measured fit"
-    if a.group_size and a.group_size < (fit["tasks"] if fit else 5):
-        why += f", at most {cap} (--group-size)"
+    if docs:
+        size = min(cap, docs)
+        why = f"doc tasks: {size}"
+    else:
+        fit = checked(measured_fit, marker, plan) if marker else None
+        size = max(1, min(cap, fit["tasks"] if fit else 5, 5))
+        why = f"fit {fit['tasks']}: {fit['source']}" if fit else "no measured fit"
+        if a.group_size and a.group_size < (fit["tasks"] if fit else 5):
+            why += f", at most {cap} (--group-size)"
     floor = ""
     if empty := checked(_no_task, paths, plan):
         size = 1
@@ -239,6 +265,14 @@ def _size(
     return size, why, floor
 
 
+def _eta_line(paths: list[pathlib.Path], name: str, planning_dir: str) -> str:
+    """Return the group's ETA as an indented line, "" when it has none to print."""
+    from .holds import eta
+
+    text = eta(paths, name, planning_dir)
+    return f"  {text}\n" if text.strip() else ""
+
+
 def _call(
     a: RouteArgs,
     state: "State",
@@ -247,7 +281,6 @@ def _call(
     leads: tuple[list[pathlib.Path], pathlib.Path | None],
 ) -> str:
     """Return the lane's Agent call and ETA, or the line saying why it has none."""
-    from .holds import eta
     from .report import foreign_worktree, lane_dir
 
     base = pathlib.Path(a.planning_dir).resolve()
@@ -271,7 +304,11 @@ def _call(
     if start is None or start not in tasks:
         return f"{plan}: no task left — its final gate's log decides the lane"
     i = tasks.index(start)
-    size, why, floor = _size(a, plan, leads)
+    text = (base / rel).read_text(errors="replace")
+    doc = {int(m[1]) for m in DOC.finditer(text)}
+    # the run of consecutive [doc] tasks from the start, 0 when it is untagged
+    docs = next((k for k, t in enumerate(tasks[i:]) if t not in doc), len(tasks) - i)
+    size, why, floor = _size(a, plan, leads, docs)
     group = tasks[i : i + size]
     done = [
         int(m[1]) for n in agents if (m := re.fullmatch(rf"{EXEC}{plan}-g(\d+)", n))
@@ -286,7 +323,7 @@ def _call(
         "phase": a.phase,
         "brief": str(base / f"GROUP-BRIEF-p{a.phase}.md"),
         "plan_path": str(base / rel),
-        "ranges": _ranges((base / rel).read_text(errors="replace"), group),
+        "ranges": _ranges(text, group),
         "worktree": worktree,
         "checkpoint": str(checkpoint),
         "has_checkpoint": "1" if checkpoint.exists() else "",
@@ -299,7 +336,7 @@ def _call(
         "run_in_background": True,
         "effort": "high",
         "description": f"{plan} {span}",
-        "prompt": _prompt(fields, group, last=tasks[-1] in group),
+        "prompt": _prompt(fields, group, last=tasks[-1] in group, doc=bool(docs)),
     }
     g = state["git"]
     main = (g["main_sha"] if g else None) or "<main-sha>"
@@ -312,7 +349,7 @@ def _call(
     paths = session_transcripts(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
     return (
         f"{plan}: {name}, {span} of {len(tasks)} ({why})\n{floor}{first}"
-        f"  {eta(paths, name, a.planning_dir)}\n"
+        f"{_eta_line(paths, name, a.planning_dir)}"
         f"  {json.dumps(call, ensure_ascii=False)}"
     )
 

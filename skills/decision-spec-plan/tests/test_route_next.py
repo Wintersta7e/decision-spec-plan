@@ -652,6 +652,92 @@ class NextSize(_Next):
         finally:
             _ = self.write(fixture, plan(9))
 
+    def test_group_digest_ranges(self) -> None:
+        """AC-P14-4-18: a plan's group digest replaces its header in the read lines."""
+        from dsp_route import next_groups
+
+        fixture = self.P / "plans/p1-01-x.md"
+        _ = self.write(fixture, DIGEST)
+        try:
+            prompt = self.prompt(self.next_().out)
+        finally:
+            _ = self.write(fixture, plan(9))
+        self.ok(
+            "the digest, the gate table after it, the tasks; no header",
+            f"Plan: {fixture.resolve()} — read lines 3-33 (group digest), 35-37 (gate "
+            "table), 39-42 (Task 1), 43-45 (Task 2); the rest"
+            in prompt
+            and "(header)" not in prompt,
+            prompt,
+        )
+        ranges = next_groups._ranges  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        inside = DIGEST.replace("\n## Gates\n", "\n### Gates\n")
+        got = ranges(inside, [1])
+        self.ok(
+            "a gate table inside the digest: no range of its own",
+            got == "read lines 3-38 (group digest), 39-42 (Task 1)",
+            got,
+        )
+
+    def test_doc_tasks_share_a_group(self) -> None:
+        """AC-P14-4-20: a run of [doc] tasks is one group, whatever the fit."""
+        import usage_report
+
+        fixture = self.P / "plans/p1-01-x.md"
+        checkpoint = self.P / "lanes/p1-01-checkpoint.md"
+        _ = self.write(
+            fixture,
+            "# Plan\n\n"
+            + "".join(
+                f"## Task {n} — {'prose [doc]' if 3 <= n <= 8 else 'code'}\n\nWork.\n\n"  # noqa: PLR2004
+                for n in range(1, 10)
+            ),
+        )
+        _ = self.group("exec-p1-01-g1", "1", (100_000, 190_000), "2")
+        try:
+            _ = self.write(checkpoint, "# checkpoint\nNext task: 3\n")
+            r = self.next_()
+            prompt = self.prompt(r.out)
+            self.ok(
+                "fit 1, a [doc] start: the run of five, the sentence after the list",
+                self.first_line(r.out)
+                == "p1-01: exec-p1-01-g2, tasks 3-7 of 9 (doc tasks: 5)"
+                and "Your tasks: 3, 4, 5, 6, 7. Each is a [doc] task: prose only."
+                in prompt
+                and usage_report.dispatch_tasks(prompt) == [3, 4, 5, 6, 7],
+                r.out,
+            )
+            r = self.next_("--group-size", "2")
+            self.ok(
+                "--group-size caps the run",
+                self.tasks_of(r.out) == "3, 4" and "(doc tasks: 2)" in r.out,
+                r.out,
+            )
+            _ = self.write(checkpoint, "# checkpoint\nNext task: 1\n")
+            r = self.next_()
+            self.ok(
+                "an untagged start: the fit sizes it, no sentence",
+                self.tasks_of(r.out) == "1"
+                and "(fit 1: " in self.first_line(r.out)
+                and "[doc]" not in self.prompt(r.out),
+                r.out,
+            )
+        finally:
+            _ = self.write(fixture, plan(9))
+            self.rm(checkpoint)
+
+    def test_no_eta_line(self) -> None:
+        """A blank ETA prints no line; an ETA prints indented on its own line."""
+        from dsp_route import holds, next_groups
+
+        eta_line = next_groups._eta_line  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(holds, "eta", return_value=""):
+            blank = eta_line([], "exec-p1-01-g1", str(self.P))
+        with mock.patch.object(holds, "eta", return_value="ETA x"):
+            line = eta_line([], "exec-p1-01-g1", str(self.P))
+        self.ok("a blank ETA: no line", blank == "", blank)
+        self.ok("an ETA: its line", line == "  ETA x\n", line)
+
 
 RANGES = """# Plan
 
@@ -691,6 +777,14 @@ IN_HEADER = """# Plan
 
 Work.
 """
+# a title, a 30-line digest, a gate table in the header after it, then two tasks
+DIGEST = (
+    "# Plan\n\n## Group digest\n"
+    + "".join(f"- rule {k}\n" for k in range(1, 30))
+    + "\n## Gates\n| Gate | Command | Minutes | Runs |\n|---|---|---|---|\n"
+    "| full | `make check` | 18 | group |\n\n"
+    "## Task 1 — one\n\nWork.\n\n## Task 2 — two\n\nWork.\n"
+)
 
 
 if __name__ == "__main__":
