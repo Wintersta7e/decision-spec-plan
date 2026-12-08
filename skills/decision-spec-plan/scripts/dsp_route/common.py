@@ -474,12 +474,16 @@ def time_left(args: Sequence[str]) -> float | None:
 
 
 def run_git(
-    repo: StrPath, *args: str, stdin: str | None = None
+    repo: StrPath,
+    *args: str,
+    stdin: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Return git run in repo, fed stdin, its stdout and stderr captured.
 
-    Under `git_deadline`, a call raises `GitDeadlineError` without spawning git once
-    the deadline has passed, and stops a git that outlives it.
+    env, when given, replaces the hook's own environment as the child's. Under
+    `git_deadline`, a call raises `GitDeadlineError` without spawning git once the
+    deadline has passed, and stops a git that outlives it.
     """
     timeout = time_left(args)
     # shutil loads bz2, lzma and zlib, and the no-route hook never spawns git
@@ -489,7 +493,7 @@ def run_git(
         return subprocess.run(
             [which("git") or "git", "-C", str(repo), *args],
             input=stdin,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            env={**(os.environ if env is None else env), "GIT_OPTIONAL_LOCKS": "0"},
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -504,6 +508,28 @@ def git(repo: StrPath, *args: str, stdin: str | None = None) -> tuple[int, str]:
     """Run git in repo, fed stdin; its exit code and its stripped stdout (run_git)."""
     r = run_git(repo, *args, stdin=stdin)
     return r.returncode, r.stdout.strip()
+
+
+def push_urls(repo: StrPath, remote: str, env: Mapping[str, str]) -> list[str] | None:
+    """Return the URLs git pushes to for remote in repo, as git itself resolves them.
+
+    A configured remote's push URLs, rewrites applied (`git remote get-url --push
+    --all`). A word that is no remote but a URL or path (a `/` or `:` in it) is itself,
+    unless a `url.<base>.insteadOf` or `pushInsteadOf` base is a prefix of it: git
+    would rewrite it, and this never applies a rewrite by hand. None otherwise. A git
+    call past its deadline raises (GitDeadlineError): unreadable is not absent.
+    """
+    r = run_git(repo, "remote", "get-url", "--push", "--all", remote, env=env)
+    if r.returncode == 0:
+        return [u for u in r.stdout.splitlines() if u]
+    if not re.search(r"[/:]", remote):
+        return None
+    rx = r"^url\..*\.(insteadof|pushinsteadof)$"
+    r = run_git(repo, "config", "-z", "--get-regexp", rx, env=env)
+    if r.returncode not in (0, 1):  # 1: no such key
+        return None
+    bases = [e.partition("\n")[2] for e in r.stdout.split("\0") if e]
+    return None if any(remote.startswith(b) for b in bases) else [remote]
 
 
 def parser(description: str | None = None) -> argparse.ArgumentParser:

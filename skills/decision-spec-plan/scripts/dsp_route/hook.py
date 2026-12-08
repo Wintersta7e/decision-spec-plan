@@ -93,13 +93,16 @@ OUTWARD_ACTS = {
 }
 
 
-def _outward(event: Mapping[str, object], kind: str, act: str) -> int:
+def _outward(event: Mapping[str, object], kind: str, act: str, reason: str = "") -> int:
     """Refuse an agent's outward action; ask the user about the lead's (F81).
 
     The text names the action's class: one text for all four once told an HTTP POST
-    that it acted on the hosted repository.
+    that it acted on the hosted repository. An HTTP write to a local URL names its
+    reason, what may take it to another host, in place of "not loopback".
     """
     does = f"`{act}` {OUTWARD_ACTS[kind]}"
+    if kind == "O4" and reason:
+        does = f"`{act}` sends an HTTP write that {reason} may send to another host"
     if event.get("agent_id"):
         return deny(
             f"{does}, and a route agent never runs one: name it in your return and "
@@ -177,7 +180,7 @@ def _outward_hold(event: Mapping[str, object], entry: RegistryEntry) -> int | No
     held = checked(outward, event, entry)
     if held is None or held.state != "outward":
         return None
-    return _outward(event, held.kind, held.part)
+    return _outward(event, held.kind, held.part, held.reason)
 
 
 def _review(event: Mapping[str, object], entry: RegistryEntry) -> int | None:
