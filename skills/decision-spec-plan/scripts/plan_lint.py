@@ -17,6 +17,9 @@ Checks what makes a plan executable, so a truncated or malformed one fails:
     group reads its run's log). A gate over --group-minutes (default 30) never runs in a
     group: one local three-database gate cost 12.12M and 553 agent-minutes and never
     completed
+  - a `## Group digest` of at most 40 lines or, without one, a header (the lines
+    before the first task heading) of at most 40: every task group reads it first.
+    Blank lines at the end are not counted
 
 Index files (`00-*.md`, `p<N>-00-*.md`) are skipped: an index is not a plan.
 
@@ -35,6 +38,7 @@ import sys
 DEFAULT_REQUIRED = ["**Goal:**", "**Spec:**", "**Depends on:**"]
 RUNS = ("group", "lead", "ci")
 GROUP_MINUTES = 30
+DIGEST_MAX = 40
 
 # (gate, minutes or None, runs) of one gate table row
 Gate = tuple[str, float | None, str]
@@ -69,6 +73,29 @@ def gate_lines(text: str) -> tuple[int, int] | None:
                 end += 1
             return i + 1, end + 1
     return None
+
+
+def digest_lines(text: str) -> tuple[int, int] | None:
+    """Return the `## Group digest` section's first and last line (1-based), or None.
+
+    The heading (level 2 or 3, case as written) counts only before the first task
+    heading and outside a ``` fence; the section runs to the line before the next
+    heading of its level or higher, or before the first task heading.
+    """
+    start = level = 0
+    fence = False
+    lines = text.splitlines()
+    for n, line in enumerate(lines, 1):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+            continue
+        if fence or not (h := re.match(r"(#{1,6})\s", line)):
+            continue
+        if re.match(r"#{2,3} Task \d", line) or (start and len(h[1]) <= level):
+            return (start, n - 1) if start else None
+        if re.fullmatch(r"#{2,3} Group digest\s*", line):
+            start, level = n, len(h[1])
+    return (start, len(lines)) if start else None
 
 
 def gates(text: str) -> list[Gate] | None:
@@ -135,7 +162,34 @@ def lint(
         problems.append(f"{tasks} tasks but only {produces} Produces lines")
     problems.extend(f"missing {field}" for field in required if field not in text)
     problems += gate_problems(text, group_minutes)
+    problems += size_problems(text)
     return tasks, produces, consumes, steps, problems
+
+
+def _counted(lines: list[str]) -> int:
+    """Return the number of lines once the blank ones at their end are dropped."""
+    while lines and not lines[-1].strip():
+        lines = lines[:-1]
+    return len(lines)
+
+
+def size_problems(text: str) -> list[str]:
+    """Return the problem of a group digest over DIGEST_MAX lines, or of a header.
+
+    The digest's body runs from the line after its heading; without a digest, the
+    header (the lines before the first task heading) is held to the same bound. Blank
+    lines at the end of either are not counted.
+    """
+    lines = text.splitlines()
+    found = digest_lines(text)
+    if found is not None:
+        n = _counted(lines[found[0] : found[1]])
+        return (
+            [f"group digest: {n} lines, at most {DIGEST_MAX}"] if n > DIGEST_MAX else []
+        )
+    task = re.search(r"^#{2,3} Task \d", text, re.MULTILINE)
+    n = _counted(text[: task.start()].splitlines()) if task else 0
+    return [f"header: {n} lines and no ## Group digest"] if n > DIGEST_MAX else []
 
 
 def main() -> int:

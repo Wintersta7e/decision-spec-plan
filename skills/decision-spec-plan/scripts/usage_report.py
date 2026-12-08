@@ -39,11 +39,12 @@ requests ran at anything but `high` alone, and names them.
 context at its first edit, its peak, the plan tasks it finished (its dispatch's `Your
 tasks:` list against its last checkpoint's `Next task:`), the context each task added
 and its compactions; any other `exec-` agent shows `tasks=-` and stays out of the
-medians. Then the medians, how many tasks fit between the median first edit and the
-context stop — the size `--next` gives the lane's next groups — and how many groups
-finished no task; and each group's cache rewrites: turns that wrote the whole prompt
-again after a gap past the cache's 5 minutes. A line `cache` sums those rewrites over
-every agent.
+medians. A group whose dispatch says its tasks are prose (`[doc]` tasks) ends its line
+with `doc` and stays out of the fit. Then the medians, how many tasks fit between the
+median first edit and the context stop — the size `--next` gives the lane's next
+groups — and how many groups finished no task; and each group's cache rewrites: turns
+that wrote the whole prompt again after a gap past the cache's 5 minutes. A line
+`cache` sums those rewrites over every agent.
 Exit 0 on a report, 2 when no transcript is found or `--repo` is in no repository.
 """
 
@@ -77,6 +78,8 @@ EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 TASK_GROUP = re.compile(r"exec-p\d+-\d+[a-z]?-g\d+")
 # the task list next_groups' dispatch prompt names
 YOUR_TASKS = re.compile(r"\bYour tasks: (\d+(?:, \d+)*)\.")
+# the sentence next_groups' dispatch prompt adds after the task list of a doc group
+DOC_TASKS = "Each is a [doc] task: prose only."
 
 
 class Row(TypedDict):
@@ -107,13 +110,15 @@ class Agent(Row):
 class GroupStats(TypedDict):
     """An exec- agent's context at its first edit and peak, tasks and compactions.
 
-    tasks is None for an agent that is no task group or whose dispatch names no tasks.
+    tasks is None for an agent that is no task group or whose dispatch names no tasks;
+    doc is true for a task group whose dispatch says its tasks are prose (DOC_TASKS).
     """
 
     first_edit: int | None
     peak: int
     tasks: int | None
     compacted: int
+    doc: bool
 
 
 class TaskFit(TypedDict):
@@ -253,11 +258,10 @@ def group_stats(
         target = str(arg.get("file_path") or "")
         if target.endswith("-checkpoint.md") and (m := NEXT.search(str(text or ""))):
             next_task = m[1]
-    listed = (
-        dispatch_tasks(transcript.dispatch_text(path))
-        if TASK_GROUP.fullmatch(agent["name"])
-        else None
+    dispatch = (
+        transcript.dispatch_text(path) if TASK_GROUP.fullmatch(agent["name"]) else None
     )
+    listed = None if dispatch is None else dispatch_tasks(dispatch)
     compacted = 0
     for record in transcript.read_records(path):
         stamp = str(record.get("timestamp") or "")
@@ -269,19 +273,21 @@ def group_stats(
         "peak": max(agent["contexts"]),
         "tasks": None if listed is None else finished(listed, next_task),
         "compacted": compacted,
+        "doc": dispatch is not None and DOC_TASKS in dispatch,
     }
 
 
 def task_fit(groups: Sequence[GroupStats]) -> TaskFit | None:
     """Return the tasks that fit a group, over the groups that finished one or more.
 
-    None when no group did.
+    None when no group did. A doc group stays out: its prose tasks would understate
+    a code task's context.
     """
     firsts: list[int] = []
     growths: list[float] = []
     for g in groups:
         first, tasks = g["first_edit"], g["tasks"]
-        if tasks and first is not None:
+        if tasks and first is not None and not g["doc"]:
             firsts.append(first)
             growths.append((g["peak"] - first) / tasks)
     if not firsts:
@@ -406,6 +412,7 @@ def group_lines(
             f"first-edit={kilo(first)}  peak={kilo(peak)}  {done}  "
             f"per-task={kilo(growth)}  compacted={stats['compacted']}  "
             f"{span:4.0f} min  {row['units'] / 1e6:5.1f}M  rewrites={row['rewrites']}"
+            + (" doc" if stats["doc"] else "")
         )
     if not counted:
         return lines
@@ -417,10 +424,15 @@ def group_lines(
     fit = task_fit(counted)
     if fit is not None:
         n = fit["fit"]
+        # 0: the first task alone runs past the stop, which "about 0" hid
+        fits = (
+            "under one task fits"
+            if n == 0
+            else f"about {n} {'task fits' if n == 1 else 'tasks fit'}"
+        )
         summary += (
             f"; first edit at {kilo(fit['first']).strip()}, "
-            f"+{kilo(fit['growth']).strip()} context per task: about {n} "
-            f"{'task fits' if n == 1 else 'tasks fit'} under {stop}"
+            f"+{kilo(fit['growth']).strip()} context per task: {fits} under {stop}"
         )
     none = sum(1 for g in counted if g["tasks"] == 0)
     past = sum(1 for g in counted if g["peak"] >= CONTEXT_STOP)

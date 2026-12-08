@@ -11,6 +11,8 @@ from unittest import mock
 import support
 from support import grep
 
+NO_PLANS = 2  # plan_lint.py's exit code when no plan matched
+
 
 class PlanLint(support.Sandbox):
     """plan_lint.py on plans written into the sandbox."""
@@ -103,6 +105,74 @@ class PlanLint(support.Sandbox):
         )
         with mock.patch.object(plan_lint, "gate_lines", return_value=None):
             self.ok("gates() reads through gate_lines", plan_lint.gates(text) is None)
+
+    def test_digest_lines(self) -> None:
+        """AC-P14-4-18: a group digest's lines, before the first task, out of fences."""
+        import plan_lint  # the scripts are imported lazily (TID253)
+
+        digest = "## Group digest\n- one rule\n- two\n"
+        tasks = "## Task 1\n\nWork.\n"
+        cases = {
+            "a digest then a gate table": (
+                f"# Plan\n\n{digest}\n## Gates\n| a |\n\n{tasks}",
+                (3, 6),
+            ),
+            "a digest up to the first task": (f"# Plan\n\n{digest}\n{tasks}", (3, 6)),
+            "a level-3 digest": (f"# Plan\n\n#{digest}### Notes\n{tasks}", (3, 5)),
+            "no digest": (f"# Plan\n\n{tasks}", None),
+            "in a fence": (f"# Plan\n\n```\n{digest}```\n\n{tasks}", None),
+            "after the first task": (f"# Plan\n\n{tasks}\n{digest}", None),
+            "another case": (f"# Plan\n\n## group digest\n- x\n\n{tasks}", None),
+        }
+        for what, (text, want) in cases.items():
+            got = plan_lint.digest_lines(text)
+            self.ok(f"digest_lines: {what}", got == want, got)
+
+    def test_digest_and_header_bounds(self) -> None:
+        """AC-P14-4-19: a digest over 40 lines, or a header over 40 without one."""
+        plans = self.T / "bounds"
+        fields = "**Goal:** a\n**Spec:** b\n**Depends on:** none\n"
+        task = (
+            "## Task 1 — a\n- Produces: a\n- Consumes: none\n"
+            "- [ ] Step 1: write the test\n## Gates\n"
+            "| Gate | Command | Minutes | Runs |\n|---|---|---|---|\n"
+            "| unit | `make test` | 3 | group |\n"
+        )
+
+        def digest(n: int) -> str:
+            # the blank lines at its end are not counted
+            return "## Group digest\n" + "- a rule\n" * n + "\n\n"
+
+        def header(n: int) -> str:
+            return fields + "Context.\n" * (n - 3) + "\n\n"
+
+        _ = self.write(plans / "p1-01-long-digest.md", fields + digest(41) + task)
+        _ = self.write(plans / "p1-02-digest.md", fields + digest(40) + task)
+        _ = self.write(plans / "p1-03-long-header.md", header(41) + task)
+        _ = self.write(plans / "p1-04-header.md", header(40) + task)
+        r = self.py("plan_lint.py", plans)
+        self.ok(
+            "plan_lint: a digest over 40 lines, a header over 40 without one",
+            r.code == 1
+            and grep(
+                r.out, "p1-01-long-digest.md .*group digest: 41 lines, at most 40$"
+            )
+            and grep(r.out, "p1-02-digest.md .* ok$")
+            and grep(
+                r.out, "p1-03-long-header.md .*header: 41 lines and no ## Group digest$"
+            )
+            and grep(r.out, "p1-04-header.md .* ok$")
+            and grep(r.out, "4 plans, 2 with problems"),
+            f"exit {r.code}: {r.out}",
+        )
+        empty = self.T / "empty"
+        empty.mkdir()
+        r = self.py("plan_lint.py", empty)
+        self.ok(
+            "plan_lint: no plan matched exits 2",
+            r.code == NO_PLANS and grep(r.out, "no plans matched"),
+            f"exit {r.code}: {r.out}",
+        )
 
 
 if __name__ == "__main__":
