@@ -1327,7 +1327,7 @@ def _excerpt(found: str, command: str, origin: str = "") -> str:
     )
 
 
-def _bash(event: Mapping[str, object]) -> tuple[str, str | None]:
+def bash_call(event: Mapping[str, object]) -> tuple[str, str | None]:
     """Return a Bash call's command and its directory."""
     command = str((as_dict(event.get("tool_input")) or {}).get("command") or "")
     cwd = event.get("cwd")
@@ -1344,7 +1344,7 @@ def outward(event: Mapping[str, object], entry: Mapping[str, object]) -> Held | 
     """Return the state an active route's Bash command is held in (line_state)."""
     if event.get("tool_name") != "Bash" or not _active(entry):
         return None
-    return line_state(*_bash(event))
+    return line_state(*bash_call(event))
 
 
 def review_post(
@@ -1363,7 +1363,7 @@ def review_post(
         return name, False
     if name != "Bash":
         return None
-    cmds = _commands(*_bash(event))
+    cmds = _commands(*bash_call(event))
     for shaped in (True, False):
         if found := next(
             (" ".join(c.argv) for c in cmds if review_post_cmd(c, shaped=shaped)), None

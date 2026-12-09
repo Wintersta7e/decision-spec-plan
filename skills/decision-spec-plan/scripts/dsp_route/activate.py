@@ -11,7 +11,10 @@ import shlex
 import sys
 import time
 from collections.abc import Mapping
-from typing import cast
+from typing import TYPE_CHECKING, NamedTuple, cast
+
+if TYPE_CHECKING:
+    from . import grants
 
 from . import common
 from .common import (
@@ -41,11 +44,14 @@ from .common import (
     write_atomic,
 )
 from .transcript import (
+    Source,
     answer_form_line,
+    epoch,
+    names_figure,
     now,
     session_transcripts,
     shape_line,
-    user_words,
+    user_sources,
 )
 
 RUNNER = re.compile(r"\b(?:windows|macos)-(?:latest|\d[\w.-]*)\b")
@@ -122,14 +128,15 @@ def _kept_fields(
     # only --sins off and --review off drop these (_sins, _review)
     keep = ("sins", "sins_prior", "review") if old.get("sins") == "on" else ("review",)
     marker.update({k: old[k] for k in keep if k in old})
-    # the user's rulings on checks last until --end (execution.md)
-    if isinstance(kept := old.get("gate_rulings"), list):
-        marker["gate_rulings"] = list(cast("list[object]", kept))
-    elif "gate_rulings" in old:
-        print(
-            "gate rulings could not be read and were dropped: record each again from "
-            "the user's words"
-        )
+    # the user's rulings on checks and their grants last until --end (execution.md)
+    for field, name in (("gate_rulings", "gate rulings"), ("grants", "grants")):
+        if isinstance(kept := old.get(field), list):
+            marker[field] = list(cast("list[object]", kept))
+        elif field in old:
+            print(
+                f"{name} could not be read and were dropped: record each again from "
+                "the user's words"
+            )
 
 
 QUOTE_MISSING = (
@@ -144,8 +151,8 @@ def _whole(text: str) -> str:
     return " ".join(text.split()).rstrip(".!")
 
 
-def _said(quote: str, session: str) -> str | None:
-    """Return when the user said quote in the lead's current turn, else None.
+def _quoted(quote: str, session: str) -> list[Source]:
+    """Return the user's words in the lead's current turn that are exactly quote.
 
     The quote is the whole prompt they typed or the whole answer they selected, never
     part of one: "skip lint" cut from "don't skip lint", or a line of a question that
@@ -154,11 +161,17 @@ def _said(quote: str, session: str) -> str | None:
     counts.
     """
     want = _whole(quote)
-    for text, stamp in reversed(user_words(session)):
-        said = _whole(text)
-        if want and want == said and not said.endswith("?"):
-            return stamp
-    return None
+    return [
+        s
+        for s in user_sources(session)
+        if want and want == (said := _whole(s.text)) and not said.endswith("?")
+    ]
+
+
+def _said(quote: str, session: str) -> str | None:
+    """Return when the user last said quote in the lead's current turn (_quoted)."""
+    found = _quoted(quote, session)
+    return found[-1].at if found else None
 
 
 def _rule(a: RouteArgs, marker: dict[str, object], main: str, repo: StrPath) -> int:
@@ -289,8 +302,12 @@ def _push_target(repo: StrPath) -> str | None:
 def _off(flag: str, a: RouteArgs, *, out: bool) -> str | None:
     """Return how flag ends an asked review, or None, printing why it may not.
 
-    The review's push is out, or the user waived it in their own words (`--quote`).
+    The review's push is out, or the user waived it in their own words (`--quote`):
+    an answer counts only past grants.unanswered, as for a grant. Why: the host
+    submits a timed-out question's preselected option as an answer the user never gave.
     """
+    from . import grants
+
     if out:
         return "its push is out"
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
@@ -300,8 +317,19 @@ def _off(flag: str, a: RouteArgs, *, out: bool) -> str | None:
             "read; nothing was recorded."
         )
         return None
-    if a.quote and session and _said(a.quote, session):
+    found = _quoted(a.quote, session) if a.quote and session else []
+    noes = [
+        no
+        for s in found
+        if s.kind == "answer" and (no := grants.unanswered(s.result, s.answers))
+    ]
+    if found and len(noes) < len(found):
         return f'waived: "{a.quote}"'
+    if noes:
+        print(
+            f"{flag}: the answer is no word of the user's: {noes[0]}; nothing changed."
+        )
+        return None
     print(QUOTE_MISSING.format(flag=flag))
     return None
 
@@ -379,6 +407,378 @@ def _gate_ruling(
     except GitDeadlineError:
         print(f"{flag}: {timed_out()}; nothing was recorded.")
         return 2
+
+
+GRANT_ASK = (
+    " Ask the user one question that proposes this grant, then record it from their "
+    "answer."
+)
+# what the user pasted or quoted is no word of theirs
+PASTED = re.compile(r"<pasted_content\b.*?(?:</pasted_content>|\Z)", re.DOTALL)
+RULE_1 = "rule 1: the quote is not the user's record or whole sentences of it"
+
+
+def _own_text(text: str) -> str:
+    """Return text less what the user pasted or quoted: pasted spans, `>` lines."""
+    lines = PASTED.sub("", text).splitlines()
+    return "\n".join(s for s in lines if not s.lstrip().startswith(">"))
+
+
+def _logged_sources(path: pathlib.Path, since: float) -> list[Source]:
+    """Return the route's logged prompts since `since`, each one its session's record.
+
+    A row of the route's asks log counts only through a prompt of the same text in
+    the transcript of the session it names, said since then too. Why: the log is a
+    plain file an agent's Bash can append to; the transcript is the user's record.
+    """
+    try:
+        lines = common.asks_log(path).read_text().splitlines()
+    except OSError:
+        return []
+    typed: dict[str, list[Source]] = {}
+    found: list[Source] = []
+    for line in lines:
+        try:
+            row = as_dict(common.parse_json(line)) or {}
+        except ValueError:
+            continue
+        at, session, text = row.get("at"), row.get("session"), row.get("text")
+        if (
+            row.get("route") != str(path)
+            or not isinstance(at, (int, float))
+            or at < since
+            or not isinstance(session, str)
+            or not isinstance(text, str)
+        ):
+            continue
+        if session not in typed:
+            every = user_sources(session, whole=True)
+            typed[session] = [s for s in every if s.kind == "prompt"]
+        found += [
+            s
+            for s in typed[session]
+            if _whole(s.text) == _whole(text) and (epoch(s.at) or 0) >= since
+        ]
+    return found
+
+
+def _grant_sources(
+    path: pathlib.Path, m: Mapping[str, object], session: str, *, whole: bool = False
+) -> list[Source]:
+    """Return the user's words a grant may quote, in their order of trust.
+
+    The route's logged prompts (_logged_sources), then the current turn's prompts
+    (whole: every turn's), then its answers; none said before the run began
+    (`run_at`).
+    """
+    run_at = m.get("run_at")
+    since = float(run_at) if isinstance(run_at, (int, float)) else time.time()
+    turn = user_sources(session, whole=whole)
+    sources = [
+        *_logged_sources(path, since),
+        *(s for s in turn if s.kind == "prompt"),
+        *(s for s in turn if s.kind == "answer"),
+    ]
+    return [s for s in sources if (epoch(s.at) or 0) >= since]
+
+
+def _match(
+    scope: "grants.Scope", quote: str, sources: list[Source], where: "GrantPlace"
+) -> tuple[Source | None, str]:
+    """Return the first source quote grants scope from, or None and why none does.
+
+    The quote is a source or a run of its whole sentences (rule 1), then every rule
+    of grants.check_quote holds on that whole source; an answer counts only past
+    grants.unanswered, and a budget figure only when the quote names it.
+    """
+    from . import grants
+
+    why = ""
+    for s in sources:
+        error = grants.check_quote(
+            scope,
+            quote,
+            _own_text(s.text),
+            main=where.main,
+            default=where.default,
+            repos=where.repos,
+        )
+        if error and error.startswith("rule 1:"):
+            continue
+        if s.kind == "answer" and (no := grants.unanswered(s.result, s.answers)):
+            error = f"the answer is no word of the user's: {no}"
+        figure = scope.target or ""
+        if (
+            not error
+            and grants.FIGURE.fullmatch(figure)
+            and not names_figure(quote, float(figure[:-1]))
+        ):
+            error = f"rule 4: the quote does not name {figure}"
+        if not error:
+            return s, ""
+        why = why or error
+    return None, why or RULE_1
+
+
+class GrantPlace(NamedTuple):
+    """Where an outward grant reaches: its repos and remote, the protected branches."""
+
+    repos: list[str]
+    remote: str | None
+    main: str
+    default: str
+
+
+def _grant_place(scope: "grants.Scope", repo: StrPath, main: str) -> "GrantPlace | str":
+    """Return the repos and remote scope reaches, or why it names none.
+
+    The remote is the one named, else the repository's only one; repos are git's
+    own push URLs for it (common.push_urls), canonical. An http-write reaches its
+    target's host. Run under the hooks' git deadline.
+    """
+    from . import grants
+
+    if scope.kind == "budget":
+        return GrantPlace([], None, main, main)
+    default = default_branch(repo)
+    if "http-write" in scope.verbs:
+        host = grants.canonical(f"https://{(scope.target or '').removeprefix('@')}")
+        if host is None:
+            return "the target names no host"
+        return GrantPlace([host.partition("/")[0]], None, main, default)
+    remote = scope.remote
+    if remote is None:
+        code, out = common.git(repo, "remote")
+        names = out.split()
+        if code or len(names) != 1:
+            return f"rule 4: name the remote (the repository has {len(names)})"
+        remote = names[0]
+    urls = common.push_urls(repo, remote, os.environ) or []
+    repos = [grants.canonical(u) for u in urls]
+    if not urls or None in repos:
+        return f"rule 4: a push URL of {remote} names no repository a grant can cover"
+    return GrantPlace(sorted({r for r in repos if r}), remote, main, default)
+
+
+def _grant_entries(
+    scope: "grants.Scope", where: GrantPlace, quote: str, said: Source, session: str
+) -> list[dict[str, object]]:
+    """Return the marker entries a grant adds: one per verb, or the budget's one."""
+    from . import grants
+
+    told = {
+        "quote": quote,
+        "source": said.kind,
+        "said": said.at,
+        "session": session,
+        "at": now(),
+        "dropped": None,
+        "replaced_by": None,
+    }
+    target = scope.target or ""
+    if scope.kind == "budget":
+        standing = target == "standing"
+        ceiling = None if standing else float(target[:-1])
+        budget = {"ceiling": ceiling, "standing": standing, "basis": None}
+        return [{"kind": "budget", **budget, **told}]
+    entries: list[dict[str, object]] = []
+    for verb in scope.verbs:
+        ref = target[1:] if verb in grants.REF_VERBS else None
+        item = None if verb in grants.REF_VERBS else target or None
+        if verb == "api-write":
+            item = target[1:].lstrip("/")
+        elif verb == "http-write":
+            item = "/" + target[1:].partition("/")[2]
+        entries.append(
+            {
+                "kind": "outward",
+                "verb": verb,
+                "repos": where.repos,
+                "remote": where.remote,
+                "ref": ref,
+                "item": item,
+                "class": bool(grants.GLOB.search(ref or item or "")),
+                **told,
+            }
+        )
+    return entries
+
+
+def _identity_key(g: Mapping[str, object]) -> tuple[object, ...]:
+    """Return a grant's identity: a new grant with a live one's replaces it."""
+    if g.get("kind") == "budget":
+        return ("budget",)
+    repos = as_list(g.get("repos")) or []
+    return (
+        "outward",
+        g.get("verb"),
+        sorted(map(str, repos)),
+        g.get("ref"),
+        g.get("item"),
+    )
+
+
+def _add_grants(
+    marker: dict[str, object], entries: list[dict[str, object]]
+) -> list[tuple[str, list[str]]]:
+    """Append entries to marker's grants under new ids: (id, the ids it replaces).
+
+    An id is one past the highest the marker holds, so none is ever reused; a live
+    grant with a new one's identity (_identity_key) gets `replaced_by`.
+    """
+    every = as_list(marker.get("grants")) or []
+    old = [cast("dict[str, object]", g) for g in every if isinstance(g, dict)]
+    ids = [
+        int(i[1:])
+        for g in old
+        if isinstance(i := g.get("id"), str) and re.fullmatch(r"G\d+", i)
+    ]
+    n = max(ids, default=0)
+    added: list[tuple[str, list[str]]] = []
+    for e in entries:
+        n += 1
+        new: dict[str, object] = {"id": f"G{n}", **e}
+        replaced = [
+            g
+            for g in old
+            if g.get("dropped") is None
+            and g.get("replaced_by") is None
+            and _identity_key(g) == _identity_key(new)
+        ]
+        for g in replaced:
+            g["replaced_by"] = new["id"]
+        every.append(new)
+        old.append(new)
+        added.append((f"G{n}", [str(g.get("id")) for g in replaced]))
+    marker["grants"] = every
+    return added
+
+
+def _grant(a: RouteArgs, m: dict[str, object], repo: StrPath, session: str) -> int:
+    """Record in m the grant `--grant` names from the user's own words; 2 refused.
+
+    The quote must be one of the user's words this run (_grant_sources) and grant
+    exactly the scope (grants.check_quote); the scope's remote resolves to git's own
+    push URLs. Refused, nothing is written: the marker's change returns first.
+    """
+    from . import grants
+
+    kind, text = a.grant or ("", "")
+    flag = f"--grant {kind} {text}"
+    if not session:
+        print(
+            f"{flag}: CLAUDE_CODE_SESSION_ID is unset, so the user's words cannot be "
+            "read; nothing was recorded."
+        )
+        return 2
+    scope = grants.parse_scope(kind, text)
+    if isinstance(scope, str):
+        print(f"{flag}: {scope}; nothing was recorded.")
+        return 2
+    try:
+        with git_deadline(common.HOOK_GIT_SECONDS):
+            where = _grant_place(scope, repo, route_args(m).main or "main")
+            path = marker_path(repo, str(m["planning_dir"]))
+    except GitDeadlineError:
+        print(f"{flag}: {timed_out()}; nothing was recorded.")
+        return 2
+    if isinstance(where, str) or path is None:
+        print(f"{flag}: {where}; nothing was recorded.")
+        return 2
+    quote = a.quote or ""
+    said, why = _match(scope, quote, _grant_sources(path, m, session), where)
+    if said is None:
+        ask = GRANT_ASK if re.match(r"rule [2-5]:", why) else ""
+        print(f"{flag}: refused, {why}; nothing was recorded.{ask}")
+        return 2
+    added = _add_grants(m, _grant_entries(scope, where, quote, said, session))
+    target, on = scope.target or "", ", ".join(where.repos)
+    for (gid, replaced), verb in zip(added, scope.verbs, strict=True):
+        what = f"budget {target}" if kind == "budget" else f"{verb}{target} on {on}"
+        tail = f" (replaces {', '.join(replaced)})" if replaced else ""
+        print(f'grant recorded: {gid} {what} — "{quote}"{tail}')
+    return 0
+
+
+def _grant_drop(a: RouteArgs, m: dict[str, object]) -> int:
+    """Mark dropped the live grant `--grant-drop` names; 2 when none live has it."""
+    from . import grants
+
+    gid = a.grant_drop or ""
+    found = [g for g in grants.live(m) if g.get("id") == gid]
+    if not found:
+        print(f"--grant-drop {gid}: no live grant has that id")
+        return 2
+    for g in found:
+        g["dropped"] = now()
+    print(f"grant dropped: {gid}")
+    return 0
+
+
+def _grants(a: RouteArgs, marker: dict[str, object], repo: StrPath) -> int:
+    """Record the grant `--grant` names, or drop `--grant-drop`'s; 2 refused."""
+    if a.grant:
+        return _grant(a, marker, repo, os.environ.get("CLAUDE_CODE_SESSION_ID") or "")
+    return _grant_drop(a, marker) if a.grant_drop else 0
+
+
+def _scope_texts(g: Mapping[str, object]) -> list[str]:
+    """Return the `--grant outward` scopes an outward grant's fields could come from.
+
+    grants.scope_text, with the remote and without it: a scope that named none
+    resolved the repository's only remote, and rule 4 asks a named remote to be in the
+    quote.
+    """
+    from . import grants
+
+    bare, remote = grants.scope_text(g), g.get("remote")
+    if bare is None:
+        return []
+    return [bare, f"{remote}:{bare}"] if isinstance(remote, str) and remote else [bare]
+
+
+def grant_stands(
+    g: Mapping[str, object],
+    marker: Mapping[str, object],
+    path: pathlib.Path,
+    cwd: StrPath,
+) -> bool:
+    """Return whether an outward grant in the marker still stands on the user's words.
+
+    The marker is a plain file, so a grant in it may never have passed `--grant`. Its
+    checks run again here on the grant's own record: its session is one the registry
+    holds for this marker (a lead of the route); among `--grant`'s own sources
+    (_grant_sources, every turn of that session, none before `run_at`) the one said
+    at its `said` grants its quote the scope (_match); and that scope yields exactly
+    the grant's fields (_grant_entries). Any of these missing: it does not stand.
+    Not caught: a user record forged in the transcript file itself, and a dropped
+    grant written back by hand with its own quote.
+    """
+    from . import grants
+
+    a = route_args(marker)
+    repo = pathlib.Path(a.repo or a.planning_dir or cwd).resolve()
+    session, quote = str(g.get("session") or ""), str(g.get("quote") or "")
+    if session not in {sid for sid, e in routes() if e.get("marker") == str(path)}:
+        return False
+    sources = [
+        s
+        for s in _grant_sources(path, marker, session, whole=True)
+        if s.at == g.get("said")
+    ]
+    keys = ("kind", "verb", "repos", "remote", "ref", "item", "class")
+    for text in _scope_texts(g) if sources else ():
+        scope = grants.parse_scope("outward", text)
+        if isinstance(scope, str):
+            continue
+        where = _grant_place(scope, repo, a.main or "main")
+        if isinstance(where, str):
+            continue
+        said, _ = _match(scope, quote, sources, where)
+        built = _grant_entries(scope, where, quote, said, session) if said else []
+        if any(all(e.get(k) == g.get(k) for k in keys) for e in built):
+            return True
+    return False
 
 
 def _bound(value: object) -> dict[str, int]:
@@ -602,14 +1002,19 @@ def _identity(old: Mapping[str, object], marker: dict[str, object]) -> None:
     A marker without one (an older version's, or the legacy per-repository marker) is
     an upgrade: the new id carries `run_upgraded`, which every later activation keeps,
     because readers treat the route's run-less entries as this run while it is set.
+    `run_at`, when the run began, goes with it: words said before it grant nothing. A
+    kept run without one starts it now, which only narrows that window.
     """
-    run = old.get("run")
+    run, run_at = old.get("run"), old.get("run_at")
     if isinstance(run, str) and run:
         marker["run"] = run
+        known = isinstance(run_at, (int, float)) and not isinstance(run_at, bool)
+        marker["run_at"] = run_at if known else time.time()
         if old.get("run_upgraded") is True:
             marker["run_upgraded"] = True
         return
     marker["run"] = new_run()
+    marker["run_at"] = time.time()
     if old:
         marker["run_upgraded"] = True
 
@@ -649,6 +1054,8 @@ def activate(a: RouteArgs, main: str) -> int:
         if code := _gate_ruling(a, marker, args[4], repo):
             return code
         _identity(old, marker)
+        if code := _grants(a, marker, repo):
+            return code
         ledger = _ledger(a, old, planning)
         marker["ledger"] = ledger
         m.clear()

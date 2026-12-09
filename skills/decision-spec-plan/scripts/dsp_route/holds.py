@@ -63,6 +63,8 @@ MARKER_MODES = (
     "--end",
     "--gate-rule",
     "--gate-unrule",
+    "--grant",
+    "--grant-drop",
     "--gate-only",
     "--install-pre-push",
 )

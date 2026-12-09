@@ -44,6 +44,7 @@ AGENT_DENY = (
     "route, nor edits its marker — name what you need in your return (execution.md)."
 )
 AGENT_DENY_LEN = 160
+LEAD_EDIT = "edits a route marker: the lead never edits the route's marker by hand"
 # the lead session that records rulings: Claude Code's session ids are UUIDs
 SID = "0b9e2c1a-4f3d-4e8a-9c7b-1d2e3f4a5b6c"
 UNREADABLE = (
@@ -882,14 +883,16 @@ class GateRulings(support.Route):
             ("Write", str(loop_a), "a1", True),
             ("Write", str(self.T / "plain/notes.json"), "a1", False),
             ("Write", str(marker.parent / "dsp-route-notes.md"), "a1", False),
-            ("Write", str(marker), None, False),
+            # the lead's edit tools are refused too, with its own text
+            ("Write", str(marker), None, True),
         ):
             out = self.edit(tool, path, agent)
             who = "the lead" if agent is None else "an agent"
+            text = LEAD_EDIT if agent is None else re.escape(AGENT_DENY)
             self.ok(
                 f"{who}'s {tool} of {path.rpartition('/')[2]}: "
                 + ("denied with the text" if denied else "no decision"),
-                support.hook_matches("deny:" + re.escape(AGENT_DENY), out)
+                support.hook_matches("deny:" + text, out)
                 if denied
                 else "permissionDecision" not in out,
                 out,

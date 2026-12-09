@@ -25,6 +25,7 @@ from .common import (
     REGISTRY,
     RegistryEntry,
     as_dict,
+    asks_log,
     is_return,
     parse_json,
     route_args,
@@ -38,7 +39,7 @@ Row = dict[str, object]
 
 
 def _log(entry: RegistryEntry) -> pathlib.Path:
-    return REGISTRY / f"{pathlib.Path(entry['marker']).stem}.asks"
+    return asks_log(pathlib.Path(entry["marker"]))
 
 
 def _list(entry: RegistryEntry) -> pathlib.Path:
@@ -110,8 +111,35 @@ def record_ask(
         "is an ask, all of it — users came back with 'I asked you to fix all of the "
         "issues' (F105). Use exactly this number; never write a `Msg` line for "
         "anything but a user message the hook numbered — an AskUserQuestion answer is "
-        "a `U<n>` line." + _rulings_tell(entry)
+        "a `U<n>` line." + _rulings_tell(entry) + _grants_tell(entry, prompt)
     )
+
+
+def _grants_tell(entry: RegistryEntry, prompt: str) -> str:
+    """Return the tells a user message gets about grants, each after one space.
+
+    The grants in force, which the message may withdraw or change; and a nudge when
+    it seems to permit outward steps (grants.nudge), which decides nothing.
+    """
+    from . import grants
+
+    try:
+        marker = as_dict(parse_json(pathlib.Path(entry["marker"]).read_text())) or {}
+    except (OSError, ValueError, KeyError):
+        marker = {}
+    tell = ""
+    if ids := [str(g.get("id")) for g in grants.live(marker)]:
+        tell += (
+            f" Grants in force: {', '.join(ids)}; if this message withdraws or changes "
+            "one, run --grant-drop G<n> or a new --grant before acting."
+        )
+    if found := grants.nudge(prompt):
+        verbs, said = found
+        tell += (
+            f" It names {', '.join(verbs)}; if it grants them for the route, record "
+            f'--grant outward … --quote "{said}" now.'
+        )
+    return tell
 
 
 def _rulings_tell(entry: RegistryEntry) -> str:

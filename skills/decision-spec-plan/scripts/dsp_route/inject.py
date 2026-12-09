@@ -22,10 +22,12 @@ from .common import (
     as_dict,
     as_list,
     budgets,
+    route_args,
     update_marker,
     write_atomic,
 )
-from .transcript import skill_loaded
+from .spending import spend
+from .transcript import leads, skill_loaded
 
 # answers taking the recommended option: past 9 of the last 10, the asks stopped
 # informing anyone (F89)
@@ -102,6 +104,26 @@ def budget_line(
     if "groups" in b:
         line += f" · {b['groups']} exec- agents"
     return [f"{line} · since {b['at'][:16]}Z"]
+
+
+def grants_lines(
+    event: Mapping[str, object], path: pathlib.Path, marker: Mapping[str, object]
+) -> list[str]:
+    """Return the injected block's grants in force, if the marker holds grants.
+
+    The route's spend is read only under a live budget grant: it reads every lead's
+    transcript.
+    """
+    if "grants" not in marker:
+        return []
+    from . import grants
+
+    a, used = route_args(marker), None
+    found = budgets(a.planning_dir, marker, a.phase)
+    if found and any(g.get("kind") == "budget" for g in grants.live(marker)):
+        used = spend(leads(event, path), found[0]["at"], a.phase) / 1e6
+    run = str(marker.get("run") or "")
+    return grants.grants_line(marker, used, grants.uses(path, run))
 
 
 def unloaded(event: Mapping[str, object]) -> str | None:
