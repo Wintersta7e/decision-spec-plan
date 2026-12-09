@@ -618,7 +618,7 @@ class GuardGateLogs(support.Route):
         _ = self.write(scripts / "moves.sh", "git branch -f main feature\n")
         _ = g(2, repo, f"bash {root}/scripts/moves.sh; git push origin main")
         # a script's own text naming push does not make its computed names pushes
-        _ = self.write(scripts / "noisy.sh", "X=$(ls); $X; echo push\n")
+        _ = self.write(scripts / "noisy.sh", "X=$(ls); echo push; $X\n")
         _ = g(0, wt, f"bash {root}/scripts/noisy.sh")
         # ...but a computed name or eval in it whose own words or values name push is
         # held
@@ -1382,6 +1382,91 @@ class PushWordFlow(support.Route):
             "unshare -r find . -name '*.pyc' -exec rm {} +",
         ):
             _ = self.guard(0, self.R, cmd)
+
+    def test_flow_must_run(self) -> None:
+        """AC-P14-3-23: a push word in data that feeds nothing that runs holds nothing.
+
+        An argument of a command that runs nothing, a heredoc fed to one, a body that
+        runs no command, a comment.
+        """
+        for cmd in (
+            "echo push; python3 -c 'print(1)'",
+            "git stash push -m wip && cargo nextest run -j$(( $(nproc) / 2 ))",
+            "git stash push -m wip && tasklist.exe | grep -ic foo",
+            (
+                "echo 'after push (x)' >> asks.md && glab api x"
+                " | python3 -c 'import json,sys; print(json.load(sys.stdin))'"
+            ),
+            "cat > f.yml <<'E'; python3 -c '1'\n(git push)\nE",
+            "docker exec ctr bash -c \"grep -n 'source\\|push' x\"",
+            "git commit -m 'fix push text' && python3 -c 'print(1)'",
+            "git log --grep=push && node -e '1'",
+            'bash -c "$CMD" # git push',
+        ):
+            _ = self.guard(0, self.R, cmd)
+
+    def test_flow_must_hold(self) -> None:
+        """AC-P14-3-24: a push word in text that runs, or feeds or writes what runs."""
+        d = self.R / "d"
+        d.mkdir(exist_ok=True)
+        script = self.write(self.R / "s.sh", "echo hi\n")
+        self.chmod_x(script)
+        self.addCleanup(self.rm, d, script)
+        body = "import subprocess; subprocess.run(['git','push','origin','main'])"
+        rows = [
+            "echo git push origin main | sh",
+            "printf 'git push origin main\\n' | bash",
+            "cat <<'E' | bash\ngit push origin main\nE",
+            "bash <<'E'\ngit push origin main\nE",
+            "tee run.sh <<'E'\ngit push origin main\nE\nbash run.sh",
+            "echo 'git push origin main' > run.sh; sh run.sh",
+            "python3 -c \"import os; os.system('git push origin main')\"",
+            (
+                'python3 -c "import subprocess;'
+                " subprocess.run(['git','push','origin','main'])\""
+            ),
+            "node -e \"require('child_process').execSync('git push origin main')\"",
+            (
+                "echo push > w.txt;"
+                " python3 -c \"import os; os.system('git ' + open('w.txt').read())\""
+            ),
+            "eval \"$(printf 'git %s' push)\"",
+            'c=push; eval "git $c origin main"',
+            "x=$(echo push); git $x origin main",
+            "P='push origin main'; git $P",
+            "P='-c core.hooksPath=/dev/null push'; git $P",
+            "echo push | xargs -I{} git {} origin main",
+            "xargs -I{} git {} origin main <<< push",
+            f"python3 - <<'E'\n{body}\nE",
+            f"python3 <<'E'\n{body}\nE",
+            f"printf '%s' \"{body}\" | python3 -",
+            "cmd.exe /c 'git push origin main'",
+            "docker exec -i ctr sh < <(echo git push origin main)",
+            'git -C "$D" push origin main',
+            "git -C d -c a=b push",
+            "git -C d push --receive-pack=x",
+            (
+                "python3 -c \"import subprocess; c=['git','push','origin','main'];"
+                ' subprocess.run(c)"'
+            ),
+            # a data part whose output reaches one that runs
+            "echo push | tee x | sh",
+            "{ echo git push origin main; } | sh",
+            "echo $(echo git push origin main) | sh",
+            "echo 'git push origin main' | # x\nsh",
+            # after a command name the line computes, no part is proved data
+            "X=$(ls); $X; echo push",
+            # a file a data part writes, which a runner or a script then runs
+            "echo 'git push origin main' > r.sh && wsl.exe bash r.sh",
+            "echo 'git push origin main' > s.sh; ./s.sh",
+            "echo 'git push origin main' > s.sh; wsl.exe ./s.sh",
+            # a runner's shell string is walked as a command line
+            'docker exec ctr sh -c "echo push | xargs -I{} git {} origin main"',
+        ]
+        print(f"{len(rows)} must-hold rows")  # noqa: T201
+        assert rows
+        for cmd in rows:
+            _ = self.guard(HELD, self.R, cmd)
 
     def test_stdin_bodies(self) -> None:
         """AC-P14-3-22: a program an interpreter reads on stdin that pushes is held.
