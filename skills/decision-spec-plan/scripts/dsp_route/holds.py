@@ -34,6 +34,7 @@ from .common import (
     checked,
     deny,
     emit,
+    git,
     load_json,
     parse_json,
     route_args,
@@ -43,10 +44,11 @@ from .spending import phases, spend
 from .transcript import (
     answered_since,
     context,
-    ended_run,
     finished_spans,
     first_finished,
+    latest_effort,
     leads,
+    recipient_state,
     session_transcripts,
     subagent_transcripts,
     turn_results,
@@ -319,21 +321,62 @@ def gate_state_write(event: Mapping[str, object]) -> str | None:
     return None
 
 
+# Each SendMessage call's recipient state, read once for both checks of the call
+RECIPIENTS: dict[tuple[str, str], tuple[str, str, str]] = {}
+
+
+def _recipient(
+    event: Mapping[str, object], entry: RegistryEntry
+) -> tuple[str, tuple[str, str, str]] | None:
+    """Return the lead's message's recipient and its recipient_state, else None.
+
+    One transcript pass a call, whichever check reads it first.
+    """
+    to = str(_tool_input(event).get("to") or "")
+    if event.get("tool_name") != "SendMessage" or not to:
+        return None
+    call = str(event.get("tool_use_id") or "")
+    if (call, to) not in RECIPIENTS:
+        paths = leads(event, pathlib.Path(entry["marker"]))
+        RECIPIENTS[call, to] = recipient_state(paths, to, skip=call)
+    return to, RECIPIENTS[call, to]
+
+
 def dead_recipient(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
     """Return the refusal of the lead's message to an ended agent, else None (F64)."""
-    if event.get("tool_name") != "SendMessage":
+    found = _recipient(event, entry)
+    if found is None or found[1][0] != "ended":
         return None
-    to = str(_tool_input(event).get("to") or "")
-    ended = ended_run(leads(event, pathlib.Path(entry["marker"])), to) if to else None
-    if not ended:
-        return None
-    stamp, reason = ended
+    to, (_, stamp, reason) = found
     return (
         f"{to} stopped for good at {stamp} ({reason or 'its run failed'}): its idle "
         "notice says its run ended, and a message never reaches it — after a spend "
         "limit one lead messaged such an agent twice and reported it running for 20 "
         "min. Dispatch a fresh agent with its brief, told to continue from its file's "
         "end (SKILL.md, F64)."
+    )
+
+
+def returned_recipient(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
+    """Return the line on the lead's first message to a returned `exec-` agent.
+
+    Its latest idle notice since its dispatch is a return, with no message from the
+    lead after it: the state alone decides, never the message's text, so the line
+    comes once a return (F46). Else None.
+    """
+    if event.get("agent_id") or not isinstance(_tool_input(event).get("message"), str):
+        return None
+    found = _recipient(event, entry)
+    if found is None or not found[0].startswith(EXEC) or found[1][0] != "returned":
+        return None
+    to, (_, stamp, _) = found
+    return (
+        f"route_state.py (hook): {to} returned at {stamp}. A message to a returned "
+        "group only answers the question or blocker its return stopped on, asks for "
+        "the rest of a cut-off return, or resumes it after a limit; a next task, a fix "
+        "round or a ruling to apply after a done return goes to a fresh exec- agent "
+        "from its checkpoint (`--next` prints the call; execution.md, F46). This "
+        "message was already delivered."
     )
 
 
@@ -387,6 +430,69 @@ def s_harvester(event: Mapping[str, object], entry: RegistryEntry) -> bool:
     rung = load_json(pathlib.Path(entry["marker"])).get("rung")
     return rung == "S" and bool(
         re.search(r"\bharvest(?:ers?|ing|s)?\b", text, re.IGNORECASE)
+    )
+
+
+def effort_line(
+    event: Mapping[str, object], paths: Iterable[pathlib.Path]
+) -> str | None:
+    """Return the line naming an Agent call's effort when it is not high, else None.
+
+    Its own `effort`, else the lead's latest record's: a dispatch at another effort
+    than the route roles' is named, never held; an effort that cannot be read says
+    nothing.
+    """
+    if event.get("tool_name") != "Agent":
+        return None
+    effort = _tool_input(event).get("effort")
+    if not (isinstance(effort, str) and effort):
+        effort = next((e for p in paths if (e := latest_effort(p))), None)
+    if effort is None or effort == "high":
+        return None
+    return (
+        f"route_state.py (hook): this dispatch runs at effort {effort}; route roles "
+        "run at high (SKILL.md)"
+    )
+
+
+def _runs_setup(c: shell_cmd.Cmd) -> bool:
+    """Return whether a command runs `npm`, `make setup`, `./setup*` or gate.py."""
+    argv = c.argv
+    return bool(argv) and (
+        c.name == "npm"
+        or (c.name == "make" and argv[1:2] == ["setup"])
+        or argv[0].startswith("./setup")
+        or "gate.py" in (w.rpartition("/")[2] for w in argv[:2])
+    )
+
+
+def setup_line(event: Mapping[str, object], repo: str) -> str | None:
+    """Return the line on the lead's build or setup run in the route's main checkout.
+
+    A part the shell reader reads runs `npm`, `make setup`, `./setup*` or gate.py, with
+    the event's cwd in the main worktree of repo's repository (not a linked one): a
+    task's build belongs to its group, in its lane's worktree. Else None.
+    """
+    cwd = event.get("cwd")
+    if event.get("tool_name") != "Bash" or event.get("agent_id") or not cwd:
+        return None
+    command = str(_tool_input(event).get("command") or "")
+    if not any(
+        isinstance(c, shell_cmd.Cmd) and _runs_setup(c)
+        for _, c in shell_cmd.events(command)
+    ):
+        return None
+    where = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
+    rc, here = git(str(cwd), *where)
+    _, own = git(repo, *where)
+    common, _, gitdir = here.partition("\n")
+    if rc or not own or common != own.splitlines()[0]:
+        return None
+    if gitdir != common:
+        return None  # a linked worktree: a lane's
+    return (
+        "route_state.py (hook): execution belongs to an exec- group in a lane worktree "
+        "(execution.md)"
     )
 
 

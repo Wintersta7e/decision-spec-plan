@@ -120,6 +120,14 @@ def _outward(event: Mapping[str, object], kind: str, act: str, reason: str = "")
     )
 
 
+def _effort(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
+    """Return the line naming an Agent call's effort, read against the route's leads."""
+    from .holds import effort_line
+    from .transcript import leads  # noqa: PLC0415 — holds loads it on this path anyway
+
+    return effort_line(event, leads(event, pathlib.Path(entry["marker"])))
+
+
 def _lead_dispatch(
     event: Mapping[str, object], session: str, entry: RegistryEntry
 ) -> int:
@@ -129,6 +137,7 @@ def _lead_dispatch(
         dead_recipient,
         gate_dispatch,
         ledger_hold,
+        returned_recipient,
         s_harvester,
         stale_seat,
     )
@@ -138,6 +147,10 @@ def _lead_dispatch(
         stale_seat, event, entry
     ):
         return deny(held)
+    # A review-round cap check on a message to a recorded review agent goes here,
+    # after the recipient holds and before the returned-group line: its hold drops it.
+    if line := checked(returned_recipient, event, entry):
+        emit("PreToolUse", line)
     if checked(s_harvester, event, entry):
         return deny(
             "rung S has no harvester: read the diff, the ticket and the code yourself "
@@ -154,6 +167,9 @@ def _lead_dispatch(
         or (checked(asks_hold, session, entry) if agent_name.startswith(EXEC) else None)
     ):
         return deny(held)
+    # a dispatch below or above the route roles' effort is named, never held
+    if line := checked(_effort, event, entry):
+        emit("PreToolUse", line)
     # a hunt is held to the budget as a task group is; the ledger and asks are not its
     if agent_name.startswith(EXEC):
         return checked(gate_dispatch, event, entry) or 0
@@ -328,6 +344,16 @@ def _pre_tool_use(
             edit_hold, event, session, entry
         ):
             return deny(held)
+    if event.get("tool_name") == "Bash":
+        from .holds import setup_line
+
+        def setup() -> str | None:
+            """Return setup_line for the repository the marker's route names."""
+            route = route_args(load_json(pathlib.Path(entry["marker"])))
+            return setup_line(event, route.repo or route.planning_dir)
+
+        if line := checked(setup):
+            emit("PreToolUse", line)
     return _lead_dispatch(event, session, entry)
 
 
@@ -728,9 +754,9 @@ def _hook() -> int:
         and not event.get("agent_id")
         and not entry_path.exists()
     ):
-        from .inject import unloaded
+        from .inject import after_end, unloaded
 
-        if line := checked(unloaded, event):
+        if line := checked(unloaded, event) or checked(after_end, event):
             emit(name, line)
             return 0
     if session and not _switched_off(name, event) and entry_path.exists():
@@ -752,6 +778,12 @@ def _unregistered(name: str, event: Mapping[str, object]) -> int:
     refused (F97), and a call that turns the gate off or edits its state goes to the
     user (an agent's is refused).
     """
+    if name == "SessionStart" and not event.get("agent_id"):
+        from .inject import reattach
+
+        if line := checked(reattach, event):
+            emit(name, line)
+        return 0
     if name != "PreToolUse" or not common.gate_markers():
         return 0
     if (refused := _forged_log(event)) is not None:

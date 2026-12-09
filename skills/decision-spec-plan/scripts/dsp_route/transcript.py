@@ -243,6 +243,18 @@ def requests(
         }
 
 
+def latest_effort(path: pathlib.Path) -> str | None:
+    """Return the effort the latest assistant record naming one has, else None.
+
+    Read as requests reads it: the record's own `effort` field.
+    """
+    found: str | None = None
+    for record in read_records(path):
+        if record.get("type") == "assistant" and (e := _text(record.get("effort"))):
+            found = e
+    return found
+
+
 def tool_calls(
     path: StrPath, since: str | None, until: str | None = None
 ) -> Iterator[tuple[int, str | None, Record]]:
@@ -862,39 +874,64 @@ def _finished(
                 yield agent, first, last
 
 
-def ended_run(paths: Iterable[pathlib.Path], name: str) -> tuple[str, str] | None:
-    """Return (timestamp, reason) when agent `name`'s run ended, else None.
+def _idle_notice(record: Mapping[str, object], tag: str) -> Record | None:
+    """Return the idle notice a lead's record carries inside `tag`, else None."""
+    message = as_dict(record.get("message"))
+    content = message.get("content") if message is not None else None
+    if not (isinstance(content, str) and tag in content):
+        return None
+    body = content.partition(tag)[2].partition(">")[2]
+    try:
+        notice = as_dict(parse_json(body.partition("</teammate-message>")[0]))
+    except ValueError:
+        return None
+    return notice if notice and notice.get("type") == "idle_notification" else None
 
-    Ended: its last idle notice in these lead transcripts says so (`completedStatus:
-    failed`) and no agent of that name was dispatched after it. A notice with only
-    `idleReason: failed` is an agent stopped at a limit that a message resumes: all
-    seven such agents messaged did.
+
+def _notice_state(notice: Mapping[str, object]) -> str:
+    """Return what an idle notice says of its agent: `ended`, `limit` or `returned`."""
+    if notice.get("completedStatus") == "failed":
+        return "ended"
+    return "limit" if notice.get("idleReason") == "failed" else "returned"
+
+
+def recipient_state(
+    paths: Iterable[pathlib.Path], name: str, *, skip: str = ""
+) -> tuple[str, str, str]:
+    """Return (state, stamp, reason) of agent `name` since its last dispatch.
+
+    One pass over these lead transcripts serves both readers of a lead's message, the
+    ended-agent refusal and the returned-group line. By its latest idle notice after
+    its last dispatch: `ended` when the notice says its run ended (`completedStatus:
+    failed`), with its failure reason; `limit` when it has only `idleReason: failed`,
+    an agent stopped at a limit that a message resumes (all seven such agents messaged
+    did); `returned` for any other notice; `messaged` when, after a `returned` or
+    `limit` notice, the lead sent it a message (but the call `skip` names, the one
+    being checked); `running`, with no stamp, when no notice came since.
     """
     tag = f'<teammate-message teammate_id="{name}"'
-    ended: tuple[str, str] | None = None
-    dispatched = ""
+    last: tuple[str, str, str] | None = None
+    dispatched = messaged = ""
     for path in paths:
         for r in read_records(path):
+            at = _text(r.get("timestamp")) or ""
             for block in tool_uses(r):
-                if (as_dict(block.get("input")) or {}).get("name") == name:
-                    dispatched = max(dispatched, _text(r.get("timestamp")) or "")
-            message = as_dict(r.get("message"))
-            content = message.get("content") if message is not None else None
-            if not (isinstance(content, str) and tag in content):
+                given = as_dict(block.get("input")) or {}
+                if given.get("name") == name:
+                    dispatched = max(dispatched, at)
+                elif (block.get("name"), given.get("to")) == ("SendMessage", name):
+                    messaged = max(messaged, at if block.get("id") != skip else "")
+            notice = _idle_notice(r, tag)
+            stamp = str((notice or {}).get("timestamp") or at)
+            if notice is None or (last and stamp < last[1]):
                 continue
-            body = content.partition(tag)[2].partition(">")[2]
-            try:
-                notice = as_dict(parse_json(body.partition("</teammate-message>")[0]))
-            except ValueError:
-                continue
-            if notice is None or notice.get("type") != "idle_notification":
-                continue
-            stamp = str(notice.get("timestamp") or r.get("timestamp") or "")
-            if ended and stamp < ended[0]:
-                continue
-            ran_out = notice.get("completedStatus") == "failed"
-            ended = (stamp, str(notice.get("failureReason") or "")) if ran_out else None
-    return ended if ended and ended[0] > dispatched else None
+            reason = str(notice.get("failureReason") or "")
+            last = (_notice_state(notice), stamp, reason)
+    if last is None or last[1] <= dispatched:
+        return "running", "", ""
+    if last[0] != "ended" and messaged > last[1]:
+        return "messaged", last[1], last[2]
+    return last
 
 
 def notified(record: Mapping[str, object]) -> set[str]:
