@@ -468,6 +468,11 @@ class DecisionCheck(support.Route):
             out,
         )
         wra = p.read_text().rstrip("\n") if p.exists() else ""
+        # a review's verifier is one of its round's dispatches: it meets the budget
+        _ = self.hook("deny:phase 1 has no budget", self.dispatch("verify-WRA-1", wra))
+        budget = {"label": "w1", "estimate": 100, "phase": "1", "session": "s1"}
+        budget |= {"at": support.ts(-600), "answered": support.ts(-590)}
+        _ = self.write(plan / "route-budget.json", support.jline({"budgets": [budget]}))
         _ = self.hook("silent", self.dispatch("verify-WRA-1", wra))
         _ = self.hook(
             "deny:verifier's prompt is the file",
@@ -502,12 +507,14 @@ class DecisionCheck(support.Route):
         _ = self.py(CHECK, r2dir, "--verifier", "R1", "--sha", "abc123")
         r1 = (r2dir / "verify/R1.prompt.md").read_text().rstrip("\n")
         _ = self.hook("silent", self.dispatch("verify-R1", r1))
-        self.rm(rd, r2dir)
+        self.rm(rd, r2dir, plan / "route-budget.json", plan / "review-rounds.json")
         self.rm(
             pidx,
             plan / "decisions/phase1/00-seams.md",
             plan / "decisions/phase1/verify",
         )
+        # the verifier's round turned the review hold on, as a dispatch's
+        self.edit_marker(lambda m: m.pop("review", None))
 
     def finding_shapes(self) -> None:
         """A finding opens with its id, in a numbered list or a heading too.

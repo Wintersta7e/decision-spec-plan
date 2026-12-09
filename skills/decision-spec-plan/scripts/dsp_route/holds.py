@@ -388,12 +388,19 @@ SEAT_LIMIT = 150_000  # tokens of context past which a review seat is never resu
 def stale_seat(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
     """Return the refusal of the lead's message to a review seat past SEAT_LIMIT.
 
-    The seat is the newest subagent transcript of that name among the route's leads;
+    A seat is a pre-push pair name or a name review-rounds.json records as a seat; its
+    transcript is the newest subagent transcript of that name among the route's leads,
     one not found passes (a false pass costs tokens, never publishes). The sins' seats,
     task groups and every other agent are untouched.
     """
+    from . import rounds
+
     to = str(_tool_input(event).get("to") or "")
-    if event.get("tool_name") != "SendMessage" or not to.startswith(SEAT_PREFIXES):
+    if event.get("tool_name") != "SendMessage" or not to:
+        return None
+    if not to.startswith(SEAT_PREFIXES) and to not in rounds.seats(
+        entry["planning_dir"]
+    ):
         return None
     seats = [
         path
@@ -433,13 +440,13 @@ def round_hold(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
 
     A dispatch at the HEAD of an open round of the cycle (the pair's second seat, a
     seat continued before the verdict) is never held; a new round past the allowed
-    count is, its findings and spend named for the user's answer. The spend is read
-    only for a held dispatch.
+    count is, its findings and spend named for the user's answer. A message to a seat
+    of a closed round is such a dispatch. The spend is read only for a held dispatch.
     """
     from . import rounds
 
     planning = entry["planning_dir"]
-    if event.get("tool_name") != "Agent" or not rounds.review_dispatch(event, planning):
+    if not rounds.review_dispatch(event, planning):
         return None
     cyc = rounds.event_cycle(event, entry)
     if cyc is None:

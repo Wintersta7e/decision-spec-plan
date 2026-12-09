@@ -67,6 +67,15 @@ def review_dispatch(event: Mapping[str, object], planning_dir: StrPath) -> str |
     return None
 
 
+def seats(planning_dir: StrPath) -> set[str]:
+    """Return every agent name this file records as a seat of a round."""
+    return {
+        str(s)
+        for rnd in load(planning_dir)["rounds"]
+        for s in as_list(rnd.get("seats")) or []
+    }
+
+
 def _far(repo: StrPath, remote: str, gateway: str | None) -> bool:
     """Return whether every URL git pushes remote to names a far host.
 

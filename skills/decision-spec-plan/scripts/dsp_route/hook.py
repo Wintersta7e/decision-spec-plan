@@ -134,22 +134,15 @@ def _lead_dispatch(
     """Run the lead's PreToolUse holds: its recipient, rung S, ledgers and budget."""
     from .asks import asks_hold
     from .holds import (
-        dead_recipient,
         gate_dispatch,
         ledger_hold,
         returned_recipient,
         round_hold,
         s_harvester,
-        stale_seat,
     )
 
-    # an ended agent, or a review seat past its context limit
-    if held := checked(dead_recipient, event, entry) or checked(
-        stale_seat, event, entry
-    ):
+    if held := _recipient_hold(event, entry):
         return deny(held)
-    # A review-round cap check on a message to a recorded review agent goes here,
-    # after the recipient holds and before the returned-group line: its hold drops it.
     if line := checked(returned_recipient, event, entry):
         emit("PreToolUse", line)
     if checked(s_harvester, event, entry):
@@ -162,6 +155,9 @@ def _lead_dispatch(
     dispatch = as_dict(event.get("tool_input"))
     agent_name = str(dispatch.get("name") or "") if dispatch is not None else ""
     if event.get("tool_name") != "Agent":
+        # a message that assigned a review round is recorded in it
+        to = str(dispatch.get("to") or "") if dispatch is not None else ""
+        _ = checked(_record_round, event, entry, to)
         return 0
     # a review round past the cycle's allowed count waits for the user's answer
     held = checked(round_hold, event, entry)
@@ -189,6 +185,24 @@ def _lead_dispatch(
     return 0
 
 
+def _recipient_hold(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
+    """Return the deny of the lead's message, else None.
+
+    An ended agent, a review seat past its context limit, then a message to a seat of
+    a closed round, which assigns a new review round and meets the cap an Agent call
+    does.
+    """
+    from .holds import dead_recipient, round_hold, stale_seat
+
+    if event.get("tool_name") != "SendMessage":
+        return None
+    return (
+        checked(dead_recipient, event, entry)
+        or checked(stale_seat, event, entry)
+        or checked(round_hold, event, entry)
+    )
+
+
 def _hunt_dispatch(event: Mapping[str, object], entry: RegistryEntry) -> None:
     """Hold a hunt to the budget; name a missing bubblewrap when it is allowed."""
     from .agent import bwrap
@@ -206,18 +220,23 @@ def _hunt_dispatch(event: Mapping[str, object], entry: RegistryEntry) -> None:
 
 
 def _record_round(event: Mapping[str, object], entry: RegistryEntry, seat: str) -> None:
-    """Record a pre-push review dispatch in its round, when the call was allowed.
+    """Hold a pre-push review dispatch to the budget; record it in its round if allowed.
 
-    From the third round on, the dispatch is told to review only the delta.
+    Every review dispatch meets the budget, whatever its seat's name (a hunt's Agent
+    call met it already). From the third round on, the dispatch is told to review
+    only the delta.
     """
     from . import rounds
+    from .holds import gate_dispatch
 
     planning = entry["planning_dir"]
     if LAST_DECISION.get() is not None:
         return
-    if (stem := rounds.review_dispatch(event, planning)) and (
-        cyc := rounds.event_cycle(event, entry)
-    ):
+    if not (stem := rounds.review_dispatch(event, planning)):
+        return
+    if event.get("tool_name") != "Agent" or not seat.startswith(HUNT):
+        _ = checked(gate_dispatch, event, entry)
+    if LAST_DECISION.get() is None and (cyc := rounds.event_cycle(event, entry)):
         rounds.record_round(planning, cyc, stem, seat)
         if line := rounds.round_line(planning, cyc):
             emit("PreToolUse", line)
