@@ -100,6 +100,37 @@ CLASSIFIED: list[tuple[str, str, Spawned]] = [
         f"import subprocess; subprocess.run('{GH}', shell=True)",
         Spawned("read", (GH,)),
     ),
+    # a shell runs a list as `sh -c <first> <rest>`: one element is the line itself
+    (
+        "python",
+        f"import subprocess; subprocess.run(['{GH}'], shell=True)",
+        Spawned("read", (GH,)),
+    ),
+    (
+        "python",
+        f"import subprocess; subprocess.run(('{GH}',), shell=1)",
+        Spawned("read", (GH,)),
+    ),
+    (
+        "python",
+        f"import subprocess; subprocess.getoutput(['{GH}'])",
+        Spawned("read", (GH,)),
+    ),
+    (
+        "python",
+        f"import subprocess; subprocess.run({GH_LIST}, shell=True)",
+        Spawned("read", (f"sh -c {GH}",)),
+    ),
+    (
+        "python",
+        "import subprocess; subprocess.run(['$0 release create v1', 'gh'], shell=True)",
+        Spawned("read", ("sh -c '$0 release create v1' gh",)),
+    ),
+    (
+        "python",
+        f"import subprocess; subprocess.run({GH_LIST}, shell=False)",
+        Spawned("read", (GH,)),
+    ),
     (
         "python",
         f"import subprocess; subprocess.run({GH_LIST}, cwd='/srv/a b')",

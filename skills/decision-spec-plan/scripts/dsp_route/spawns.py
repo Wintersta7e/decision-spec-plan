@@ -434,8 +434,16 @@ def _line(name: str, call: "ast.Call", args: list["ast.expr"]) -> str | None:
 
     A string verbatim, a list or tuple of strings as shlex.join; os.exec* and os.spawn*
     from their path, argv[0] off (_exec_line); create_subprocess_exec's arguments
-    joined. A string `cwd=` runs it there: `cd <cwd> && <line>`.
+    joined. A list run by a shell (a truthy `shell=`, getoutput, getstatusoutput) is
+    `sh -c <first> <rest>`, so read as that: its one string is the line itself, more
+    its `$0`, `$1`…. A string `cwd=` runs it there: `cd <cwd> && <line>`.
     """
+    import ast  # noqa: PLC0415 — see classify
+
+    shell = name in {"subprocess.getoutput", "subprocess.getstatusoutput"} or any(
+        k.arg == "shell" and isinstance(k.value, ast.Constant) and bool(k.value.value)
+        for k in call.keywords
+    )
     if name.startswith(("os.exec", "os.spawn")):
         line = _exec_line(name, args)
     elif name == "asyncio.create_subprocess_exec":
@@ -443,7 +451,10 @@ def _line(name: str, call: "ast.Call", args: list["ast.expr"]) -> str | None:
         line = shlex.join(words) if len(words) == len(args) else None
     elif (line := _text(args[0])) is None:
         words = _words(args[0])
-        line = None if words is None else shlex.join(words)
+        if words is not None and shell:
+            line = words[0] if len(words) == 1 else shlex.join(["sh", "-c", *words])
+        else:
+            line = None if words is None else shlex.join(words)
     cwd = next((_text(k.value) for k in call.keywords if k.arg == "cwd"), None)
     return f"cd {shlex.quote(cwd)} && {line}" if cwd and line is not None else line
 
