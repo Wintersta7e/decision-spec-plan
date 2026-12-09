@@ -611,7 +611,8 @@ class PluginFiles(support.Sandbox):
             "route state changes, budget recorded",
             (
                 "Route state and the recorded budget; a wave's dispatch held once its "
-                "spend passes the budget;"
+                "spend passes the ceiling of your budget grant, else 125% of the "
+                "budget;"
             ),
         ):
             self.ok(f"README says {said!r}", said in readme)

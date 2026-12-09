@@ -7,10 +7,11 @@ are there and the superseded ones are gone.
 
 import re
 import unittest
+from typing import ClassVar
 
 import support
-from support import PLUGIN
-from test_docs import flat, role_rules
+from support import PLUGIN, SCRIPTS
+from test_docs import REPO, flat, in_checkout, role_rules
 
 AGENTS = ("dsp-deep.md", "dsp-mechanical.md")
 # the agents' and every prompt's line against any command the user must approve
@@ -186,6 +187,20 @@ MODES_RULES = (
     ("F81", "the user's own words granted", None),
     ("F113", "`delta=` stamp", "three rounds at most, then the user"),
 )
+# README's claims, each bullet found by its opening words: what it names now
+README_BULLETS = (
+    ("No push without", ("Four exceptions", "near host", "over http(s)")),
+    ("No spend past", ("the ceiling of your budget grant", "else past 125%")),
+    ("No outward action", ("granted", "builds its command in a variable")),
+)
+README_OLD = ("Three exceptions", "past 125% of it, it asks again")
+# README's hook table rows, each found by its first cell: what it names now
+README_ROWS = (
+    ("| `push_guard.py --pre-push` |", ("a push over http(s) to a near host",)),
+    ("| `route_state.py --hook` |", ("granted", "a 4th pre-push review round")),
+)
+# INSTALL.md spells the scripts dir --activate prints so
+INSTALL_SCRIPTS = "<home>/.claude/skills/decision-spec-plan/scripts"
 
 
 def closing_block(text: str) -> str:
@@ -414,6 +429,60 @@ class ReferenceTexts(support.Sandbox):
                 self.ok(f"{rid}'s rule holds {held!r}", held in rule, rule)
                 if gone:
                     self.ok(f"{rid}'s rule lacks {gone!r}", gone not in rule, rule)
+
+    @in_checkout
+    def test_readme_claims_match_the_build(self) -> None:
+        """AC-P14-4-37: README's push, spend and outward claims and its hook rows."""
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        bullets = flat(readme).split("- **")
+        for start, anchors in README_BULLETS:
+            bullet = next((b for b in bullets if b.startswith(start)), "")
+            for said in anchors:
+                with self.subTest(bullet=start, anchor=said):
+                    self.ok(
+                        f"README's {start!r} names {said!r}", said in bullet, bullet
+                    )
+        for old in README_OLD:
+            self.ok(f"README drops {old!r}", old not in flat(readme))
+        lines = readme.splitlines()
+        for start, anchors in README_ROWS:
+            found = [ln for ln in lines if ln.startswith(start)]
+            self.ok(f"one row {start!r}", len(found) == 1, found)
+            row = found[0] if found else ""
+            for said in anchors:
+                with self.subTest(row=start, anchor=said):
+                    self.ok(f"README's row {start!r} names {said!r}", said in row, row)
+
+
+class InstallTexts(support.Route):
+    """INSTALL.md names the allow lines `--activate` prints."""
+
+    activate: ClassVar[bool] = False
+
+    @in_checkout
+    def test_install_names_the_allow_lines(self) -> None:
+        """AC-P14-4-36: each printed allow line is in INSTALL.md, as many as printed."""
+        r = self.activate_route()
+        printed = [
+            ln.replace(str(SCRIPTS), INSTALL_SCRIPTS)
+            for ln in r.out.splitlines()
+            if ln.startswith("Bash(python3 ")
+        ]
+        print(f"{len(printed)} allow lines printed")  # noqa: T201
+        self.ok("allow lines printed", len(printed) > 0, r.out)
+        install = (REPO / "INSTALL.md").read_text(encoding="utf-8")
+        listed = [
+            ln.strip()
+            for ln in install.splitlines()
+            if ln.strip().startswith("Bash(python3 ")
+        ]
+        missing = [ln for ln in printed if ln not in listed]
+        self.ok("INSTALL.md lists each printed line", not missing, missing)
+        self.ok(
+            "INSTALL.md lists as many as printed",
+            len(listed) == len(printed),
+            listed,
+        )
 
 
 if __name__ == "__main__":
