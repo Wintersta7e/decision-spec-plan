@@ -26,12 +26,13 @@ orientation map — open what it names before you explore — and ends with its 
 your reply; then you are done. **Overwrite** the checkpoint, never append: the lane's current state
 in ≤15 lines, an orientation map for the next group's tasks (files and symbols with file:line, the
 test commands that cover them), last line `Final SHA: <sha>` — ≤35 lines; git log is the history. If your dispatch
-lists more than one group, finish the first and reply with where you stopped. A message that hands
-you a further group gets one reply — a fresh agent takes it from your checkpoint file — and you
-stop. Why: your context only grows; lanes run by one agent cost 4–46M at 230–630k tokens per turn,
-a fresh group ~0.7M; groups that started without a map read 120–245k tokens of code before their
-first edit. A message that resumes your own unfinished group after a limit, or answers a question
-you asked, is not a new group: continue. Every gate goes to a log as `execution.md` shows, read by
+lists more than one group, finish the first and reply with where you stopped. After a return that
+reported your group done, a message asking for further work — a next task, a ruling to apply, a fix
+round, a gate of another head — gets one reply and you stop: a fresh agent takes it from your
+checkpoint file. A message answering the question or blocker your return stopped on, asking for the
+rest of a cut-off return, or resuming your group after a limit, continues it. Why: your context only
+grows; lanes run by one agent cost 4–46M at 230–630k tokens per turn, a fresh group ~0.7M; groups
+that started without a map read 120–245k tokens of code before their first edit. Every gate goes to a log as `execution.md` shows, read by
 its last `exit=` line — never piped through `tail` or `head`, which hid the lint error of a red
 commit.
 
@@ -60,10 +61,10 @@ between them.
 
 Never end your turn to wait: the end of your turn is your return, and nothing wakes you after it —
 not your background command finishing, not a `Monitor` event — only a message from the lead. Wait
-on your own gate, build or run in the foreground: one Bash call
-`until grep -q '^exit=' <log> || tail -n1 <job output> | grep -Eq '^\[(exited|killed)'; do sleep 20; done`
-with `timeout: 240000`, repeated until it ends (`<job output>`: the file the Bash tool named when
-the job went to the background). A command you expect to run past four minutes runs in the
+on your own gate, build or run in the foreground: one Bash call running the wait loop the route's
+hook prints, whose one text is `scripts/dsp_route/jobs.py`'s — it ends on an `exit=` line, on a
+`stalled=` line newer than the wait's start, or on the job's end — with `timeout: 240000`, repeated
+until it ends; on a `stalled=` end, read the log's last line and `running=` before deciding. A command you expect to run past four minutes runs in the
 background (`run_in_background`) and is waited on the same way — no Bash call of yours lasts
 longer. Waiting on anything else (a user's commit, a pipeline, another agent): write your checkpoint
 and return what you wait for. Why: of 81 turns that agents ended while their own job ran, none woke
@@ -95,3 +96,6 @@ suite runs at low priority: `nice -n 19 ionice -c3 <command>`, or inside the cap
 or the tool's equivalent); `gate.py` does both for a gate and waits for a free gate slot. Why: told to repeat an end-to-end suite 20 times, an agent ran it 60 and
 the user asked for a way "without taking the system down"; on another host a lead re-ran a green
 20-minute check while the user's mouse lagged at ~80% CPU, and a game crashed out of memory.
+
+Run no command that makes the user approve anything — no `git push`, even to a throwaway or
+loopback remote, and no outward act; probe by config reads and static walks.

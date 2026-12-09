@@ -72,6 +72,8 @@ Every prompt ends with the same closing lines — keep them:
 > your first turns and fill it as you go: if you are stopped, a fresh agent continues from it. Your
 > reply is truncated around 4 KB: **finish the file first**, then reply with <the short shape for
 > this role>. Your final message is that reply — never `SendMessage` it to the lead as well.
+> Run no command that makes the user approve anything — no `git push`, even to a throwaway or
+> loopback remote, and no outward act; probe by config reads and static walks.
 
 **Why the skeleton:** after a lead restart a stopped agent can be unreachable ("No agent named … is
 reachable"), and the fresh agent that replaces it starts from whatever file exists (`failure-modes`
