@@ -77,17 +77,19 @@ while any route on the account is active: git options before `push` other than `
 computes (`cd "$(…)"`, a variable it does not set), a push run through `xargs` or the
 like, a push run as another user or session or on another host or container (`sudo`,
 `su`, `runuser`, `systemd-run`, `tmux`, `at`, `ssh`, `docker run`, a `.exe`), through
-`git submodule foreach`, `rebase -x` or `bisect run`, or by an interpreter's `-c`/`-e`
-body, a command name or git subcommand the command computes (or whose value bash would
-split or drop), a shell alias (`!…`), an alias after a git option other than `-C` or in
-a command that sets GIT_*, HOME or XDG_CONFIG_HOME or names `config` (it may define the
-alias first), stdin or a computed string fed to a shell when the command has `push` as
-a word or a line running git with push after it, a script that cannot be read now
-(computed, missing), and `git send-pack` or `git http-push`, which push where git's
-pre-push hook never runs. A runner's words, each also as a command line, and a file
-fed to it are read as the command is; a file fed to a shell (`bash < f`, `cat f |
-bash`) and an alias the command defines are read. A `cd` to a fresh `mktemp` directory
-leaves the push in no route's repository.
+`git submodule foreach`, `rebase -x` or `bisect run`, or by an interpreter's program
+body (`-c`/`-e`, or fed on stdin by a heredoc, a here-string or a pipe) the spawn reader
+cannot read or that runs a command it builds (a body it reads is walked line by line), a
+command name or git subcommand the command computes (or whose value bash would split or
+drop, or a runner fills from its input), a shell alias (`!…`), an alias after a git
+option other than `-C` or in a command that sets GIT_*, HOME or XDG_CONFIG_HOME or
+names `config` (it may define the alias first), stdin or a computed string fed to a
+shell when the command has `push` as a word or a line running git with push after it,
+a script that cannot be read now (computed, missing), and `git send-pack` or
+`git http-push`, which push where git's pre-push hook never runs. A runner's words,
+each also as a command line, and a file fed to it are read as the command is; a file
+fed to a shell (`bash < f`, `cat f | bash`) and an alias the command defines are read.
+A `cd` to a fresh `mktemp` directory leaves the push in no route's repository.
 
 Where git runs no shim (a project's hooks directory, `system`-scope hooks, an install
 the user declined) the reader is the only check: it holds the forms above, but a push a
@@ -146,6 +148,7 @@ from dsp_route import common
 from shell_cmd import (
     OUTPUTS,
     REDIRECTS,
+    SHELLS,
     TEMP,
     Assign,
     Cmd,
@@ -248,6 +251,32 @@ OPAQUE = {
     "nix",
     "uv",
 }
+# The git subcommands a runner (OPAQUE) may run unheld: none runs a command or a push,
+# so input the guard cannot see in their words sends nothing. An alias is not one, nor
+# `grep`, whose `-O<command>` runs a command.
+RUNNER_READS = frozenset(
+    {
+        "log",
+        "show",
+        "diff",
+        "status",
+        "blame",
+        "ls-files",
+        "ls-tree",
+        "cat-file",
+        "rev-parse",
+        "rev-list",
+        "check-ignore",
+        "check-attr",
+        "show-ref",
+        "for-each-ref",
+        "describe",
+        "shortlog",
+        "add",
+        "rm",
+        "mv",
+    }
+)
 # Programs that run their words, or the file fed to them, as a command as another user,
 # in another session, or on another host or container, where git's hook may not see
 # the route or the environment. `setsid` keeps both: a pass-through wrapper (WRAPPERS).
@@ -273,14 +302,6 @@ RUNNERS = frozenset(
         "distrobox",
     }
 )
-# Interpreters and the option whose value is a program they run (`python3 -c`)
-INTERPRETERS = {
-    "python": "-c",
-    "python3": "-c",
-    "node": "-e",
-    "perl": "-e",
-    "ruby": "-e",
-}
 # Commands that write no file they name: a script named by one is not written before it
 # runs.
 READ_ONLY = {
@@ -1176,6 +1197,222 @@ def may_push(cmd: Cmd, repo: str | None, *, config_env: bool) -> bool:
     return sub in ("push", None) or sub in PACK_PUSHES or bool(form)
 
 
+# The builtins that run a command their words compute
+COMMAND_RUNNERS = frozenset({"eval", "exec", "source", ".", "command", "builtin"})
+# Programs that run their words as a command, beside git, a shell (SHELLS, `fish`), an
+# interpreter, a runner (RUNNERS, OPAQUE) and COMMAND_RUNNERS: a runner fed input the
+# guard cannot see runs none of them unheld.
+RUNS_ARGS = frozenset(
+    {
+        "fish",
+        "env",
+        "nice",
+        "nohup",
+        "sudo",
+        "doas",
+        "timeout",
+        "stdbuf",
+        "ionice",
+        "chrt",
+        "taskset",
+        "setsid",
+        "time",
+        "chroot",
+        "flock",
+        "unbuffer",
+        "script",
+        "watch",
+        "strace",
+        "ltrace",
+        "busybox",
+        "toybox",
+        "docker",
+        "podman",
+        "kubectl",
+    }
+)
+# GNU xargs's options, all it reads before its program: short ones with no value, ones
+# whose value is the rest of the word or the next word, ones whose value is only the
+# rest of the word; long ones by full name, to "" (no value), "=" (a value after `=` or
+# the next word) or "?" (a value only after `=`).
+XARGS_FLAGS = frozenset("0oprtx")
+XARGS_VALUED = frozenset("EILPadns")
+XARGS_GLUED = frozenset("eil")
+XARGS_LONG = {
+    "null": "",
+    "open-tty": "",
+    "interactive": "",
+    "no-run-if-empty": "",
+    "show-limits": "",
+    "verbose": "",
+    "exit": "",
+    "help": "",
+    "version": "",
+    "arg-file": "=",
+    "delimiter": "=",
+    "max-lines": "=",
+    "max-args": "=",
+    "max-procs": "=",
+    "max-chars": "=",
+    "process-slot-var": "=",
+    "eof": "?",
+    "replace": "?",
+}
+# The find actions whose next word is a program find runs
+FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+# The words after which parallel reads its input, not its command
+PARALLEL_INPUTS = frozenset({":::", "::::", ":::+", "::::+"})
+# The runners another runner may pass its words to, each proved by its own table
+NESTED_RUNNERS = frozenset({"xargs", "find", "parallel"})
+# A program word a runner may run: a name or path, no option, no shell code
+PLAIN_PROGRAM = re.compile(r"[\w./+][\w./+-]*")
+# A word of parallel's command, which a shell reads: no quote, expansion or operator
+PLAIN_TEMPLATE = re.compile(r"[\w./+,:=@%{}-]*")
+
+
+def reads_only(ws: Sequence[Word], marks: Collection[str]) -> bool:
+    """Return whether ws, a git command's words from `git`, run a RUNNER_READS one.
+
+    Nothing before its subcommand but `-C <static dir>` or `--no-pager`, the
+    subcommand a static word on the list, and no word up to it holding a
+    replace-string (marks) the runner fills from input.
+    """
+    g = git_args(Cmd([], list(ws)))
+    if g is None:
+        return False
+    opts, sub, args = g
+    head = ws[: len(ws) - len(args)]
+    return (
+        all(
+            (o == "-C" and v is not None and v.static)
+            or (o == "--no-pager" and v is None)
+            for o, v in opts
+        )
+        and sub in RUNNER_READS
+        and not any(m in w.text for m in marks for w in head)
+    )
+
+
+def _xargs_option(ws: Sequence[Word], i: int, marks: set[str]) -> int | None:
+    """Return the index past the GNU xargs option at ws[i], or None.
+
+    None when the word is no option of GNU xargs's (an abbreviation included) or it or
+    its value is computed. The replace-string it sets (`-I`, `-i`, `--replace`) is
+    added to marks.
+    """
+    t = ws[i].text
+    if not ws[i].static:
+        return None
+    value: str | None
+    if t.startswith("--"):
+        name, eq, value = t[2:].partition("=")
+        kind = XARGS_LONG.get(name)
+        if kind is None or (eq and not kind):
+            return None
+        needs, mark, value = (
+            kind == "=" and not eq,
+            name == "replace",
+            value if eq else None,
+        )
+    else:
+        j = next((j for j, c in enumerate(t[1:], 1) if c not in XARGS_FLAGS), len(t))
+        if j == len(t):
+            return i + 1
+        c, value = t[j], t[j + 1 :] or None
+        if c not in XARGS_VALUED | XARGS_GLUED:
+            return None
+        needs, mark = c in XARGS_VALUED and value is None, c in "Ii"
+    if needs:
+        i += 1
+        if i == len(ws) or not ws[i].static:
+            return None
+        value = ws[i].text
+    if mark:
+        marks.add("{}" if value is None else value)
+    return i + 1
+
+
+def _xargs_program(ws: Sequence[Word]) -> tuple[int, set[str]] | None:
+    """Return where xargs's program starts in ws, its words past `xargs`, and marks.
+
+    The marks are the replace-strings it fills from input (_xargs_option). None when a
+    word before the program is no GNU xargs option or is computed.
+    """
+    marks: set[str] = set()
+    i = 0
+    while i < len(ws) and ws[i].text.startswith("-") and ws[i].text not in ("-", "--"):
+        at = _xargs_option(ws, i, marks)
+        if at is None:
+            return None
+        i = at
+    return i + (i < len(ws) and ws[i].text == "--"), marks
+
+
+def _proven(ws: Sequence[Word], marks: Collection[str]) -> bool:
+    """Return whether ws, a runner's words from its program word on, run a proven one.
+
+    No program (xargs runs echo); else a static plain word (PLAIN_PROGRAM) holding no
+    replace-string (marks): git running a RUNNER_READS subcommand (reads_only), or a
+    program that is no git, shell, interpreter, runner or program that runs its words.
+    """
+    if not ws:
+        return True
+    p = ws[0].text
+    if not ws[0].static or not PLAIN_PROGRAM.fullmatch(p) or any(m in p for m in marks):
+        return False
+    name = p.rpartition("/")[2]
+    if name == "git":
+        return reads_only(ws, marks)
+    return not (
+        name in SHELLS
+        or name in RUNS_ARGS
+        or name in COMMAND_RUNNERS
+        or name in OPAQUE
+        or runner_name([name])
+        or interpreter_named(name)
+    )
+
+
+def runner_proven(cmd: Cmd) -> bool:
+    """Return whether a runner (OPAQUE) cmd runs only a proven program (_proven).
+
+    Input the guard cannot see may fill its words. xargs by its option table, each
+    program find runs, parallel with no option and a command of plain words
+    (PLAIN_TEMPLATE); any other runner by every word it passes: git a reading one
+    (reads_only), no shell, and an xargs, find or parallel among them proved itself.
+    """
+    ws = cmd.words[1:]
+    if cmd.name == "xargs":
+        at = _xargs_program(ws)
+        return at is not None and _proven(ws[at[0] :], at[1])
+    if cmd.name == "find":
+        return all(w.static for w in ws) and all(
+            _proven(ws[i + 1 :], {"{}"})
+            for i, w in enumerate(ws)
+            if w.text in FIND_RUNS
+        )
+    if cmd.name == "parallel":
+        end = next((i for i, w in enumerate(ws) if w.text in PARALLEL_INPUTS), len(ws))
+        return (
+            end > 0
+            and _proven(ws, {"{"})
+            and all(
+                w.static and PLAIN_TEMPLATE.fullmatch(w.text) and "{=" not in w.text
+                for w in ws[:end]
+            )
+        )
+    for i, w in enumerate(ws):
+        name = w.text.rpartition("/")[2]
+        if (
+            name in SHELLS
+            or name == "fish"
+            or (name == "git" and not reads_only(ws[i:], ()))
+            or (name in NESTED_RUNNERS and not runner_proven(Cmd([], list(ws[i:]))))
+        ):
+            return False
+    return True
+
+
 def runner_name(argv: Sequence[str]) -> str | None:
     """Return how a hold names the runner argv starts with (RUNNERS), or None.
 
@@ -1208,16 +1445,29 @@ def git_runner(sub: str, args: Sequence[str]) -> str | None:
     return None
 
 
-def interpreter_body(argv: Sequence[str]) -> str | None:
-    """Return `<program> <flag>` when argv runs an interpreter on a program word.
+def interpreter_named(name: str) -> bool:
+    """Return whether name is a program whose body the spawn reader reads.
 
-    INTERPRETERS' flag alone or among short options (`perl -we`); a version suffix
-    (`python3.12`) is read as the interpreter.
+    By the reader's own table (spawns.LANGS), lowercased with any `.exe` off, with or
+    without a version suffix (`ruby3.2`, `node18`); the reader is imported only for a
+    command that runs one.
     """
-    name = argv[0].rpartition("/")[2] if argv else ""
-    flag = INTERPRETERS.get(name) or INTERPRETERS.get(re.sub(r"[\d.]+$", "", name))
-    if flag and any(re.fullmatch(rf"-\w*{flag[1]}\w*", w) for w in argv[1:]):
-        return f"{name} {flag}"
+    from dsp_route import spawns  # noqa: PLC0415 — stdlib-only, read on demand
+
+    name = name.lower().removesuffix(".exe")
+    return any(spawns.LANGS.fullmatch(n) for n in (name, re.sub(r"[\d.]+$", "", name)))
+
+
+def program_flag(cmd: Cmd) -> str | None:
+    """Return `<name> -c` (a Python) or `<name> -e` when an interpreter cmd runs one.
+
+    The flag alone or among short options (`perl -we`): a push run so is held as a
+    form whatever the spawn reader reads of its body.
+    """
+    base = re.sub(r"[\d.]+$", "", cmd.name.lower())
+    flag = "c" if base.startswith(("python", "pypy")) else "e"
+    if any(re.fullmatch(rf"-\w*{flag}\w*", w) for w in cmd.argv[1:]):
+        return f"{cmd.name} -{flag}"
     return None
 
 
@@ -1638,6 +1888,7 @@ class _Walk:
         self.seen: Seen = self.state.seen
         self.pushing: bool = self.state.pushing
         self.depth: int = depth
+        self.command: str = command  # the text a fed program's heredoc is found in
         self.pushes: list[Push] = []
         # a GIT_*, HOME or XDG_CONFIG_HOME variable, or `config` anywhere (`git config
         # alias.p push`, `>> .git/config`): an alias read now may not be the one the
@@ -1803,7 +2054,14 @@ class _Walk:
             )
         )
         cmd = Cmd(c.assigns, [resolved(w, env) for w in c.words], c.after)
-        cmd.fed = c.fed
+        # what its stdin reads, and where it runs, locate a program fed to it
+        # (`printf … | python3 -`)
+        cmd.fed, cmd.fed_text, cmd.redirects, cmd.at = (
+            c.fed,
+            c.fed_text,
+            c.redirects,
+            c.at,
+        )
         if cmd.words and (assigned or not cmd.words[0].static):
             if self.pushing or names_push(cmd.words, env, here, self.named):
                 self.pushes.append(
@@ -1857,8 +2115,8 @@ class _Walk:
             self._cd(cmd, here, env, failed)
         elif program := runner_name(cmd.argv):
             self._runner(cmd, here, program, elsewhere=True)
-        elif (body := interpreter_body(cmd.argv)) and self.pushing:
-            self.pushes.append(Push(dir=here, form=f"a push run through `{body}`"))
+        elif interpreter_named(cmd.name):
+            self._bodies(cmd, here, env)
         elif cmd.name in OPAQUE:
             self._through(cmd, here, config_env=config_env)
         elif parsed := git_args(cmd):
@@ -1868,6 +2126,39 @@ class _Walk:
             and (text := run_script(cmd.words[0], here)) is not None
         ):
             _ = self._run(cmd.words[0], text, sourced=False, assigns=cmd.assigns)
+
+    def _bodies(self, cmd: Cmd, here: str | None, env: Env) -> None:
+        """Record the pushes an interpreter's program texts start (spawn_readings).
+
+        While the command names push, a `-c`/`-e` program (program_flag) is held as a
+        form, whatever its body reads as, and so is every body the reader finds; one it
+        cannot read, or one that runs a command it builds, also when the body names
+        push. Each command line a read body spawns is walked beside that, in a child of
+        the shell with the command's prefixes: the body may change its directory or
+        variables first, so a line read so never stands in for the hold.
+        """
+        from dsp_route import commands  # noqa: PLC0415 — only an interpreter pays it
+
+        flag = program_flag(cmd)
+        if self.pushing and flag:
+            self.pushes.append(Push(dir=here, form=f"a push run through `{flag}`"))
+        pre = {n: v.expand(env) for n, v in cmd.assigns}
+        for r in commands.spawn_readings(cmd, self.command):
+            s = r.spawned
+            for line in s.lines if s.state == "read" else ():
+                self.pushes += walk(line, here, self.depth + 1, self._child(env, pre))
+            unread = s.state == "unreadable" or s.k7
+            if not (self.pushing and flag) and (
+                self.pushing
+                or (
+                    unread
+                    and r.text is not None
+                    and names_push([literal(r.text)], env, here, self.named)
+                )
+            ):
+                self.pushes.append(
+                    Push(dir=here, form=f"a push run through `{r.part}`")
+                )
 
     def _cd(self, cmd: Cmd, here: str | None, env: Env, failed: Failed) -> None:
         """Move the shell's directory as `cd` does, and record a `cd` that fails."""
@@ -1897,8 +2188,20 @@ class _Walk:
             may_push(Cmd([], cmd.words[i:]), here, config_env=config_env)
             for i in range(1, len(cmd.words))
         )
-        if aliased or (git_at and re.search(r"\bpush\b", rest[git_at.end() :])):
+        # a push word in the command may be what the runner fills into git's words
+        # (`echo push | xargs -I{} git {} origin main`)
+        if (
+            aliased
+            or (git_at and re.search(r"\bpush\b", rest[git_at.end() :]))
+            or (git_at and self.pushing)
+        ):
             self.pushes.append(Push(dir=here, form=f"a push run through `{cmd.name}`"))
+        elif not runner_proven(cmd):
+            # input the guard cannot see may make any git but a reading one push (`cat f
+            # | xargs git`), and so may a shell body that runs what it computes (`eval`)
+            self.pushes.append(
+                Push(dir=here, form="a git subcommand the command computes")
+            )
 
     def _runner(
         self, cmd: Cmd, here: str | None, program: str, *, elsewhere: bool
@@ -2146,6 +2449,15 @@ def _push_specs(rest: list[str]) -> list[str]:
     return specs
 
 
+# how to rerun a command held on a part the guard read no push in: the part may run
+# none (a word that only names push), so neither a plain push nor a bypass is the one
+# way out
+TWO_BRANCH = (
+    "If this command does not push, run the part named above in a command of its own; "
+    "if it pushes, push with plain `git push <remote> <refs>` in a command of its own."
+)
+
+
 class Guard:
     """The checks of a command's or a pre-push hook's pushes, and the holds found."""
 
@@ -2153,6 +2465,8 @@ class Guard:
         """Start with no holds, for the session's pushes."""
         self.session: str = session
         self.review_skip: bool = review_skip
+        # whether a held push is one git's own words show (Push.form is None)
+        self.git_read: bool = False
         self.missing: list[str] = []
         self.no_harness: list[str] = []
         self.failed_labels: list[str] = []  # the harness labels no_harness names
@@ -2284,6 +2598,7 @@ class Guard:
         had = self.failures()
         if form:
             self.forms.append(form)
+            self.git_read |= p.form is None
         elif p.dir:
             self.refspecs(p.dir, route, p)
         if self.failures() > had:
@@ -2568,13 +2883,20 @@ class Guard:
                 f"command — BLOCKED (decision-spec-plan {active}: {marker}).\n"
             )
             out += [f"  held: {s}" for s in self.forms]
-            out.append("""
-No gate log clears this hold: which commits go out, or to where, depends on what the \
-command does
-before the push. Run it as plain `git push <remote> <refs>` (after `cd <dir> &&` if \
+            # only a push git's own words show is surely a push: a walker form may name
+            # a part that runs none
+            rerun = (
+                """Run it as plain `git push <remote> <refs>` (after `cd <dir> &&` if \
 need be), in a command of its own.
 Bypass only on the user's explicit instruction: prefix the push with \
-DSP_SKIP_PUSH_GUARD=1.""")
+DSP_SKIP_PUSH_GUARD=1."""
+                if self.git_read
+                else TWO_BRANCH
+            )
+            out.append(f"""
+No gate log clears this hold: which commits go out, or to where, depends on what the \
+command does
+before the push. {rerun}""")
         if self.missing:
             out.append(
                 "[push_guard] `git push` of a commit no full gate has passed — BLOCKED "
@@ -2780,8 +3102,8 @@ def _bash_event(event: Mapping[str, object]) -> int:
         if active_route() and re.search(r"push|git|\\", command):
             print(
                 f"[push_guard] the guard failed on this command ({type(e).__name__}: "
-                f"{e}) while a decision-spec-plan route is active — BLOCKED. Push with "
-                "plain `git push <remote> <refs>` in a command of its own.",
+                f"{e}) while a decision-spec-plan route is active — BLOCKED. "
+                + TWO_BRANCH,
                 file=sys.stderr,
             )
             return 2

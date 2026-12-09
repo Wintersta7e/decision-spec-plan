@@ -5,14 +5,16 @@ Which pushes it holds with no gate log, which gate logs clear a push, and the co
 forms it reads as bash reads them (shell_cmd.py).
 """
 
+import ast
 import json
 import os
 import re
 import shutil
 import tempfile
 import time
+import tomllib
 import unittest
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 from unittest import mock
 
 from typing_extensions import override
@@ -1095,10 +1097,12 @@ class RunnerForms(support.Route):
             "git log --grep=send-pack",
             "git fetch-pack --exec=git-upload-pack .",
             "xargs git log --grep=send-pack",
-            "xargs git fetch-pack --exec=git-upload-pack .",
             "xargs rg send-pack",
         ):
             _ = self.guard(0, repo, cmd)
+        # a runner runs unheld only a git subcommand that never runs a command or a
+        # push: fetch-pack runs its `--exec` program, so input may change what it runs
+        _ = self.guard(HELD, repo, "xargs git fetch-pack --exec=git-upload-pack .")
 
 
 class FedUnproven(support.Route):
@@ -1223,6 +1227,316 @@ class NewestLogDecides(support.Sandbox):
             "the later started= run decides, whatever the files' mtimes",
             not push_guard.gated(planning, sha) and heads == [],
             heads,
+        )
+
+
+class PushWordFlow(support.Route):
+    """A route on R, whose origin is a bare repository, and no gate log.
+
+    FREE is a second repository with the same origin and no route: a row run there by
+    bash proves the shape pushes, to the bare remote under the class's temp dir.
+    """
+
+    @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Make the bare origin, point R at it, and make FREE beside them."""
+        super().setUpClass()
+        cls.BARE: Path = cls.T / "origin.git"
+        _ = cls.git("init", "-q", "--bare", cls.BARE)
+        _ = cls.git("-C", cls.R, "remote", "add", "origin", cls.BARE)
+        cls.FREE: Path = cls.init_repo(cls.T / "free")
+        _ = cls.git("-C", cls.FREE, "remote", "add", "origin", cls.BARE)
+
+    def pushes(self, command: str) -> None:
+        """Bash runs command in FREE, and the bare remote's main moves to FREE's."""
+        _ = self.git("-C", self.BARE, "update-ref", "-d", "refs/heads/main")
+        r = self.run_(["bash", "-c", command], cwd=self.FREE, merge=True)
+        got = self.git(
+            "-C", self.BARE, "rev-parse", "-q", "--verify", "main", check=False
+        )
+        self.ok(
+            f"{command}: pushes when run",
+            got.out.strip() == self.rev(self.FREE, "main"),
+            f"{got.out} {r.code}: {r.out[:600]}",
+        )
+
+    def test_xargs_push_word(self) -> None:
+        """AC-P14-3-21: a push word xargs fills into git's words is a push: held."""
+        rows = [
+            "echo push | xargs -I{} git {} origin main",
+            "xargs -I{} git {} origin main <<< push",
+        ]
+        for cmd in rows:
+            _ = self.guard(HELD, self.R, cmd)
+        for cmd in rows:
+            self.pushes(cmd)
+
+    def test_runner_filled_subcommand(self) -> None:
+        """A runner whose input the guard cannot see runs only a proven program.
+
+        Every option from the runner's own table, then a static program word that is
+        no replace-string: git with a static subcommand that never runs a command or a
+        push (no git option but `-C <dir>` or `--no-pager` before it), or a program
+        that is no git, shell, interpreter, runner or wrapper. A shell's body is never
+        read: the input may write its code.
+        """
+        for repo in (self.R, self.FREE):
+            f = self.write(repo / "f", "push\n")
+            whole = self.write(repo / "g", "push origin main\n")
+            prog = self.write(repo / "h", "git\n")
+            line = self.write(repo / "e", "git push origin main\n")
+            code = self.write(repo / "s", "x; git push origin main\n")
+            self.addCleanup(self.rm, f, whole, prog, line, code)
+        held = [
+            "cat f | xargs -I{} git {} origin main",
+            "xargs -a f -I{} git {} origin main",
+            "xargs -I{} git {} origin main < f",
+            "xargs git < g",
+            "cat g | xargs git",
+            "xargs -I{} git {} --no-verify origin main < f",
+            "printf '%s%s' pu sh | xargs -I{} git {} origin main",
+            "cat f | xargs -i git {} origin main",
+            "cat f | xargs -I X git X origin main",
+            "xargs -I{} sh -c 'git {} origin main' < f",
+            "xargs -I{} bash -c 'git $(cat f) origin main' < f",
+        ]
+        unrun = [
+            "xargs git submodule foreach < f",
+            "xargs git rebase -x < f",
+            "xargs git bisect run < f",
+            "xargs git -c alias.x=y < f",
+            "cat f | xargs -I log git log origin main",
+            "xargs --replace {} git {} origin main < f",
+            "xargs -R 1 -I{} git {} origin main < f",
+            "xargs -I{} sh -c 'eval \"$1\"' _ {} < f",
+            # GNU xargs fills no program word; another xargs may
+            "xargs -I{} {} origin main < f",
+            "xargs -I{} {} push origin main < h",
+            "xargs -I{} sh -c 'git log {}' < f",
+            "xargs -I{} fish -c 'git {} origin main' < f",
+            "find . -name x -exec sh -c 'git log' \\;",
+            "find . -exec {} \\;",
+            "xargs --repl={} git {} origin main < f",
+            "xargs -I og git log < f",
+            "parallel -j2 git log ::: a",
+            "parallel git log ';' sh g ::: a",
+            "parallel ::: 'git log'",
+            # `git grep -O<command>` runs the command the input names
+            "xargs git grep < f",
+        ]
+        # a wrapper, a shell or a program the input names may run what the input says
+        held += [
+            "xargs /usr/bin/env git < g",
+            "xargs -I{} /usr/bin/env git {} origin main < f",
+            "xargs /usr/bin/nice git < g",
+            'xargs sh -c \'"$0" "$@"\' git < g',
+            "xargs -I{} sh -c 'c=git; $c {} origin main' < f",
+            "xargs env < e",
+            "xargs -I{} sh -c 'echo {}' < s",
+        ]
+        for cmd in held + unrun:
+            r = self.guard(HELD, self.R, cmd)
+            self.ok(
+                f"{cmd}: computed", "subcommand the command computes" in r.out, r.out
+            )
+        for cmd in held:
+            self.pushes(cmd)
+        for cmd in (
+            "cat f | xargs -I{} git log {}",
+            "xargs git show < f",
+            "find . -name '*.py' -exec git add {} +",
+            "cat f | xargs -0 -n 1 git --no-pager -C . diff",
+            "xargs -n 1 echo < f",
+            "xargs rm -f < f",
+            "xargs -0 wc -l < f",
+            "find . -name '*.pyc' -exec rm {} +",
+            "xargs -r --max-args=2 -I{} -- git log {} < f",
+            "parallel git log {} ::: a",
+            "watch -n1 git status",
+            "uv run pytest -q",
+        ):
+            _ = self.guard(0, self.R, cmd)
+
+    def test_nested_runner(self) -> None:
+        """A runner nested in another runner's words runs only a proven program.
+
+        `flock`, `unshare` or `watch` pass their words on unread; an xargs, find or
+        parallel among them is proved by its own table, or the line is held.
+        """
+        f = self.write(self.R / "f", "push\n")
+        self.addCleanup(self.rm, f)
+        for cmd in (
+            "flock /tmp/l xargs -I{} {} origin main < f",
+            "flock /tmp/l xargs env < f",
+            "unshare -r find . -exec env {} +",
+        ):
+            r = self.guard(HELD, self.R, cmd)
+            self.ok(
+                f"{cmd}: computed", "subcommand the command computes" in r.out, r.out
+            )
+        for cmd in (
+            "flock /tmp/l make check",
+            "watch git status",
+            "flock /tmp/l xargs rm -f < f",
+            "unshare -r find . -name '*.pyc' -exec rm {} +",
+        ):
+            _ = self.guard(0, self.R, cmd)
+
+    def test_stdin_bodies(self) -> None:
+        """AC-P14-3-22: a program an interpreter reads on stdin that pushes is held.
+
+        A heredoc after `-` or alone, and a static pipe into `python3 -`; each pushes
+        when run.
+        """
+        body = "import subprocess; subprocess.run(['git','push','origin','main'])"
+        rows = [
+            f"python3 - <<'E'\n{body}\nE",
+            f"python3 <<'E'\n{body}\nE",
+            f"printf '%s' \"{body}\" | python3 -",
+        ]
+        for cmd in rows:
+            _ = self.guard(HELD, self.R, cmd)
+        for cmd in rows:
+            self.pushes(cmd)
+
+    def test_body_holds_kept(self) -> None:
+        """A `-c`/`-e` program on a command that names push keeps its hold as a form.
+
+        Whatever the spawn reader reads of the body: a versioned interpreter name, and
+        a body that may change its directory or variables first (a prefix, `chdir`).
+        """
+        push = "subprocess.run(['git','push','origin','main'])"
+        rows = [
+            ("ruby3.2 -e \"system('git push origin main')\"", "ruby3.2 -e"),
+            ("perl5.36 -e \"system('git push origin main')\"", "perl5.36 -e"),
+            (
+                (
+                    "node18 -e \"require('child_process')"
+                    ".execSync('git push origin main')\""
+                ),
+                "node18 -e",
+            ),
+            (f'GIT_DIR=x python3 -c "import subprocess; {push}"', "python3 -c"),
+            (
+                f"python3 -c \"import os, subprocess; os.chdir('..'); {push}\"",
+                "python3 -c",
+            ),
+            (f'HOME=h python3 -c "import subprocess; {push}"', "python3 -c"),
+        ]
+        for cmd, part in rows:
+            r = self.guard(HELD, self.R, cmd)
+            self.ok(f"{cmd}: held as `{part}`", f"through `{part}`" in r.out, r.out)
+        # two heredocs: the second program, not the first, is the one that pushes
+        first = "python3 - <<'E'\nprint(1)\nE\n"
+        _ = self.guard(
+            HELD, self.R, f"{first}python3 - <<'E'\nimport subprocess; {push}\nE"
+        )
+
+    def test_one_body_locator(self) -> None:
+        """AC-P14-3-20: the guard reads interpreter bodies through the spawn reader.
+
+        It keeps no interpreter table of its own; the reader's layer stays in the
+        import contract, which holds.
+        """
+        tree = ast.parse(support.GUARD.read_text(encoding="utf-8"))
+        gone = {"INTERPRETERS", "interpreter_body"}
+        nodes = list(ast.walk(tree))
+        found = [
+            n
+            for n in nodes
+            if (isinstance(n, ast.Name) and n.id in gone)
+            or (isinstance(n, ast.FunctionDef) and n.name in gone)
+        ]
+        self.ok(f"{len(nodes)} nodes scanned", len(nodes) > 0)
+        self.ok(
+            "no table or locator of its own", not found, [ast.dump(n) for n in found]
+        )
+        tables = [
+            ast.unparse(n)
+            for n in tree.body
+            if isinstance(n, ast.Assign)
+            and "re.compile" in ast.unparse(n.value)
+            and re.search(r"python|node", ast.unparse(n.value))
+        ]
+        self.ok("no module pattern naming an interpreter", not tables, tables)
+        pyproject = support.PLUGIN.parents[1] / "pyproject.toml"
+        text = pyproject.read_text(encoding="utf-8")
+        tool_table = cast("dict[str, dict[str, object]]", tomllib.loads(text)["tool"])
+        contracts = cast(
+            "list[dict[str, object]]", tool_table["importlinter"]["contracts"]
+        )
+        layers = [
+            n.strip()
+            for c in contracts
+            if c.get("type") == "layers"
+            for layer in cast("list[str]", c["layers"])
+            for n in layer.split("|")
+        ]
+        self.ok("spawns is a layer of the import contract", "spawns" in layers, layers)
+        tool = shutil.which("lint-imports")
+        if tool is None:
+            self.skipTest("lint-imports is not on PATH; the arch gate runs it")
+        r = self.run_(
+            [tool, "--no-cache"],
+            cwd=pyproject.parent,
+            env={"PYTHONPATH": str(support.SCRIPTS)},
+            merge=True,
+        )
+        self.ok("the import contract holds", r.code == 0 and "0 broken" in r.out, r.out)
+
+    def test_hold_text(self) -> None:
+        """AC-P14-3-29: a hold on a part that may not push names both ways to rerun it.
+
+        Only a push git's own words show gets the plain-push advice and the bypass line;
+        a guard that fails ends with the same two-branch sentence.
+        """
+        import push_guard  # the hook imports it lazily (TID253)
+
+        two = push_guard.TWO_BRANCH
+        self.ok(
+            "the two-branch sentence",
+            two
+            == "If this command does not push, run the part named above in a command "
+            "of its own; if it pushes, push with plain `git push <remote> <refs>` in a "
+            "command of its own.",
+            two,
+        )
+        r = self.guard(
+            HELD,
+            self.R,
+            "node -e \"require('child_process').execSync('git push origin main')\"",
+        )
+        self.ok(
+            "a walker form: two branches, no bypass",
+            two in r.out and "DSP_SKIP_PUSH_GUARD" not in r.out,
+            r.out,
+        )
+        r = self.guard(HELD, self.R, "git status && git push origin main")
+        self.ok(
+            "a push git's words show: plain push and the bypass",
+            "Run it as plain" in r.out
+            and "DSP_SKIP_PUSH_GUARD=1" in r.out
+            and two not in r.out,
+            r.out,
+        )
+        stdin = json.dumps(
+            {"tool_input": {"command": "git push origin main"}, "cwd": str(self.R)}
+        )
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import push_guard as g\n"
+            'def boom(*a): raise OSError("injected")\n'
+            "g.walk = boom; sys.exit(g.main())"
+        )
+        r = self.run_(
+            [support.PY, "-c", code, support.SCRIPTS], input=stdin, merge=True
+        )
+        self.ok(
+            "a guard that fails ends with the two-branch sentence",
+            r.code == HELD
+            and grep(r.out, "the guard failed on this command")
+            and two in r.out,
+            r.out,
         )
 
 
