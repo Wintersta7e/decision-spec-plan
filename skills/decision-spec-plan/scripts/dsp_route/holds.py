@@ -16,17 +16,19 @@ from collections.abc import Iterable, Mapping
 import shell_cmd
 
 from .common import (
+    ASKED_HOLDS,
     EDITS,
     EXEC,
     HUNT,
     LEDGER_CHECKS,
     PLAN_ID,
+    ROUTE_WIDE,
     SCRIPT,
-    SLACK,
     Budget,
     RegistryEntry,
     RouteArgs,
     StrPath,
+    answered_line,
     as_dict,
     budgets,
     checked,
@@ -43,9 +45,11 @@ from .transcript import (
     context,
     ended_run,
     finished_spans,
+    first_finished,
     leads,
     session_transcripts,
     subagent_transcripts,
+    turn_results,
 )
 
 
@@ -92,6 +96,10 @@ READER_SHORT = {"file": "C"}
 # what splits a program text into the words a marker mode is looked for in
 TEXT_WORDS = re.compile(r"[\s'\"`,;()\[\]{}]+")
 EXCERPT = 100
+# the ledger hold lists this many of a round's failing lines; the check lists the rest
+LEDGER_LINES = 10
+# how the ledger hold opens in the tool_result of the dispatch it denied
+LEDGER_HELD = "route_state.py (hook): the decision ledger fails"
 
 
 def _base(path: str) -> str:
@@ -423,12 +431,31 @@ def ledger_hold(event: Mapping[str, object], entry: RegistryEntry) -> str | None
         for i in sorted(d.glob("*/00-index.md"))
         if ledger.get(f"{phase}/{i.parent.name}", True)
     ]
-    held = [
-        f"the decision ledger fails `{script} {r}` — fix each line, then dispatch:\n"
-        + fails
-        for r in rounds
-        if (r / "00-index.md").exists() and (fails := round_fails(r, marker))
-    ]
+    held: list[str] = []
+    told: list[str] | None = None
+    for r in rounds:
+        if not (r / "00-index.md").exists():
+            continue
+        if not (fails := round_fails(r, marker, coverage=False)):
+            continue
+        if told is None:
+            told = [
+                t
+                for t in turn_results(str(event.get("session_id") or ""))
+                if LEDGER_HELD in t
+            ]
+        # the turn's earlier hold listed this round: its lines are in the lead's view
+        if any(f"`{script} {r}`" in t for t in told):
+            held.append(f"the decision ledger still fails {script} {r} (listed above)")
+            continue
+        lines = fails.splitlines()
+        more = len(lines) - LEDGER_LINES
+        held.append(
+            f"the decision ledger fails `{script} {r}` — fix each line, then "
+            "dispatch:\n"
+            + "\n".join(lines[:LEDGER_LINES])
+            + (f"\nand {more} more; run {script} {r}" if more > 0 else "")
+        )
     return "\n".join(held) or None
 
 
@@ -484,10 +511,13 @@ def review_hold(entry: RegistryEntry) -> str | None:
     return "\n".join(held) or None
 
 
-def round_fails(r: pathlib.Path, marker: Mapping[str, object]) -> str | None:
+def round_fails(
+    r: pathlib.Path, marker: Mapping[str, object], *, coverage: bool = True
+) -> str | None:
     """Return decision_check.py's output on round r when it fails, else None.
 
-    A review's range is read in the route's repository (F104).
+    A review's range is read in the route's repository (F104); `coverage` False leaves
+    a review's Coverage unchecked.
     """
     import decision_check
 
@@ -500,7 +530,8 @@ def round_fails(r: pathlib.Path, marker: Mapping[str, object]) -> str | None:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         code = decision_check.main(
-            [str(r), "--rung", str(marker.get("rung") or "M"), *legacy, *repo]
+            [str(r), "--rung", str(marker.get("rung") or "M"), *legacy, *repo],
+            coverage=coverage,
         )
     return out.getvalue().strip() if code == 1 else None
 
@@ -573,17 +604,39 @@ def _unanswered(event: Mapping[str, object], b: Budget, head: str, record: str) 
             if b.get("session") != event.get("session_id")
             else "."
         )
+        + f" Their answer counts when the question holds {ASKED_HOLDS}."
     )
+
+
+def _told(
+    marker: Mapping[str, object], found: list[Budget], paths: Iterable[pathlib.Path]
+) -> bool:
+    """Return whether the latest record is told, not asked: at S, with no base choice.
+
+    The first record, or one made before the route's first `exec-` agent finished, as
+    the ETA reads finished task groups. A base choice, and a raise after a return, are
+    asked at every rung: a re-record once reset the 125% window unasked (F74).
+    """
+    b = found[-1]
+    if marker.get("rung") != "S" or b.get("base"):
+        return False
+    if len(found) == 1:
+        return True
+    first = first_finished(paths, EXEC)
+    return first is None or b["at"] < first
 
 
 def gate_dispatch(event: Mapping[str, object], entry: RegistryEntry) -> int:
     """Hold an `exec-` or `hunt-` dispatch to the budget; give an `exec-` one its ETA.
 
     Held until the route's budget is recorded and the user answered it in the lead
-    session that recorded it — at S, the first record is enough — and once the route's
-    spend since its first record passes 125% of the latest total (execution.md,
-    F74); an allowed one gets its ETA (F83). One budget a route: a hand-over to a new
-    lead session keeps it (F74).
+    session that recorded it — at S, a record made before the first task group
+    returned is enough — and once the route's spend since its first record passes 125%
+    of the latest total (execution.md, F74); an allowed one gets its ETA (F83). One
+    budget a route: a hand-over to a new lead session keeps it (F74). Under the user's
+    live budget grant a figure at or below its ceiling needs no answer, and the hold
+    comes past that ceiling instead. A raise not yet answered holds only past the line
+    the last answered figure set, or the grant's ceiling.
 
     Returns:
         The hook's exit code, always 0.
@@ -603,8 +656,10 @@ def gate_dispatch(event: Mapping[str, object], entry: RegistryEntry) -> int:
             "tell them and go on (execution.md)."
         )
     b = found[-1]
+    # a route-wide record counts every phase's agents
+    scope = found[0]["phase"]
     name = str(_tool_input(event).get("name") or "")
-    if phases(name) - {str(phase)}:
+    if scope != ROUTE_WIDE and phases(name) - {str(phase)}:
         # spend() leaves another phase's agents out, so one dispatched here would run
         # uncounted
         return deny(
@@ -615,31 +670,54 @@ def gate_dispatch(event: Mapping[str, object], entry: RegistryEntry) -> int:
     head = f"budget '{b['label']}' ({b['estimate']:g}M, recorded {b['at']})"
     if held := base_hold(event, entry["planning_dir"], route, found):
         return deny(f"{head}: {held}")
-    # at S the first figure is told, not asked; a raise or a base choice is asked at
-    # every rung: a re-record once reset the 125% window unasked (F74)
-    told = len(found) == 1 and not b.get("base") and marker.get("rung") == "S"
-    if not (b.get("answered") or told):
+    from . import grants  # lazily (TID253)
+
+    # a figure at or under the user's granted ceiling is told, and the ceiling
+    # replaces the 125% line; a record past it is asked as without a grant
+    g = grants.budget_grant(marker)
+    top = grants.ceiling(g, found) if g else None
+    under = (
+        f"grant {g.get('id')}'s ceiling of {top:g}M"
+        if g and top is not None and b["estimate"] <= top
+        else ""
+    )
+    # a kept answer's line is the figure the user answered, never the kept one's
+    line = top if under and top is not None else answered_line(b)
+    pending = False
+    if not (b.get("answered") or under or _told(marker, found, paths)):
         answered = _answer(event, b)
-        if not answered:
-            return deny(_unanswered(event, b, head, record))
-        if answered != b["at"]:
+        if answered and answered != b["at"]:
             # a user's answer is kept with the record, so a hand-over to a new lead
             # session asks nothing again; a headless session's pass is its own and is
             # never kept
             save_budget(entry["planning_dir"], marker, {**b, "answered": answered})
+        # an unanswered raise holds only past the line the user's last answer set
+        kept = None if answered else grants.pending_line(marker, found)
+        if not answered and kept is None:
+            return deny(_unanswered(event, b, head, record))
+        line, pending = (line, False) if kept is None else (kept, True)
     # one budget a route: spend counts from its first record, and a raise moves only
     # the ceiling, never the base (F74)
-    used = spend(paths, found[0]["at"], phase)
-    if used > b["estimate"] * 1e6 * SLACK:
+    used = spend(paths, found[0]["at"], scope)
+    if used > line * 1e6:
         return deny(
-            f"{head}: {used / 1e6:.1f}M spent since the first record "
-            f"({found[0]['at']}) — more than 25% over. Record the route's new total "
+            _unanswered(event, b, head, record)
+            if pending
+            else f"{head}: {used / 1e6:.1f}M spent since the first record "
+            f"({found[0]['at']}) — {f'past {under}' if under else 'more than 25% over'}"
+            f". Record the route's new total "
             f"with {record}, tell the user what ran over and why, and wait for their "
             "answer (F74)."
         )
-    # an ETA is task-group arithmetic: a hunt gets none
-    if not name.startswith(HUNT):
-        emit("PreToolUse", eta(paths, name, entry["planning_dir"]))
+    if pending:
+        emit(
+            "PreToolUse",
+            f"the pending raise to {b['estimate']:g}M is still to be asked",
+        )
+    # an ETA is task-group arithmetic: only an `exec-` dispatch gets one, and only
+    # with a finished agent of its kind to measure it on
+    if name.startswith(EXEC) and (told := eta(paths, name, entry["planning_dir"])):
+        emit("PreToolUse", told)
     return 0
 
 
@@ -668,13 +746,15 @@ def gate_minutes(planning_dir: StrPath, lane: str) -> tuple[float, float] | None
 def eta(
     paths: Iterable[pathlib.Path], name: str, planning_dir: StrPath | None = None
 ) -> str:
-    """Return the `exec-` dispatch `name`'s ETA (F83).
+    """Return the `exec-` dispatch `name`'s ETA (F83), "" with no figure to give.
 
     The median minutes of the route's finished agents of its kind — integrators
     (`exec-wave*`) or task groups — its lane's first, and the minutes of the gates its
-    lane's plan names.
+    lane's plan names. With no finished agent of its kind there is no ETA: the gates'
+    minutes alone are no figure for the group.
     """
-    return eta_work(paths, name) + gates_line(planning_dir, lane_of(name))
+    work = eta_work(paths, name)
+    return work + gates_line(planning_dir, lane_of(name)) if work else ""
 
 
 def gates_line(planning_dir: StrPath | None, lane: str | None) -> str:
@@ -691,7 +771,10 @@ def gates_line(planning_dir: StrPath | None, lane: str | None) -> str:
 
 
 def eta_work(paths: Iterable[pathlib.Path], name: str) -> str:
-    """Return the ETA's median minutes of the route's finished agents of its kind."""
+    """Return the ETA's median minutes of the route's finished agents of its kind.
+
+    "" while none has finished: a line that only says so told the user nothing.
+    """
     wave = name.startswith(EXEC + "wave")
     kind = "integrator" if wave else "task group"
     spans = [
@@ -703,22 +786,19 @@ def eta_work(paths: Iterable[pathlib.Path], name: str) -> str:
     ]
     route = [m for _, m in spans]
     if not route:
-        return (
-            f"ETA {name}: none yet — no {kind} of this route has finished. Tell the "
-            "user so with this dispatch (F83)."
-        )
+        return ""
     lane = lane_of(name)
     mine = [m for own, m in spans if lane and own == lane]
     n = len(mine or route)
     finished = f"{n} finished {kind}{'' if n == 1 else 's'}"
     source = (
-        f"lane {lane}'s {finished} (the route's {len(route)}: "
-        f"{statistics.median(route):.0f} min)"
+        f"the lane median of lane {lane}'s {finished} (route median "
+        f"{statistics.median(route):.0f} min of {len(route)})"
         if mine
-        else f"the route's {finished}"
+        else f"the route median of its {finished}"
     )
     return (
-        f"ETA {name}: about {statistics.median(mine or route):.0f} min, the median of "
-        f"{source}. Tell the user with this dispatch: this ETA and, for a lane, this × "
-        "its groups left (F83)."
+        f"ETA {name}: about {statistics.median(mine or route):.0f} min, {source}. "
+        "Tell the user with this dispatch: this ETA and, for a lane, this × its groups "
+        "left (F83)."
     )

@@ -378,7 +378,8 @@ class Budget(support.Route):
         _ = self.hook("deny:has not answered", self.dispatch("exec-p1-01-a", "t1"))
         self.append(lead, support.said(1, "w1: 10M — go ahead?"), human(1))
         _ = self.hook(
-            "/^ETA exec-p1-01-a: none yet — no task group of this route has finished/",
+            # no task group has finished: no ETA line, nothing printed
+            "silent",
             self.dispatch("exec-p1-01-a", "t1"),
         )
         _ = self.activate_route()
@@ -400,7 +401,7 @@ class Budget(support.Route):
         # stop ended is no overrun (F74)
         for i in range(1, 7):
             self.append(lead, sent(2, f"t{i}", f"exec-p1-0{i}-a"))
-        _ = self.hook("/^ETA exec-p1-07-a/", self.dispatch("exec-p1-07-a", "t7"))
+        _ = self.hook("silent", self.dispatch("exec-p1-07-a", "t7"))
         # a hunt within the budget goes out with no ETA: that is task-group arithmetic;
         # where bubblewrap cannot run, the lead is told what find-only rests on
         bwrap = self.bwrap_shim(self.T / "bwrap-ok", 0)
@@ -414,7 +415,7 @@ class Budget(support.Route):
         _ = self.budget("w2", "--estimate", "0.01", "--groups", "9")
         self.append(lead, support.said(1, "w2: 0.01M?"), human(1))
         self.append(lead, used(2, "u1", 11000))
-        _ = self.hook("/^ETA exec-p1-06-a/", self.dispatch("exec-p1-06-a", "t6"))
+        _ = self.hook("silent", self.dispatch("exec-p1-06-a", "t6"))
         self.append(lead, used(2, "u2", 2000))
         _ = self.hook(
             "deny:budget .w2. .*0.0M spent since the first record .* more than 25% "
@@ -468,7 +469,7 @@ class Budget(support.Route):
             self.dispatch("exec-p1-07-a", "t7"),
         )
         self.append(s9, support.said(2, "w3: 50M?"), human(2))
-        _ = self.hook("/^ETA exec-p1-07-a/", self.dispatch("exec-p1-07-a", "t7"))
+        _ = self.hook("silent", self.dispatch("exec-p1-07-a", "t7"))
         # an agent named for another phase is that phase's work, left out of this spend
         _ = self.hook(
             "deny:exec-p9-01-a names another phase than this route's phase 1",
@@ -481,9 +482,10 @@ class Budget(support.Route):
         _ = shutil.copy(reg / "s1.json", reg / "s8.json")
         _ = self.write(s8, "")
         time.sleep(1)
-        _ = self.budget("w3h", "--estimate", "50", "--groups", "9", session="s8")
+        # a raise past the band of w3's answer, so no answer is copied into it
+        _ = self.budget("w3h", "--estimate", "60", "--groups", "9", session="s8")
         _ = self.hook(
-            "/^ETA exec-p1-07-a/",
+            "silent",
             ev(
                 "PreToolUse",
                 "s8",
@@ -491,7 +493,12 @@ class Budget(support.Route):
                 f'"tool_use_id":"t7","transcript_path":"{s8}"',
             ),
         )
-        _ = self.hook("deny:has not answered", self.dispatch("exec-p1-07-a", "t7"))
+        # here the raise is still unanswered: it passes only under the line w3's
+        # answer set
+        _ = self.hook(
+            "/the pending raise to 60M is still to be asked/",
+            self.dispatch("exec-p1-07-a", "t7"),
+        )
         self.ok(
             "a headless session's pass is not kept with the budget",
             not self.budgets()[-1].get("answered"),
@@ -507,111 +514,126 @@ class Budget(support.Route):
         time.sleep(4)  # past the answers stamped up to 3 s ahead above
         self.append(lead, endturn(-2))
         self.append(lead, human(-1))
-        _ = self.budget("w4", "--estimate", "50", "--groups", "9")
-        _ = self.hook("deny:has not answered", self.dispatch("exec-p1-07-a", "t7"))
+        # each figure lies past the band of the last answered one, so it is asked; while
+        # unasked it passes only under the line w3's answer set
+        _ = self.budget("w4", "--estimate", "70", "--groups", "9")
+        _ = self.hook(
+            "/the pending raise to 70M is still to be asked/",
+            self.dispatch("exec-p1-07-a", "t7"),
+        )
         # an answer to another question in the turn is no answer to the figure
         self.append(lead, auq(-1, "Which lane runs first, p1-01 or p1-02?"))
-        out = self.budget("w4b", "--estimate", "50", "--groups", "9").out
+        out = self.budget("w4b", "--estimate", "70", "--groups", "9").out
         self.ok(
             "--budget: an answer to another question does not approve the figure",
             support.grep(out, "Tell the user this figure"),
             out,
         )
         # a non-ASCII sign before the figure
-        self.append(lead, auq(-1, "Wave w5: ≈50M for 9 exec- agents — go ahead?"))
-        out = self.budget("w5", "--estimate", "50", "--groups", "9").out
+        self.append(lead, auq(-1, "Wave w5: ≈70M for 9 exec- agents — go ahead?"))
+        out = self.budget("w5", "--estimate", "70", "--groups", "9").out
         self.ok(
             "--budget after an answer in the turn says so",
             support.grep(out, "answered your question at .*earlier in this turn"),
             out,
         )
-        _ = self.hook("/^ETA exec-p1-07-a/", self.dispatch("exec-p1-07-a", "t7"))
+        _ = self.hook("silent", self.dispatch("exec-p1-07-a", "t7"))
         self.append(lead, endturn(0))
-        _ = self.budget("w6", "--estimate", "50", "--groups", "9")
-        _ = self.hook("deny:has not answered", self.dispatch("exec-p1-07-a", "t7"))
-        # at S only the first figure is told (OneBudget): a raise is asked, as a
-        # re-record once reset the 125% window unasked (F74)
+        _ = self.budget("w6", "--estimate", "90", "--groups", "9")
+        _ = self.hook(
+            "/the pending raise to 90M is still to be asked/",
+            self.dispatch("exec-p1-07-a", "t7"),
+        )
+        # at S a raise before the route's first task group returned is told, not asked
+        # (OneBudget asks one after a return)
         _ = self.activate_route("--rung", "S")
-        out = self.budget("s1-round", "--estimate", "50").out
+        out = self.budget("s1-round", "--estimate", "100").out
         self.ok(
-            "--budget on a raise at S asks",
-            support.grep(out, "Ask exactly")
-            and not support.grep(out, "At S, tell the user"),
+            "--budget on a raise at S before a return tells",
+            support.grep(out, "At S, tell the user")
+            and not support.grep(out, "Ask exactly"),
             out,
         )
-        _ = self.hook("deny:has not answered", self.dispatch("exec-p1-07-a", "t7"))
-        self.append(lead, support.said(1, "s1-round: 50M?"), human(1))
-        _ = self.hook("/^ETA exec-p1-07-a/", self.dispatch("exec-p1-07-a", "t7"))
+        _ = self.hook("silent", self.dispatch("exec-p1-07-a", "t7"))
+        self.append(lead, support.said(1, "s1-round: 100M?"), human(1))
+        _ = self.hook("silent", self.dispatch("exec-p1-07-a", "t7"))
         # the lane's plan names its gates' minutes: the ETA carries them (F83)
         _ = self.write(
             plan / "plans/p1-07-a.md",
             "## Gates\n| Gate | Command | Minutes | Runs |\n|---|---|---|---|\n"
             "| unit | `npm test` | 3 | group |\n| e2e | `npm run e2e` | 45 | lead |\n",
         )
+        # one finished task group of the lane, so the ETA has a figure to carry them
+        self.fin("g7", "exec-p1-07-z", (-1200, -600), "end_turn")
         _ = self.hook(
             "/^ETA exec-p1-07-a: .* Its plan's gates: 3 min in the group that runs "
             "them, 45 min the lead's or CI's/",
             self.dispatch("exec-p1-07-a", "t7"),
         )
+        for f in self.HOME.glob(".claude/projects/p/s1/subagents/agent-g7.*"):
+            f.unlink()
         _ = self.activate_route("--rung", "M")
         _ = self.budget("w6", "--estimate", "50", "--groups", "9")
         self.append(lead, support.said(3, "w6: 50M?"), human(3))
+
+    def fin(
+        self,
+        agent: str,
+        name: str,
+        span: tuple[float, float],
+        stop: str,
+        start_stamp: str | int | None = None,
+    ) -> None:
+        """Agent `name` of s1, run over span, its last turn ended by stop."""
+        subagents = self.HOME / ".claude/projects/p/s1/subagents"
+        subagents.mkdir(parents=True, exist_ok=True)
+        start, end = span
+        first = {
+            "type": "user",
+            "timestamp": ts(start) if start_stamp is None else start_stamp,
+            "message": {"role": "user", "content": "go"},
+        }
+        last = {
+            "type": "assistant",
+            "timestamp": ts(end),
+            "message": {
+                "id": "m",
+                "stop_reason": stop,
+                "content": [{"type": "text", "text": "done"}],
+            },
+        }
+        _ = self.write(
+            subagents / f"agent-{agent}.jsonl",
+            jline(first) + "\n" + jline(last) + "\n",
+        )
+        _ = self.write(
+            subagents / f"agent-{agent}.meta.json",
+            f'{{"name":"{name}","agentType":"dsp-deep"}}\n',
+        )
 
     def etas_of_finished_agents(self) -> None:
         """A dispatch's ETA is the median of its kind's finished agents (F83)."""
         # an allowed dispatch's ETA: the median minutes of the route's finished agents
         # of its kind, its lane's first (F83)
         subagents = self.HOME / ".claude/projects/p/s1/subagents"
-        subagents.mkdir(parents=True)
-
-        def fin(
-            agent: str,
-            name: str,
-            span: tuple[float, float],
-            stop: str,
-            start_stamp: str | int | None = None,
-        ) -> None:
-            start, end = span
-            first = {
-                "type": "user",
-                "timestamp": ts(start) if start_stamp is None else start_stamp,
-                "message": {"role": "user", "content": "go"},
-            }
-            last = {
-                "type": "assistant",
-                "timestamp": ts(end),
-                "message": {
-                    "id": "m",
-                    "stop_reason": stop,
-                    "content": [{"type": "text", "text": "done"}],
-                },
-            }
-            _ = self.write(
-                subagents / f"agent-{agent}.jsonl",
-                jline(first) + "\n" + jline(last) + "\n",
-            )
-            _ = self.write(
-                subagents / f"agent-{agent}.meta.json",
-                f'{{"name":"{name}","agentType":"dsp-deep"}}\n',
-            )
-
+        fin = self.fin
         fin("f1", "exec-p1-08-a", (-7200, -6600), "end_turn")  # 10 min
         fin("f2", "exec-p1-08-b", (-6000, -4200), "end_turn")  # 30 min
         fin("f3", "exec-p1-09-a", (-7200, -3600), "end_turn")  # 60 min
         fin("f4", "exec-p1-08-c", (-5400, -60), "tool_use")  # still running
         fin("f5", "exec-wave1", (-3000, 4200), "end_turn")  # 120 min, an integrator
         _ = self.hook(
-            r"/^ETA exec-p1-08-d: about 20 min, the median of lane p1-08.s 2 finished "
-            r"task groups \(the route.s 3: 30 min\)/",
+            r"/^ETA exec-p1-08-d: about 20 min, the lane median of lane p1-08.s 2 "
+            r"finished task groups \(route median 30 min of 3\)/",
             self.dispatch("exec-p1-08-d", "t8"),
         )
         _ = self.hook(
-            r"/^ETA exec-p1-10-a: about 30 min, the median of the route.s 3 finished "
+            r"/^ETA exec-p1-10-a: about 30 min, the route median of its 3 finished "
             r"task groups\. Tell the user/",
             self.dispatch("exec-p1-10-a", "t9"),
         )
         _ = self.hook(
-            r"/^ETA exec-wave2: about 120 min, the median of the route.s 1 finished "
+            r"/^ETA exec-wave2: about 120 min, the route median of its 1 finished "
             r"integrator\./",
             self.dispatch("exec-wave2", "t10"),
         )
@@ -620,7 +642,7 @@ class Budget(support.Route):
         fin("f6", "exec-p1-11-a", (-600, -60), "end_turn", start_stamp="soon")
         fin("f7", "exec-p1-12-a", (-600, -60), "end_turn", start_stamp=123)
         _ = self.hook(
-            r"/^ETA exec-p1-10-a: about 30 min, the median of the route.s 3 finished "
+            r"/^ETA exec-p1-10-a: about 30 min, the route median of its 3 finished "
             r"task groups\./",
             self.dispatch("exec-p1-10-a", "t11"),
         )
@@ -674,7 +696,7 @@ class OneBudget(support.Route):
             support.said(-200, "w2: raise phase 1's total to 20M — go ahead?"),
             human(-100),
         )
-        _ = self.hook("/^ETA exec-p1-01-a/", self.dispatch())
+        _ = self.hook("silent", self.dispatch())
         # 11M after the raise: 26M since the first record is over 125% of 20M
         self.append(self.LEAD, used(-50, "u2", 11_000_000))
         _ = self.hook(
@@ -701,10 +723,31 @@ class OneBudget(support.Route):
         )
 
     def test_a_raise_at_s_needs_an_answer(self) -> None:
-        """AC-P12-1-2: at S only the first record goes on unanswered."""
+        """AC-P12-1-2: at S a raise after the first task group returned is asked.
+
+        [p14] AC-P14-2-18 widened "only the first record": a record made before the
+        route's first `exec-` agent finished is told as well.
+        """
         _ = self.activate_route("--rung", "S")
         self.records(self.record("w1", 10, -600))
-        _ = self.hook("/^ETA exec-p1-01-a/", self.dispatch())
+        _ = self.hook("silent", self.dispatch())
+        # the route's first task group returned before the raise was recorded
+        subagents = self.LEAD.parent / self.LEAD.stem / "subagents"
+        subagents.mkdir(parents=True)
+        # a finished group would give the class's other dispatches an ETA line
+        self.addCleanup(shutil.rmtree, subagents)
+        turns: tuple[dict[str, object], ...] = (
+            {"type": "user", "timestamp": ts(-500), "message": {"content": "go"}},
+            {
+                "type": "assistant",
+                "timestamp": ts(-400),
+                "message": {"id": "m", "stop_reason": "end_turn", "content": []},
+            },
+        )
+        _ = self.write(
+            subagents / "agent-f1.jsonl", "".join(jline(t) + "\n" for t in turns)
+        )
+        _ = self.write(subagents / "agent-f1.meta.json", '{"name":"exec-p1-00-a"}\n')
         self.records(self.record("w1", 10, -600), self.record("w2", 20, -300))
         _ = self.hook("deny:has not answered", self.dispatch())
         # a typed prompt with no figure told before it is no answer
@@ -737,9 +780,10 @@ class OneBudget(support.Route):
             self.LEAD,
             endturn(-5),
             human(-4),
-            auq(-3, "Which design: option A (15M of rework) or option B?"),
+            auq(-3, "Which design: option A (20M of rework) or option B?"),
         )
-        out = self.py(RS, "--budget", "w3", "--estimate", "15", session="s1").out
+        # past the band of w2's answer, so only an answer in this turn would clear it
+        out = self.py(RS, "--budget", "w3", "--estimate", "20", session="s1").out
         self.ok(
             "--budget after a design answer naming the figure asks",
             support.grep(out, "Ask exactly"),
@@ -946,16 +990,21 @@ class RouteOfItsOwn(support.Sandbox):
         # the successor of a group the context stop ended asked the user again (F74)
         self.hbudget("hw", "--estimate", "50", "--groups", "1")
         self.append(hlead, support.said(2, "hw: 50M?"), human(2))
-        _ = self.hook("/^ETA exec-p1-01-a/", self.hdispatch("exec-p1-01-a", "r2"))
+        _ = self.hook("silent", self.hdispatch("exec-p1-01-a", "r2"))
         self.append(hlead, sent(3, "r2", "exec-p1-01-a"))
-        _ = self.hook("/^ETA exec-p1-02-a/", self.hdispatch("exec-p1-02-a", "r3"))
+        _ = self.hook("silent", self.hdispatch("exec-p1-02-a", "r3"))
         # each gate fails on its own: a ledger check that raises still leaves the budget
         # hold
         time.sleep(4)  # past the records stamped up to 3 s ahead above
         self.append(hlead, endturn(3))  # a turn that did not tell the figure
-        self.hbudget("hw2", "--estimate", "50", "--groups", "4")
+        # a raise past the band of hw's answer: the budget gate still runs and says
+        # the raise is still to be asked
+        self.hbudget("hw2", "--estimate", "70", "--groups", "4")
         (decisions / "00-index.md").mkdir()
-        _ = self.hook("deny:has not answered", self.hdispatch("exec-p1-02-a", "r3"))
+        _ = self.hook(
+            "/the pending raise to 70M is still to be asked/",
+            self.hdispatch("exec-p1-02-a", "r3"),
+        )
         (decisions / "00-index.md").rmdir()
         # an arbiter saved in a Windows code page is read, not raised on
         _ = self.write(
@@ -1068,7 +1117,7 @@ class RouteOfItsOwn(support.Sandbox):
         _ = self.write(
             self.HOME / ".claude/projects/hk-other/o.jsonl", jline(other) + "\n"
         )
-        _ = self.hook("/^ETA exec-p1-04-a/", self.hdispatch("exec-p1-04-a", "r9"))
+        _ = self.hook("silent", self.hdispatch("exec-p1-04-a", "r9"))
 
         # a verifier prompt saved in a Windows code page is read, not raised on: raised,
         # the check let every edited verifier prompt through
@@ -1145,10 +1194,10 @@ class BaseMoved(support.Sandbox):
             _ = self.git("-C", clone, "fetch", "-q")
 
         _ = budget("w1")
-        _ = self.hook("/^ETA exec-p1-01-a/", dispatch())
+        _ = self.hook("silent", dispatch())
         # the route's own merge moves only the local base
         _ = self.git("-C", clone, "commit", "-q", "--allow-empty", "-m", "ours")
-        _ = self.hook("/^ETA exec-p1-01-a/", dispatch())
+        _ = self.hook("silent", dispatch())
         upstream()
         _ = self.hook(
             "deny:(?s)what this round was planned on moved.*base behind upstream "
@@ -1164,7 +1213,7 @@ class BaseMoved(support.Sandbox):
         )
         _ = self.hook("deny:base behind upstream", dispatch())
         _ = budget("w3", "--base", "catch-up")
-        _ = self.hook("/^ETA exec-p1-01-a/", dispatch())
+        _ = self.hook("silent", dispatch())
         # caught up to that move, not to the next one
         upstream()
         _ = self.hook("deny:main lacks 2 commits", dispatch())
@@ -1175,11 +1224,11 @@ class BaseMoved(support.Sandbox):
             dispatch(),
         )
         answer("w4")
-        _ = self.hook("/^ETA exec-p1-01-a/", dispatch())
+        _ = self.hook("silent", dispatch())
         # a later figure keeps the user's choice
         upstream()
         _ = budget("w5")
-        _ = self.hook("/^ETA exec-p1-01-a/", dispatch())
+        _ = self.hook("silent", dispatch())
 
 
 def _save_many(planning: Path, go: "multiprocessing.synchronize.Event", n: int) -> None:

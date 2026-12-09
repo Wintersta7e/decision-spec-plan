@@ -138,9 +138,9 @@ class Next(_Next):
             r.out,
         )
         self.ok(
-            "two calls, each with its ETA",
+            "two calls, no ETA before a task group finished",
             set(calls) == {"exec-p1-01-g1", "exec-p1-02-g1"}
-            and r.out.count("ETA exec-p1-0") == len(calls),
+            and "ETA exec-p1-0" not in r.out,
             r.out,
         )
         high = [n for n, c in calls.items() if c.get("effort") == "high"]

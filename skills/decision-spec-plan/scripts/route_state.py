@@ -169,6 +169,7 @@ from pathlib import Path
 # loaded on every path, the hook's too
 from dsp_route.common import (
     RouteArgs,
+    budgets,
     default_branch,
     marker_path,
     parser,
@@ -272,8 +273,8 @@ def grants_extra(a: RouteArgs) -> list[str]:
     marker = read_marker(path) if path else None
     if path is None or not marker or "grants" not in marker:
         return []
-    run = str(marker.get("run") or "")
-    return grants.grants_line(marker, None, grants.uses(path, run))
+    run, found = str(marker.get("run") or ""), budgets(a.planning_dir, marker, a.phase)
+    return grants.grants_line(marker, None, grants.uses(path, run), found)
 
 
 def main() -> int:

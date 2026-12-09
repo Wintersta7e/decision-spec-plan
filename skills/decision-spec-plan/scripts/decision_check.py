@@ -584,8 +584,12 @@ def write_verifier(
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Check the ledger, or with --verifier write a verifier's prompt; exit status."""
+def main(argv: Sequence[str] | None = None, *, coverage: bool = True) -> int:
+    """Check the ledger, or with --verifier write a verifier's prompt; exit status.
+
+    `coverage` False leaves a review's Coverage unchecked: a dispatch needs the
+    rulings, and only the review's post rests on what it read.
+    """
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -615,7 +619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     fails += dimensions(index)
     fails += [] if a.legacy else decisions(index)
     fails += dispositions(d, index, a.rung, ids)
-    fails += review_coverage(index, a.repo or str(d))
+    fails += review_coverage(index, a.repo or str(d)) if coverage else []
     for f in fails:
         print(f"FAIL  {f}")
     print(f"decision_check: {len(fails)} failure(s) in {d}")

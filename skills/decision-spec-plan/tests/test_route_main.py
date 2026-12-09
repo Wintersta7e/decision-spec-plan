@@ -142,7 +142,8 @@ class TwoRoutes(support.Route):
         # 5M by the first route's other lead
         self.append(home / ".claude/projects/p/s9.jsonl", used(2, "u9", 5000000))
         _ = self.hook(
-            "/^ETA exec-p4-01-a/",
+            # allowed, and no ETA before a task group finished
+            "silent",
             ev(
                 "PreToolUse",
                 "s5",
