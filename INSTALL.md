@@ -29,6 +29,26 @@ delete `.git/hooks/pre-push` and rename `pre-push.dsp-orig` back.
 `route_state.py --gate-only` installs the same hook with only the push gate on, no route (README,
 Just the gate); `--gate-only --off` turns it off.
 
+**Allow lines**: `--activate` prints one allow rule per script of the skill, only the ones your
+settings lack (`~/.claude/settings.json`, the project's `.claude/settings.json` or
+`.claude/settings.local.json`); add them under `permissions.allow`. Auto mode does not apply a
+broad `python3` allow to an interpreter call, so each script needs its own. For the
+skills-directory install they read as below, where `<home>` is your absolute home directory: the
+print uses the absolute path, and a rule written with `~` is matched as text, so it would not
+cover that command. A marketplace install prints its own path.
+
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/apply_markers.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/criteria_check.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/decision_check.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/dsp_monitor.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/gate.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/plan_lint.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/push_guard.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/route_state.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/scope_check.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/test_check.py *)
+    Bash(python3 <home>/.claude/skills/decision-spec-plan/scripts/usage_report.py *)
+
 **Upgrading**: the copy overwrites `agents/dsp-*.md`, so save each file's `tools:` line first if you
 edited it, and put it back after. A file this package no longer ships stays behind: compare
 `ls -R ~/.claude/skills/decision-spec-plan` with the package. Then run the hook suite (last
