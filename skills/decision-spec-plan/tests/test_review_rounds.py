@@ -20,6 +20,7 @@ from typing_extensions import override
 
 import support
 from support import PY, RS, ev, human, jline, ts, used
+from test_route_budget import teammate_idle
 
 PYPROJECT = support.PLUGIN.parents[1] / "pyproject.toml"
 HEADS = 5  # the HEADs the parallel records go to, two seats each
@@ -425,6 +426,79 @@ class RoundCap(Rounds):
             == [("?", 2)],
             got,
         )
+
+    def message(self, to: str) -> str:
+        """A PreToolUse of the lead's SendMessage call to agent to."""
+        return ev(
+            "PreToolUse",
+            "s1",
+            '"tool_name":"SendMessage",'
+            f'"tool_input":{{"to":"{to}","message":"go on"}},'
+            f'"tool_use_id":"m1","transcript_path":"{self.LEAD}"',
+        )
+
+    def test_message_assignment(self) -> None:
+        """AC-P14-4-5: a message to a closed round's seat is a review round, capped."""
+        heads = self.rounds_at(2, "rev-a", "rev-b")
+        heads.append(self.new_head())
+        _ = self.allowed(self.message("rev-a"))
+        got = self.recorded()
+        self.ok("its round open: nothing counted", len(got) == len(heads) - 1, got)
+        # the verdict written after round 2 began, before this message
+        _ = self.write(self.P / "reviews/p1-push2-verdict.md", "blocking=1\n")
+        for seat in ("rev-a", "rev-b"):
+            _ = self.allowed(self.message(seat))
+        got = self.recorded()
+        self.ok(
+            "its round closed: a new round at HEAD, both seats in it",
+            [r["head"] for r in got] == heads
+            and (got[-1]["stem"], got[-1]["seats"]) == ("p1-push2", ["rev-a", "rev-b"]),
+            got,
+        )
+        _ = self.new_head()
+        _ = self.verdict("p1-push2", 1)
+        _ = self.hook(DENIED, self.message("rev-a"))
+        got = self.recorded()
+        self.ok("the held message records nothing", len(got) == len(heads), got)
+        # a recipient its own check refuses gets that deny, not the cap's
+        lead = self.LEAD.read_bytes()
+        self.addCleanup(self.LEAD.write_bytes, lead)
+        ended = {"completedStatus": "failed", "failureReason": "its run failed"}
+        self.append(
+            self.LEAD, teammate_idle(-30, "rev-b", idleReason="failed", **ended)
+        )
+        _ = self.hook("deny:rev-b stopped for good", self.message("rev-b"))
+        self.seat_spend("rev-a", 150_001)
+        _ = self.hook(
+            "deny:rev-a is a pre-push review seat at 150k", self.message("rev-a")
+        )
+
+    def test_role_keyed_holds(self) -> None:
+        """AC-P14-4-10: a recorded seat meets the seat hold, a review the budget."""
+        _ = self.rounds_at(1, "rev-a")
+        self.seat_spend("rev-a", 150_001)
+        _ = self.hook(
+            "deny:rev-a is a pre-push review seat at 150k", self.message("rev-a")
+        )
+        _ = self.hook("silent", self.message("rev-c"))
+        budget = self.P / "route-budget.json"
+        self.addCleanup(budget.write_bytes, budget.read_bytes())
+        budget.unlink()
+        _ = self.new_head()
+        _ = self.hook("deny:phase 1 has no budget", self.review("rev-b", "p1-push2"))
+        got = self.recorded()
+        self.ok("the held review records nothing", len(got) == 1, got)
+        subagents = self.LEAD.parent / self.LEAD.stem / "subagents"
+        _ = self.write(subagents / "agent-r2.meta.json", jline({"name": "rev-b"}))
+        _ = self.write(subagents / "agent-r2.jsonl", human(-60) + "\n")
+        write = ev(
+            "PreToolUse",
+            "s1",
+            '"agent_id":"r2","tool_name":"Bash",'
+            '"tool_input":{"command":"git commit -q --allow-empty -m x"},'
+            f'"transcript_path":"{self.LEAD}"',
+        )
+        _ = self.hook("silent", write)
 
     def test_round_three_line(self) -> None:
         """AC-P14-4-8: round 3's dispatches are told to review only the delta."""

@@ -70,7 +70,7 @@ glob or a computed path. It reads what a command says, not why.
 | A route agent's write to a route marker is refused, the deny naming what matched: route_state.py --activate/--end/--gate-rule/--gate-unrule/--install-pre-push (any abbreviation), a `>` redirect to a marker file, a marker file as a word or an option's value (`--log-file=<marker>`) of a program that is no reader (`cat`, `jq`, `grep` … read it; `xxd`, `less`, `rg` and `file` with `-C` can write a file or run a program, so are none), a Python string, module or stdin in a call naming route_state and one of those modes, or an edit of the marker | Reads the parsed command and the edited path, its symlinks followed; a check that raises lets the call run. Not seen: a renamed copy of the script; a program, or a `-c` body, that builds the script's or the marker's name or a mode word, or writes the marker itself; a hard link made earlier under another name. The check catches an agent's mistake; it is not a sandbox |
 | An agent ending its turn while its own background job runs is sent back, twice per job at most | Reads the agent's transcript |
 | A task group past 200k context is told to finish and return | Reads the agent's transcript |
-| The lead's message to a pre-push review seat past 150k context is refused | Reads the seat's transcript by name; a seat it cannot find passes |
+| The lead's message to a pre-push review seat past 150k context is refused | Reads the seat's transcript by name, a seat being a pre-push pair name or a name the review-rounds record holds; a seat it cannot find passes |
 | The lead's `exec-` dispatches wait while `decision_check.py` fails | Only for a phase whose index did not exist at its first `--activate` |
 
 ## When a hook itself fails
