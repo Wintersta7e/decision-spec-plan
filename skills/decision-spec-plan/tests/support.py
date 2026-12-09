@@ -24,6 +24,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Callable, Iterable, Mapping
@@ -39,6 +40,8 @@ from typing import (
     cast,
     overload,
 )
+from wsgiref.simple_server import WSGIRequestHandler, make_server
+from wsgiref.types import StartResponse, WSGIEnvironment
 
 # typing.override is 3.12+; the tests need dev-only packages anyway (pytest)
 from typing_extensions import override
@@ -1004,6 +1007,75 @@ def free_ports(n: int) -> int:
             return first
     msg = f"no {n} free ports in a row"
     raise AssertionError(msg)
+
+
+class _QuietHandler(WSGIRequestHandler):
+    """A request handler that logs nothing."""
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        """Log nothing."""
+
+
+def git_http_server(root: Path) -> tuple[str, Callable[[], None]]:
+    """Serve the bare repositories under root by git's smart HTTP on 127.0.0.1.
+
+    A wsgiref server on a free port, in a daemon thread, runs `git http-backend` once
+    per request. Returns the base URL `http://127.0.0.1:<port>/` and a function that
+    stops the server. A bare repository takes pushes with `http.receivepack true`.
+    Known limit: no chunked request bodies — git sends one only past http.postBuffer
+    (1 MiB), and the fixtures push one small commit.
+    """
+
+    def app(environ: WSGIEnvironment, start_response: StartResponse) -> list[bytes]:
+        length = int(str(environ.get("CONTENT_LENGTH") or 0))
+        stream = cast("IO[bytes]", environ["wsgi.input"])
+        body = stream.read(length) if length else b""
+        cgi = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_PROJECT_ROOT": str(root),
+            "GIT_HTTP_EXPORT_ALL": "1",
+            "REQUEST_METHOD": str(environ.get("REQUEST_METHOD") or "GET"),
+            "PATH_INFO": str(environ.get("PATH_INFO") or ""),
+            "QUERY_STRING": str(environ.get("QUERY_STRING") or ""),
+            "CONTENT_TYPE": str(environ.get("CONTENT_TYPE") or ""),
+            "CONTENT_LENGTH": str(len(body)),
+            "REMOTE_ADDR": str(environ.get("REMOTE_ADDR") or "127.0.0.1"),
+            # git compresses a request body past 1 KiB; http-backend inflates it
+            "HTTP_CONTENT_ENCODING": str(environ.get("HTTP_CONTENT_ENCODING") or ""),
+        }
+        out = subprocess.run(
+            [GIT[0], "http-backend"],
+            input=body,
+            env=cgi,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        ).stdout
+        head, payload = ([*re.split(rb"\r?\n\r?\n", out, maxsplit=1), b""])[:2]
+        status = "200 OK"
+        headers: list[tuple[str, str]] = []
+        for line in head.decode("latin-1").splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = value.strip()
+            elif name:
+                headers.append((name, value.strip()))
+        _ = start_response(status, headers)
+        return [payload]
+
+    server = make_server("127.0.0.1", 0, app, handler_class=_QuietHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def stop() -> None:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+    return f"http://127.0.0.1:{server.server_port}/", stop
 
 
 class MonitorSandbox(Route):

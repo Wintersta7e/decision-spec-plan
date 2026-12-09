@@ -9,6 +9,10 @@ that names no CI harness, whose first `sha=` line, within its first 20 lines (co
 a build may print first), is `sha=<that commit> dirty=0` and whose last `exit=` line is
 `exit=0`. A clean log of another commit counts when its `tree=` field (gate.py writes
 it) is that commit's tree: a reword or a merge that changed no file gates nothing new.
+A push to a near host needs no gate or harness log when every URL git pushes to, its
+rewrites applied, is http(s) to loopback or the WSL host with no proxy in the
+environment or git's config and no curl resolve override (near_push) — a port that
+forwards to a far host reads as near, a known limit.
 
 A rebase that changed no patch counts as its gated head. For a commit C with no log of
 its own, the guard takes each passing log's head G whose subject is C's (the newest 5),
@@ -3341,6 +3345,76 @@ def _push_specs(rest: list[str]) -> list[str]:
     return specs
 
 
+def _no_verify(args: Sequence[str]) -> bool:
+    """Return whether a push's words hold `--no-verify`.
+
+    git reads an unambiguous abbreviation as the option: `--no-veri` is `--no-verify`.
+    """
+    return any(a.startswith("--no-v") and "--no-verify".startswith(a) for a in args)
+
+
+# the variables that send curl's requests through a proxy (`no_proxy` only narrows them)
+PROXY_VARS = (
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+)
+NEAR = (
+    "[push_guard] {ref}: push to {url}: near host ({kind}), not gated — no gate or "
+    "harness log needed"
+)
+
+
+def _config_unset(repo: str, env: Mapping[str, str], *args: str) -> bool:
+    """Return whether `git config <args>` in repo finds no value, or an empty one.
+
+    A config git cannot read is not unset.
+    """
+    r = common.run_git(repo, "config", *args, env=env)
+    return r.returncode == 1 or (r.returncode == 0 and not r.stdout.strip())
+
+
+def near_push(
+    repo: str, remote: str | None, urls: Sequence[str], env: Mapping[str, str]
+) -> tuple[str, str] | None:
+    """Return the first URL, userinfo removed, and its near kind, when a push is near.
+
+    Near: urls (git's resolved push URLs) is not empty and each is http(s) to loopback
+    or the WSL host (common.near_url), with no proxy variable set in env, no
+    `http.proxy` git applies to it, no `remote.<remote>.proxy` and no
+    `remote.<remote>.vcs` (a remote helper pushes instead), and no
+    `http.curloptResolve` (it points a host at another address). ssh, git, file and a
+    local path are never near. None otherwise.
+    """
+    if not urls or any(env.get(v) for v in PROXY_VARS):
+        return None
+    gateway = common.wsl_gateway()
+    kinds = [
+        common.near_url(u, gateway=gateway)
+        if re.match(r"https?://", u, re.IGNORECASE)
+        else None
+        for u in urls
+    ]
+    if any(k not in ("loopback", "WSL host") for k in kinds):
+        return None
+    if not _config_unset(repo, env, "--get-regexp", r"^http\.(.+\.)?curloptresolve$"):
+        return None
+    if remote is not None and not all(
+        _config_unset(repo, env, "--get", f"remote.{remote}.{key}")
+        for key in ("proxy", "vcs")
+    ):
+        return None
+    if not all(
+        _config_unset(repo, env, "--get-urlmatch", "http.proxy", u) for u in urls
+    ):
+        return None
+    url = re.sub(r"^([A-Za-z][\w+.-]*://)[^/?#@]*@", r"\1", urls[0])
+    return url, str(kinds[0])
+
+
 # how to rerun a command held on a part the guard read no push in: the part may run
 # none (a word that only names push), so neither a plain push nor a bypass is the one
 # way out
@@ -3428,15 +3502,22 @@ class Guard:
         )
 
     def pre_push(
-        self, repo: str, marker: str, remote: str, lines: Iterable[str]
+        self,
+        repo: str,
+        marker: str,
+        remote: str,
+        url: str | None,
+        lines: Iterable[str],
     ) -> None:
-        """Check git's pre-push hook input.
+        """Check git's pre-push hook input, a push to remote at url (git's $1, $2).
 
-        Each line is `<local ref> <local sha> <remote ref> <remote sha>`.
+        Each line is `<local ref> <local sha> <remote ref> <remote sha>`. git runs the
+        hook once per URL it pushes to, so near is decided on url alone.
         """
         route = self.route(marker)
         if route is None:
             return
+        near = near_push(repo, remote, [url], os.environ) if url else None
         for line in lines:
             parts = line.split()
             if len(parts) != PRE_PUSH_FIELDS or not parts[1].strip("0"):
@@ -3446,7 +3527,8 @@ class Guard:
                 self.missing.append(f"{local} = {sha[:12]} (not a commit)")
                 continue
             onto = commit(repo, theirs) if theirs.strip("0") else None
-            self.commit_ok(repo, route, remote, Sent(local, c, to, onto, theirs))
+            sent = Sent(local, c, to, onto, theirs)
+            self.commit_ok(repo, route, remote, sent, near=near)
         if self.failures():
             self.blocked = (
                 marker,
@@ -3474,11 +3556,7 @@ class Guard:
             return
         form = form or _unchecked(p)
         if not form and p.dir and hook_installed(p.dir):
-            # git reads an unambiguous abbreviation as the option: `--no-veri` is
-            # `--no-verify`
-            if not any(
-                a.startswith("--no-v") and "--no-verify".startswith(a) for a in p.args
-            ):
+            if not _no_verify(p.args):
                 return
             form = (
                 "`--no-verify`, which skips the pre-push hook that checks what a push "
@@ -3555,6 +3633,12 @@ class Guard:
             )
             return
         remote, branch = pos[0], git(repo, "symbolic-ref", "-q", "--short", "HEAD")
+        near = None
+        # a push that skips git's hook is never read as near
+        if not _no_verify(p.args) and (
+            urls := common.push_urls(repo, remote, os.environ)
+        ):
+            near = near_push(repo, remote, urls, os.environ)
         for spec in _push_specs(pos[1:]):
             src, colon, dst = spec.removeprefix("+").partition(":")
             if not src:
@@ -3569,7 +3653,7 @@ class Guard:
                 continue
             to = dst if colon else src
             to = (branch or "") if to == "HEAD" else to
-            self.commit_ok(repo, route, remote, Sent(src, sha, to))
+            self.commit_ok(repo, route, remote, Sent(src, sha, to), near=near)
 
     def _protected(self, repo: str, remote: str) -> frozenset[str] | None:
         """Return the casefolded branches no `ungated` ruling covers on remote.
@@ -3738,16 +3822,27 @@ class Guard:
                 self.failed_labels.append(label)
         return not failed
 
-    def commit_ok(self, repo: str, route: Route, remote: str, sent: Sent) -> None:
+    def commit_ok(
+        self,
+        repo: str,
+        route: Route,
+        remote: str,
+        sent: Sent,
+        *,
+        near: tuple[str, str] | None = None,
+    ) -> None:
         """Record where a commit a push sends fails a check, and what it passes by.
 
-        A push to a branch the user ruled `ungated` needs no gate or harness log; the
-        review check still applies. A review never carries across a rebase: a commit
-        that passed its gate as an identical-patch rebase needs a verdict on itself.
+        A push to a branch the user ruled `ungated`, or to a near host (near: its URL
+        and kind, near_push), needs no gate or harness log; the review check still
+        applies. A review never carries across a rebase: a commit that passed its gate
+        as an identical-patch rebase needs a verdict on itself.
         """
         exempt = self._ungated(repo, route, remote, sent.to)
         if isinstance(exempt, Ruling):
             self.passes.append(UNGATED.format(ref=sent.to, id=exempt.id))
+        elif near is not None:
+            self.passes.append(NEAR.format(ref=sent.to, url=near[0], kind=near[1]))
         elif not self._gated(repo, route, remote, sent, note=exempt or ""):
             return
         if route.review:
@@ -3887,7 +3982,8 @@ def _pre_push() -> int:
             skip = os.environ.get("DSP_SKIP_REVIEW") == "1"
             guard = Guard(session, review_skip=skip)
             remote = sys.argv[2] if sys.argv[2:] else "origin"
-            guard.pre_push(top, marker, remote, sys.stdin)
+            url = sys.argv[3] if sys.argv[3:] else None
+            guard.pre_push(top, marker, remote, url, sys.stdin)
             if guard.blocked is None:
                 for line in guard.passes:
                     print(line, file=sys.stderr)
