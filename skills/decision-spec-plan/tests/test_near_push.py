@@ -8,6 +8,8 @@ exactly as before.
 """
 
 import json
+import os
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
@@ -18,6 +20,9 @@ from typing_extensions import override
 import support
 from dsp_route import common
 from support import GUARD, RS, Result
+from test_gate_rulings import context, ended, typed
+
+GATE = "sha={} dirty=0\nok\nexit=0\n"
 
 CLAUDE = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s1", "GIT_TERMINAL_PROMPT": "0"}
 PROXIES = (
@@ -311,3 +316,220 @@ class NearPush(support.Route):
         self.ok("the WSL gateway literal is near", got == (url, "WSL host"), got)
         got = push_guard.near_push(str(self.R), None, [], self.env)
         self.ok("no URL is not near", got is None, got)
+
+
+SID = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"  # the lead session
+ORIGIN = "https://example.net/o/r.git"
+OTHER = "https://example.net/other/r.git"
+REPO = "example.net/o/r"
+GRANTED = "[push_guard] git push {args}: granted {ids}"
+NO_GRANT = "[push_guard] git push {args}: no grant: ask the user first (execution.md)"
+GRANT_WORDS = (": granted ", ": no grant: ")
+
+
+class PushActions(support.Route):
+    """A route on R, whose only remote is origin, with a grant to push feature."""
+
+    @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        """R gets origin; main and feature each have a passing gate log."""
+        super().setUpClass()
+        _ = cls.git("-C", cls.R, "remote", "add", "origin", ORIGIN)
+        cls.FEAT: str = cls.rev(cls.R, "feature")
+        for name, sha in (("main", cls.MAIN), ("feature", cls.FEAT)):
+            _ = cls.write(cls.P / f"lanes/{name}-gate.log", GATE.format(sha))
+
+    def mk(self) -> dict[str, object]:
+        """The route marker, as read from disk."""
+        return cast("dict[str, object]", json.loads(self.MK(self.R).read_text()))
+
+    def uses(self) -> list[str]:
+        """The lines of the route's grant use log."""
+        path = self.HOME / ".claude/dsp-routes" / f"{self.MK(self.R).stem}.grant-uses"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def grant(self, scope: str, prompt: str) -> None:
+        """A grant of scope recorded from prompt, the lead's own words."""
+        path = self.HOME / ".claude/projects/p" / f"{SID}.jsonl"
+        _ = self.write(path, f"{ended(-100)}\n{typed(-50, prompt)}\n")
+        r = self.py(
+            RS, self.P, "--phase", "1", "--repo", self.R, "--activate",
+            "--grant", "outward", scope, "--quote", prompt,
+            session=SID, merge=True,
+        )  # fmt: skip
+        self.ok(
+            f"grant {scope} recorded", r.code == 0 and "grant recorded" in r.out, r.out
+        )
+
+    def no_grants(self) -> None:
+        """The marker without grants, its run begun an hour ago."""
+        m = self.mk()
+        _ = m.pop("grants", None)
+        m["run_at"] = time.time() - 3600
+        _ = self.MK(self.R).write_text(json.dumps(m) + "\n")
+
+    def test_push_actions(self) -> None:
+        """AC-P14-3-30, AC-P14-2-10: a passing push names the grant for each ref."""
+        self.no_grants()
+        r = self.guard(0, self.R, "git push origin feature")
+        self.ok("no grant in the marker: nothing printed", r.out == "", r.out)
+        self.grant("push@feature", "you can push feature")
+        self.addCleanup(self.no_grants)
+        before = len(self.uses())
+        r = self.bash("git push origin feature")
+        want = GRANTED.format(args="origin feature", ids="G1")
+        self.ok(
+            "a covered push: granted G1", r.code == 0 and want in context(r.out), r.out
+        )
+        rows = [json.loads(x) for x in self.uses()[before:]]
+        self.ok(
+            "one use logged, naming G1 and the push",
+            len(rows) == 1
+            and rows[0]["grants"] == ["G1"]
+            and rows[0]["action"] == ["push", REPO, "feature", None],
+            rows,
+        )
+        r = self.bash("git push origin feature main")
+        want = NO_GRANT.format(args="origin feature main")
+        self.ok("one of two refs covered: no grant", want in context(r.out), r.out)
+        r = self.bash("git push -d origin feature")
+        self.ok(
+            "a delete: no push_guard grant line",
+            r.code == 0 and not any(w in r.out for w in GRANT_WORDS),
+            r.out,
+        )
+        r = self.bash("git push http://127.0.0.1:9/r.git feature")
+        self.ok(
+            "a near push: the near line, no grant line",
+            r.code == 0
+            and "near host (loopback)" in r.out
+            and not any(w in r.out for w in GRANT_WORDS),
+            r.out,
+        )
+        r = self.bash("git status && git push origin feature")
+        self.ok(
+            "a held push: no grant line",
+            r.code == HELD and not any(w in r.out for w in GRANT_WORDS),
+            r.out,
+        )
+        new = self.git(
+            "-C", self.R, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "x"
+        )
+        r = self.bash(f"git push origin {new.strip()}:feature")
+        self.ok(
+            "a lone push held for its gate log: no grant line",
+            r.code == HELD and not any(w in r.out for w in GRANT_WORDS),
+            r.out,
+        )
+        self.ok("no use logged past the covered push", len(self.uses()) == before + 1)
+        config = self.R / ".git/config"
+        saved = config.read_bytes()
+        self.addCleanup(config.write_bytes, saved)
+        for url in (ORIGIN, OTHER):
+            _ = self.git(
+                "-C", self.R, "remote", "set-url", "--add", "--push", "origin", url
+            )
+        r = self.bash("git push origin feature")
+        want = NO_GRANT.format(args="origin feature")
+        self.ok(
+            "two pushurls, a grant for one: no grant", want in context(r.out), r.out
+        )
+        import push_guard
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            urls = common.push_urls(self.R, "origin", os.environ)
+            p = push_guard.Push(str(self.R), args=["origin", "feature"], lone=True)
+            got = push_guard.push_actions(str(self.R), p, urls)
+        two = len([ORIGIN, OTHER])
+        self.ok("two pushurls: two actions", len(got) == two and None not in got, got)
+
+    def test_grant_line_installed_hook(self) -> None:
+        """With git's pre-push hook installed, a lone push still names its grant."""
+        hooks = self.T / "grant-hooks"
+        hooks.mkdir(exist_ok=True)
+        _ = self.git("config", "--global", "core.hooksPath", hooks)
+        self.addCleanup(
+            self.git, "config", "--global", "core.hooksPath", self.T / "no-hooks"
+        )
+        r = self.py(
+            RS, self.P, "--phase", "1", "--repo", self.R, "--install-pre-push",
+            merge=True,
+        )  # fmt: skip
+        self.ok("the shim is installed", r.code == 0, r.out)
+        self.no_grants()
+        self.grant("push@feature", "you can push feature")
+        self.addCleanup(self.no_grants)
+        before = len(self.uses())
+        r = self.bash("git push origin feature")
+        want = GRANTED.format(args="origin feature", ids="G1")
+        self.ok(
+            "a covered push under the hook: granted G1",
+            r.code == 0 and want in context(r.out),
+            r.out,
+        )
+        rows = [json.loads(x) for x in self.uses()[before:]]
+        self.ok(
+            "one use logged, naming G1",
+            len(rows) == 1 and rows[0]["grants"] == ["G1"],
+            rows,
+        )
+
+    def test_action_verbs(self) -> None:
+        """Each push's verb and ref, as a grant names them."""
+        import push_guard
+
+        _ = self.git("-C", self.R, "tag", "v1", self.FEAT)
+        self.addCleanup(self.git, "-C", self.R, "tag", "-d", "v1")
+        rows: list[tuple[list[str], list[tuple[str, str | None] | None]]] = [
+            (["origin", "feature"], [("push", "feature")]),
+            (["origin", "HEAD"], [("push", "main")]),
+            (["origin", "feature:refs/heads/x"], [("push", "x")]),
+            (["origin", "+feature"], [("force-push", "feature")]),
+            (["-f", "origin", "feature"], [("force-push", "feature")]),
+            (
+                ["--force-with-lease=feature", "origin", "feature"],
+                [("force-push", "feature")],
+            ),
+            (["-qf", "origin", "feature"], [("force-push", "feature")]),
+            (["origin", "v1"], [("tag-push", "v1")]),
+            (["origin", "tag", "v1"], [("tag-push", "v1")]),
+            (["origin", "feature:refs/tags/t2"], [("tag-push", "t2")]),
+            (["-o", "ci.skip", "origin", "feature"], [("push", "feature")]),
+            (["origin"], [None]),
+            (["origin", ":"], [None]),
+            (["origin", "refs/heads/*:refs/heads/*"], [None]),
+            (["--all", "origin"], [None]),
+            (["--tags", "origin", "feature"], [None]),
+            (["--follow-tags", "origin", "feature"], [None]),
+            (["--recurse-submodules=on-demand", "origin", "feature"], [None]),
+            (["--repo=x", "origin", "feature"], [None]),
+            (["-d", "origin", "feature"], []),
+            (["--delete", "origin", "feature"], []),
+            (["--prune", "origin", "feature"], []),
+            (["origin", ":feature"], []),
+            (["origin", "main", ":feature"], []),
+            (["-n", "origin", "feature"], []),
+            (["--dry-run", "origin", "feature"], []),
+        ]
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for args, want in rows:
+                p = push_guard.Push(str(self.R), args=args, lone=True)
+                got = push_guard.push_actions(str(self.R), p, [ORIGIN])
+                flat = [a and (a.verb, a.ref) for a in got]
+                self.ok(f"git push {' '.join(args)}", flat == want, got)
+                self.ok(
+                    f"{args}: every action on {REPO}",
+                    all(a is None or a.repo == REPO for a in got),
+                    got,
+                )
+            p = push_guard.Push(str(self.R), args=["origin", "feature"], lone=True)
+            got = push_guard.push_actions(str(self.R), p, None)
+            self.ok("URLs not known: [None]", got == [None], got)
+            got = push_guard.push_actions(str(self.R), p, ["../local.git"])
+            self.ok("a local path: [None]", got == [None], got)
+
+    def bash(self, command: str) -> Result:
+        """push_guard.py as the Bash hook on command from R."""
+        event = {"tool_input": {"command": command}, "cwd": str(self.R)}
+        return self.py(GUARD, input=json.dumps(event), merge=True)

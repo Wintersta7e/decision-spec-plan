@@ -147,7 +147,7 @@ import re
 import shlex
 import sys
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from dsp_route import common
 from shell_cmd import (
@@ -174,6 +174,9 @@ from shell_cmd import (
     scan,
     words,
 )
+
+if TYPE_CHECKING:
+    from dsp_route import grants
 
 StrPath = str | os.PathLike[str]
 # A shell's variables: None for one set to what the reader cannot compute.
@@ -3415,6 +3418,94 @@ def near_push(
     return url, str(kinds[0])
 
 
+GRANTED = "[push_guard] git push {args}: granted {ids}"
+NO_GRANT = "[push_guard] git push {args}: no grant: ask the user first (execution.md)"
+
+
+def _push_parts(args: Sequence[str]) -> tuple[list[str], bool, bool] | None:
+    """Return a push's positional words, whether it forces, and whether it sends none.
+
+    It sends none for a delete (`-d`, `--delete`, `--prune`, which a grant to push
+    never covers), a dry run or `-h`. None when an option sends refs the words do not
+    name (`--all`, `--tags`, `--follow-tags`, submodules) or names another remote or
+    program (`--repo`, `--receive-pack`, `--exec`). Long options are read by any
+    prefix git takes (_abbreviates).
+    """
+    given = _abbreviates
+    pos: list[str] = []
+    force = none = skip = False
+    for i, w in enumerate(args):
+        if skip:
+            skip = False
+        elif w == "--":
+            pos += args[i + 1 :]
+            break
+        elif w.startswith("--"):
+            if given(w, "--all", "--branches", "--mirror", "--tags", "--follow-tags"):
+                return None
+            if given(w, "--recurse-submodules", "--repo", "--receive-pack", "--exec"):
+                return None
+            force |= given(w, "--force", "--force-with-lease")
+            none |= given(w, "--delete", "--prune", "--dry-run", "--help")
+            skip = "=" not in w and given(w, "--push-option")
+        elif w.startswith("-") and w != "-":
+            flags, _, value = w[1:].partition("o")
+            force |= "f" in flags
+            none |= bool(set(flags) & set("dnh"))
+            skip = w[1:] != flags and not value  # `-o <option>`
+        else:
+            pos.append(w)
+    return pos, force, none
+
+
+def push_actions(
+    repo: str, p: Push, urls: list[str] | None
+) -> "list[grants.Action | None]":
+    """Return the outward actions of a push: one per URL in urls and destination ref.
+
+    The verb is `force-push` for a forced push or a `+` refspec, else `tag-push` for a
+    destination under refs/tags/ or a source that resolves there, else `push`; the ref
+    is the destination, `refs/heads/` or `refs/tags/` cut and HEAD read as the current
+    branch. [None] when the URLs or a destination are not known; [] for a push that
+    sends none (_push_parts), a `:<ref>` delete among them.
+    """
+    from dsp_route import grants
+
+    parts = _push_parts(p.args)
+    if parts is None:
+        return [None]
+    pos, force, none = parts
+    if none or any(re.fullmatch(r"\+?:.+", s) for s in pos[1:]):
+        return []
+    specs = _push_specs(pos[1:])
+    if urls is None or not specs:
+        return [None]
+    if git(repo, "config", "--bool", "push.followTags") == "true":
+        return [None]  # tags the command does not name go with it
+    branch = git(repo, "symbolic-ref", "-q", "--short", "HEAD")
+    refs: list[tuple[str, str] | None] = []
+    for spec in specs:
+        src, colon, dst = spec.removeprefix("+").partition(":")
+        to = dst if colon else src
+        to = (branch or "") if to == "HEAD" else to
+        if not src or not to or "*" in spec:
+            refs.append(None)  # the matching refspec, a glob, or a detached HEAD
+            continue
+        full = git(repo, "rev-parse", "--symbolic-full-name", src) or ""
+        tag = to.startswith("refs/tags/") or full.startswith("refs/tags/")
+        verb = "force-push" if force or spec.startswith("+") else "push"
+        verb = "tag-push" if tag and verb == "push" else verb
+        refs.append((verb, re.sub(r"^refs/(?:heads|tags)/", "", to)))
+    actions: list[grants.Action | None] = []
+    for url in urls:
+        where = grants.canonical(url)
+        actions += [
+            grants.Action(r[0], where, r[1], None) if r and where else None
+            for r in refs
+        ]
+    return actions
+
+
 # how to rerun a command held on a part the guard read no push in: the part may run
 # none (a word that only names push), so neither a plain push nor a bypass is the one
 # way out
@@ -3447,6 +3538,8 @@ class Guard:
         # pushes whose target the command does not let the guard read
         self.forms: list[str] = []
         self.blocked: Blocked | None = None  # the route of the push that failed
+        # the lone pushes read with no hold on their form, each with its route's marker
+        self.lone: list[tuple[str, Push]] = []
 
     def failures(self) -> int:
         """Return how many holds the checks found."""
@@ -3557,6 +3650,7 @@ class Guard:
         form = form or _unchecked(p)
         if not form and p.dir and hook_installed(p.dir):
             if not _no_verify(p.args):
+                self.lone.append((marker, p))
                 return
             form = (
                 "`--no-verify`, which skips the pre-push hook that checks what a push "
@@ -3571,6 +3665,7 @@ class Guard:
             self.git_read |= p.form is None
         elif p.dir:
             self.refspecs(p.dir, route, p)
+            self.lone.append((marker, p))
         if self.failures() > had:
             # the message names the route of the push that failed
             self.blocked = (
@@ -3579,6 +3674,41 @@ class Guard:
                 route.rung,
                 ", ".join(route.harness),
             )
+
+    def grant_lines(self) -> list[str]:
+        """Return a line per lone push naming the grant covering it, logging the use.
+
+        Only for a push whose route's marker holds a live outward grant, and that is
+        not near (near_push): the grants that cover every action it takes
+        (push_actions), or that none does. A push that sends none gets no line, and a
+        command with a hold gets none at all.
+        """
+        from dsp_route import grants
+
+        out: list[str] = []
+        for marker, p in self.lone if self.blocked is None else ():
+            path = pathlib.Path(marker)
+            m = common.read_marker(path) or {}
+            outward = [g for g in grants.live(m) if g.get("kind") == "outward"]
+            if not outward or not p.dir:
+                continue
+            parts = _push_parts(p.args)
+            remote = parts[0][0] if parts and parts[0] else None
+            urls = common.push_urls(p.dir, remote, os.environ) if remote else None
+            near = urls and not _no_verify(p.args)
+            if near and near_push(p.dir, remote, urls or [], os.environ):
+                continue
+            actions = push_actions(p.dir, p, urls)
+            if not actions:
+                continue
+            args = " ".join(p.args)
+            ids = grants.covered(actions, m)
+            if ids is None or actions[0] is None:
+                out.append(NO_GRANT.format(args=args))
+                continue
+            out.append(GRANTED.format(args=args, ids=", ".join(ids)))
+            grants.record_use(path, str(m.get("run") or ""), ids, actions[0])
+        return out
 
     def _positional(self, repo: str, args: Sequence[str]) -> list[str] | None:
         """Return a push's positional words; None to stop, with the hold it met if any.
@@ -4084,6 +4214,7 @@ def _bash_event(event: Mapping[str, object]) -> int:
             else ()
         ):
             guard.check(p)
+        guard.passes += guard.grant_lines()
     except common.GitDeadlineError:
         raise
     except Exception as e:  # noqa: BLE001 — a hook that exits 1 lets the push through
