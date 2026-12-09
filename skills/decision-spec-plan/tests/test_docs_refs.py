@@ -31,6 +31,23 @@ CARRIED_ANCHORS = (
     "the rest of a cut-off return",
 )
 CARRIED_OLD = "A message that hands you a further group gets one reply"
+# a fix's commits are covered by a seat's `delta=` stamp; the verdict lists no fixes
+STAMP_DIRS = ("references", "scripts", "agents")
+# failure-modes keeps its history row of the old stamp
+STAMP_HISTORY = "references/failure-modes.md"
+# execution.md: the hook opens and counts the rounds, the user answers past the cap
+EXECUTION_ROUNDS = (
+    "`delta=`",
+    "`fixreg-r<k>.md`",
+    "`--review more --quote",
+    "`--review rethink --quote",
+    "turns the push hold on",
+    "From round 3",
+    "a message counts as a new round",
+)
+ROUNDS_OLD = (
+    "Three rounds at most, then the user: waive, one more, or rethink the change."
+)
 
 
 def closing_block(text: str) -> str:
@@ -81,6 +98,41 @@ class ReferenceTexts(support.Sandbox):
         deep = role_rules(PLUGIN / "agents/dsp-deep.md")
         mech = role_rules(PLUGIN / "agents/dsp-mechanical.md")
         self.ok("both agent files carry one rule text", deep != "" and deep == mech)
+
+    def test_no_after_stamp_left(self) -> None:
+        """AC-P14-4-14: no reference, script or agent file names the `after=` stamp."""
+        files = [
+            p
+            for d in STAMP_DIRS
+            for p in sorted((PLUGIN / d).rglob("*"))
+            if p.suffix in (".md", ".py")
+            and p.relative_to(PLUGIN).as_posix() != STAMP_HISTORY
+        ]
+        hits = [
+            f"{p.relative_to(PLUGIN).as_posix()}:{i}"
+            for p in files
+            for i, ln in enumerate(p.read_text(encoding="utf-8").split("\n"), 1)
+            if "after=" in ln
+        ]
+        print(f"{len(files)} files scanned, {len(hits)} after= hits", *hits, sep="\n")  # noqa: T201
+        self.ok("files scanned", len(files) > 0)
+        self.ok("no after= stamp left", not hits, hits)
+
+    def test_review_texts_name_delta_and_the_cap(self) -> None:
+        """The lead's texts name the delta stamp, the round cap and its answers."""
+        refs = PLUGIN / "references"
+        execution = flat((refs / "execution.md").read_text(encoding="utf-8"))
+        missing = [a for a in EXECUTION_ROUNDS if a not in execution]
+        self.ok("execution.md names the rounds and the stamp", not missing, missing)
+        self.ok("execution.md: the prose cap is gone", ROUNDS_OLD not in execution)
+        prompts = (refs / "prompts.md").read_text(encoding="utf-8")
+        at = prompts.find("\n## §8b")
+        end = prompts.find("\n## ", at + 1)
+        check = flat(prompts[at:end]) if at >= 0 else ""
+        for said in ("`delta=<from>..<to>`", "the user's bar"):
+            self.ok(f"prompts.md §8b names {said}", said in check, check)
+        costs = flat((refs / "costs.md").read_text(encoding="utf-8"))
+        self.ok("costs.md prices a sins fix round", "sins fix round" in costs)
 
 
 if __name__ == "__main__":

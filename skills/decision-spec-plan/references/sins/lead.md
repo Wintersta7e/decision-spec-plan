@@ -98,7 +98,6 @@ one side recorded a reply it never received (`failure-modes` F72): send that cla
 The verdict is the union of every slice's standing findings.
 
     reviewed=<full SHA reviewed> base=<full base SHA> blocking=<n>        (code mode, line 1)
-    after=                                                                (code mode, line 2)
     slices=<from>..<to> …                                                 (code mode over 30 commits)
     # Seven-sins verdict — <mode> · <repo> @ <short SHA> (base <short SHA> | no base)
     ## New highs — block this push   code: each standing new critical or high, its commit, its
@@ -120,10 +119,12 @@ The verdict is the union of every slice's standing findings.
   words under New highs. Otherwise a fresh task group (`execution.md`; never you) in a worktree
   branched from the reviewed SHA: its tasks are the standing findings' **final, reproduction-amended**
   recommendations, each with the test that fails today; it re-runs each finding's probe and records
-  that it no longer reproduces, then runs the full gate into a log. Merge it, then set `after=` to
-  every commit in `<reviewed>..<new SHA>` and lower `blocking`. **`after=` lists only fixes for this
-  verdict's findings** — the guard cannot tell a fix from a feature, so a later wave's commits on
-  that line would push unreviewed code; they need the next review.
+  that it no longer reproduces, then runs the full gate into a log. Merge it and lower `blocking`;
+  the fix group's delta gets a fix-regression check (`prompts.md` §8b) whose seat writes the
+  `delta=<from>..<to>` stamp (full SHAs, at most 30 commits) as line 1 of
+  `reviews/p<P>-push<n>/fixreg-r<k>.md`. **A stamp's range holds only this verdict's fixes** — the
+  guard cannot tell a fix from a feature, so a later wave's commits inside it would push unreviewed
+  code; they need the next review.
 - A pre-existing critical or high → the next phase's Lane 0 (the handoff's carry list); one that
   loses or exposes data goes to the user now, with a proposed fix (Stage 0's rule).
 - Medium and low → the handoff's known-unfixed list, each with an owner — **except** one that makes

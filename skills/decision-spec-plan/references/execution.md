@@ -268,19 +268,29 @@ red, unnoticed for hours (`failure-modes` F56) — CI confirms a state proven gr
 discovers one. On a branch the user ruled `ungated`, CI is the gate; main still needs a log.
 
 **Below L, a review the user asks for may be the pre-push pair** (`prompts.md`, the pre-push pair) in place of the
-seven sins below — the user picks; `route_state.py <planning-dir> --phase <P> --activate --review on` first,
-`--review off` once that push is out. It never runs unasked. When the request names neither, ask once:
-"Review with the pre-push pair (two seats, ≈2M) or the full seven sins?" Once the commit to push is gated, a state seat (races, superseded requests, what
+seven sins below — the user picks. It never runs unasked. When the request names neither, ask once:
+"Review with the pre-push pair (two seats, ≈2M) or the full seven sins?" The hook turns the push hold on at the
+first review dispatch (`route_state.py <planning-dir> --phase <P> --activate --review on` is the user's own switch,
+`--review off` once that push is out). Once the commit to push is gated, a state seat (races, superseded requests, what
 survives each operation) and a product seat (each touched page's whole accessibility, what each new or changed test
 proves, what the user sees on every failure path, the project's lint rules on the changed lines) each read the whole
 branch against its base — over 30 commits, per slice as `sins/lead.md` cuts them — with the documents' exclusions as
 claims (§1e heading 5), and report every severity. You write `<planning-dir>/reviews/p<P>-push<n>-verdict.md` with
 the sins' stamp lines (`sins/lead.md` §4): `blocking` counts the new findings neither fixed nor waived by the user —
-a medium or low may instead be declined with its reason. Fixes go to fresh task groups; each fix round's delta — a
-red CI's fix too — goes to a fresh fix-regression check (§8b) and its commits join `after=`; never message a seat
-that has returned, and a seat stopped past 150k context is re-dispatched to continue from its report — the hook
-refuses the message. A delta touching a file no seat read gets a fresh pair over the whole branch. Three rounds at
-most, then the user: waive, one more, or rethink the change. The next push is reviewed whole again. **Why:** a round
+a medium or low may instead be declined with its reason. A round is the review work at one `HEAD`, closed by its
+verdict. Fixes go to fresh task groups; each fix round's delta — a red CI's fix too — goes to a fresh fix-regression
+check (§8b) whose seat writes, as line 1 of `fixreg-r<k>.md` under `reviews/p<P>-push<n>/`, the
+`delta=<from>..<to>` stamp: full 40-character SHAs, at most 30 commits. `push_guard.py` counts a commit after the
+reviewed one only inside such a stamp, never on the verdict's own lines. Never message a seat that has returned —
+a message counts as a new round, a clarifying question included — and a seat stopped past 150k context is
+re-dispatched to continue from its report — the hook refuses the message. A delta touching a file no seat read gets
+a fresh pair over the whole branch. From round 3 a round reviews the delta only, one seat, at the user's bar (the
+hook prints its range). Past three rounds the hook denies the next review dispatch with one ask: waive
+(`--review off --quote "<their words>"`, `--sins off` when the sins are on), one more
+(`--review more --quote "<their words>"`: one round past the cap) or rethink
+(`--review rethink --quote "<their words>"`: the count starts again). The hook counts the rounds: every dispatch
+whose prompt names the review's folder — a seven-sins claim verifier included — is one of its round's, and meets
+the budget hold under any name. The next push is reviewed whole again. **Why:** a round
 passed its review, every gate and CI, then a human reviewer found seven defects, three in the plan's own exclusions;
 its later reviews had read only their newest commits (`failure-modes` F113).
 
@@ -291,9 +301,10 @@ out): once the commit to push is gated, seven reviewers read what it sends again
 tip — over 30 commits, one review per slice of at most 30, cut at lane merges — and reproduce each
 other's highs; a claim a reproduction fails goes to a verifier that writes a test. Its verdict,
 `<planning-dir>/reviews/p<P>-push<n>-verdict.md`, opens with `reviewed=<SHA> base=<SHA>
-blocking=<n>`, `after=<fix SHAs>` and, when sliced, `slices=<from>..<to> …`; `push_guard.py` holds
-the push until `blocking=0`, every commit after the reviewed one is on `after=`, the base is an
-ancestor of the remote-tracking ref, and the slices cover every commit.
+blocking=<n>` and, when sliced, `slices=<from>..<to> …`; `push_guard.py` holds the push until
+`blocking=0`, every commit after the reviewed one is inside a `delta=` stamp — each sins fix round's
+delta gets its own §8b check, stamped as the pair's are above — the base is an ancestor of the
+remote-tracking ref, and the slices cover every commit. The rounds and their cap are the pair's.
 A new high is fixed by a fresh task group from the amended recommendation, or waived by the
 user as a U-ruling; pre-existing highs go to the next phase's Lane 0. **Why:** a finished lane
 whose full gate was ALL GREEN 25/25 still carried two new highs, and the review's second round struck a
