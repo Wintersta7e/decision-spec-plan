@@ -115,6 +115,28 @@ class Returns(unittest.TestCase):
         assert not is_return("the usage limit has reset, go on")
 
 
+class PeerMessages(support.Route):
+    """AC-P14-4-26: a peer session's message at the hook is never numbered."""
+
+    def prompt(self, text: str) -> str:
+        """The hook's output on s1's UserPromptSubmit of text."""
+        return self.hook_out(
+            ev("UserPromptSubmit", "s1", f'"prompt":{json.dumps(text)}')
+        ).out
+
+    def test_peer_message_not_numbered(self) -> None:
+        """It owes no asks line and holds no Stop; the user's own prompt still does."""
+        log = self.HOME / f".claude/dsp-routes/{self.MK(self.R).stem}.asks"
+        out = self.prompt(PEER)
+        self.ok("a peer's message is not numbered", "user message Msg" not in out, out)
+        rows = log.read_text() if log.exists() else ""
+        self.ok("no row is logged for it", rows.strip() == "", rows)
+        stop = self.hook_out(ev("Stop", "s1")).out
+        self.ok("the lead's Stop is not held", stop == "", stop)
+        out = self.prompt("fix the flag")
+        self.ok("the user's prompt is Msg1", "user message Msg1" in out, out)
+
+
 class AcrossSessions(support.Route):
     """One numbering a planning dir, whichever lead session the user types in (F105)."""
 
