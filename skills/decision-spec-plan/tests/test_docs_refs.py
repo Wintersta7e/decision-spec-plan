@@ -70,6 +70,31 @@ LEAD_RUNS_OLD = (
 )
 # prompts.md: the paragraph for a prompt no brief covers
 UNBRIEFED = "A prompt no brief covers"
+# execution.md: what the user asks and grants, what the lead rules, push_guard's lines
+OUTWARD_LEAD_IN = "**Outward actions are the user's.**"
+LEAD_ASKS = (
+    "unless the user's own words granted it",
+    "`--grant`",
+    "`--grant-drop G<n>`",
+    ": granted <ids>`",
+    "no grant: ask the user first (execution.md)`",
+    "`push`, `force-push` and `tag-push`",
+    "`--grant budget <F>M`",
+    "`standing`",
+    "stop asking",
+    "never licenses `--end`",
+    "the user's call",
+    "no turn ends or waits while work the route can do remains",
+    "outward ask last in the turn",
+    "re-activate the route",
+    "an `exec-` group in a lane worktree",
+)
+LEAD_ASKS_OLD = (
+    "**Outward actions are the user's, each time.**",
+    "asks nothing new until its spend passes 125%",
+)
+# glossary.md's budget entry names the grant's ceiling
+GLOSSARY_BUDGET = ("budget grant", "`standing`")
 
 
 def closing_block(text: str) -> str:
@@ -171,6 +196,22 @@ class ReferenceTexts(support.Sandbox):
             self.ok(f"prompts.md's unbriefed paragraph names {said!r}", said in para)
         lens = "every lens and scope the user names"
         self.ok(f"prompts.md names {lens!r}", lens in flat(prompts))
+
+    def test_lead_asks_only_what_is_the_users(self) -> None:
+        """Outward steps are asked unless granted; the lead rules every other call."""
+        refs = PLUGIN / "references"
+        execution = flat((refs / "execution.md").read_text(encoding="utf-8"))
+        self.ok("execution.md's outward lead-in", OUTWARD_LEAD_IN in execution)
+        for said in LEAD_ASKS:
+            self.ok(f"execution.md names {said!r}", said in execution)
+        for old in LEAD_ASKS_OLD:
+            self.ok(f"execution.md drops {old!r}", old not in execution)
+        glossary = (refs / "glossary.md").read_text(encoding="utf-8")
+        at = glossary.find("- **Budget hold**")
+        end = glossary.find("\n- ", at + 1)
+        block = flat(glossary[at:end]) if at >= 0 else ""
+        for said in GLOSSARY_BUDGET:
+            self.ok(f"glossary.md's budget hold names {said!r}", said in block, block)
 
 
 if __name__ == "__main__":

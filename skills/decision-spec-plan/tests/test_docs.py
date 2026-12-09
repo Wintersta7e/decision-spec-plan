@@ -1105,7 +1105,7 @@ class PluginFiles(support.Sandbox):
     def test_push_ask_names_what_the_gate_left_out(self) -> None:
         """AC-P13-4-20: the push's ask names the rulings, the rebase and the flag."""
         execution = (PLUGIN / "references/execution.md").read_text(encoding="utf-8")
-        at = execution.find("**Outward actions are the user's, each time.**")
+        at = execution.find("**Outward actions are the user's.**")
         para = flat(execution[at : execution.find("\n\n", at)]) if at >= 0 else ""
         for said in (
             "`skip:`",

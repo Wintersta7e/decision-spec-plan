@@ -86,7 +86,9 @@ The route's working vocabulary, in reading order. Ids in `code` are the literal 
   than main — the push that starts the CI run.
 - **Budget hold** — `route_state.py --budget` records the route's estimate, once, at the go-ahead;
   the hook holds `exec-` dispatches until the user answers (at S, the first record never), and
-  asks again past 125% of the latest total, spend counted from the first record.
+  asks again past 125% of the latest total, spend counted from the first record. Under the user's
+  budget grant (`--grant budget <F>M`, or `standing`: the latest estimate recorded by the grant's
+  time × 1.25) a figure at or under its ceiling is not asked, and the hold comes past that ceiling.
 - **Units (M)** — the route's cost unit, about a million Opus-input-equivalent tokens
   (`costs.md`).
 
