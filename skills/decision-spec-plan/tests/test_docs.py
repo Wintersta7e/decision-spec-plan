@@ -843,6 +843,12 @@ class PluginFiles(support.Sandbox):
         n = len((PLUGIN / "SKILL.md").read_text(encoding="utf-8"))
         self.ok(f"SKILL.md is {n} characters (limit {SKILL_LIMIT})", n <= SKILL_LIMIT)
 
+    def test_skill_names_no_other_route(self) -> None:
+        """AC-P14-4-38: SKILL.md asks for no other-route list `--activate` lacks."""
+        skill = flat((PLUGIN / "SKILL.md").read_text(encoding="utf-8"))
+        for gone in ("other active route", "`--activate` lists them"):
+            self.ok(f"SKILL.md: no {gone!r}", gone not in skill)
+
     def test_skill_announcement_names_effort_high(self) -> None:
         """AC-P13-5-18: the announcement names the effort every dispatch carries."""
         skill = flat((PLUGIN / "SKILL.md").read_text(encoding="utf-8"))
@@ -1080,6 +1086,8 @@ class PluginFiles(support.Sandbox):
             "`ungated`",
             "identical-patch rebase",
             "never its review",
+            "near host",
+            "`gates.md`",
         ):
             self.ok(
                 f"SKILL.md's push sentence names {said!r}", said in promise, promise
@@ -1107,8 +1115,12 @@ class PluginFiles(support.Sandbox):
             row,
         )
         # 18,985 before this phase; +22 from the earlier tasks' texts, +229 from the
-        # pair clause (+53), the push sentence (+146) and the scripts row (+30)
-        self.ok(f"SKILL.md is {len(text)} characters", len(text) - 18_985 == 229 + 22)
+        # pair clause (+53), the push sentence (+146) and the scripts row (+30);
+        # then -14 from the outward, quota and budget-hold edits
+        self.ok(
+            f"SKILL.md is {len(text)} characters",
+            len(text) - 18_985 == 229 + 22 - 14,
+        )
         ceiling = 19_300  # the release's ceiling the deltas were measured against
         self.ok(f"the limit is {ceiling:,}", ceiling == SKILL_LIMIT)
 
