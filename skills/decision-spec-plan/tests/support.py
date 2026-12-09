@@ -322,6 +322,8 @@ class Sandbox(unittest.TestCase):
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(cls.HOME),
             "GIT_CONFIG_NOSYSTEM": "1",
+            # a sandbox under a checkout found the enclosing repository
+            "GIT_CEILING_DIRECTORIES": str(cls.T.parent),
             "LANG": "C.UTF-8",
             # coverage's subprocess patch reaches each script run through these
             **{k: v for k, v in os.environ.items() if k.startswith("COVERAGE_")},
