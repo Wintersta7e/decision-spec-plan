@@ -126,7 +126,7 @@ def asked(offset: float, q: dict[str, object]) -> str:
 def answered(offset: float, q: dict[str, object], value: str) -> str:
     """The user's answer value to q, `offset` seconds from now."""
     key = str(q["question"])
-    said = f'User has answered your questions: "{key}"="{value}"'
+    said = f'Your questions have been answered: "{key}"="{value}"'
     return jline(
         {
             "type": "user",

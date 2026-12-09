@@ -130,15 +130,63 @@ def tool_uses(record: Mapping[str, object], kind: str = "tool_use") -> list[Reco
     ]
 
 
+# The texts the host opens an AskUserQuestion result with, measured in its transcripts
+ANSWER_FORMS = ("Your questions have been answered:", "The user answered:")
+ANSWER_FORM_LINE = (
+    "answer format: AskUserQuestion results in this session carry no known form, so "
+    "answers in this session will not count — Claude Code changed its format; update "
+    "the plugin"
+)
+
+
+def result_text(record: Mapping[str, object]) -> str:
+    """Return the text of a record's tool_result blocks: a string or text blocks."""
+    return " ".join(
+        _blocks_text(b.get("content")) for b in tool_uses(record, "tool_result")
+    )
+
+
+def answered_by_user(record: Mapping[str, object]) -> bool:
+    """Return whether a record is the user's answer to AskUserQuestion.
+
+    It carries an answers map and its result text opens with one of the host's forms.
+    Why: an answers map in any other text — a tool or a hook that wrote one — is no
+    choice the user made, and a ruling read from it would be one they never gave.
+    """
+    result = as_dict(record.get("toolUseResult"))
+    return (
+        result is not None
+        and "answers" in result
+        and result_text(record).lstrip().startswith(ANSWER_FORMS)
+    )
+
+
+def answer_form_line(session: str) -> str | None:
+    """Return the line --activate prints when the session's answers carry no form.
+
+    None when one of its AskUserQuestion results opens with a known form, or when it
+    has none yet: a format change would otherwise drop every answer unannounced.
+    """
+    found = False
+    for path in session_transcripts(session):
+        for r in read_records(path):
+            result = as_dict(r.get("toolUseResult"))
+            if result is None or "answers" not in result:
+                continue
+            if answered_by_user(r):
+                return None
+            found = True
+    return ANSWER_FORM_LINE if found else None
+
+
 def human(record: Mapping[str, object]) -> bool:
     """Return whether a record is a prompt the user typed or queued, or their answer.
 
-    An answer is one to AskUserQuestion.
+    An answer is one to AskUserQuestion, in one of the host's forms.
     """
     if record.get("isMeta") or record.get("isCompactSummary"):
         return False
-    result = as_dict(record.get("toolUseResult"))
-    if result is not None and "answers" in result:
+    if answered_by_user(record):
         return True
     attachment = as_dict(record.get("attachment"))
     origin = as_dict(
@@ -599,9 +647,10 @@ def user_words(session: str) -> list[tuple[str, str]]:
     """Return (text, timestamp) of each of the user's own words in the current turn.
 
     The turn: the records after the lead's newest `end_turn`. A source is a prompt the
-    user typed (`<system-reminder>` spans removed; an agent's return is none) or a value
-    of an AskUserQuestion answer map. Why: the questions and their options, the lead's
-    own text, hook output and agent returns are words the user never said, and a quote
+    user typed (`<system-reminder>` spans removed; an agent's return is none) or a label
+    of an AskUserQuestion answer (each of a list's on its own). Why: the questions and
+    their options, the lead's own text, hook output and agent returns are words the
+    user never said, and a quote
     found there would record a ruling they never gave. No words without a UUID-shaped
     session id that names exactly one transcript: an id such as `*` would read every
     session's words.
@@ -623,7 +672,9 @@ def user_words(session: str) -> list[tuple[str, str]]:
             result = as_dict(r.get("toolUseResult"))
             if result is not None:
                 answers = as_dict(result.get("answers")) or {}
-                words += [(v, stamp) for v in answers.values() if isinstance(v, str)]
+                for v in answers.values():
+                    labels = as_list(v) or [v]  # each label of a multi-select answer
+                    words += [(s, stamp) for s in labels if isinstance(s, str)]
                 continue
             attachment = as_dict(r.get("attachment")) or {}
             prompt = attachment.get("prompt") or message.get("content")

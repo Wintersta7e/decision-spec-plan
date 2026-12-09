@@ -92,6 +92,7 @@ def endturn(offset: float) -> str:
 
 def auq(offset: float, question: str = "Raise the budget to 50M?") -> str:
     """The user's answer Yes to question, asked with AskUserQuestion."""
+    said = f'Your questions have been answered: "{question}"="Yes"'
     return jline(
         {
             "type": "user",
@@ -103,7 +104,7 @@ def auq(offset: float, question: str = "Raise the budget to 50M?") -> str:
             "message": {
                 "role": "user",
                 "content": [
-                    {"type": "tool_result", "tool_use_id": "q", "content": "answered"}
+                    {"type": "tool_result", "tool_use_id": "q", "content": said}
                 ],
             },
         }
