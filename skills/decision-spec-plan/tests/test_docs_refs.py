@@ -118,6 +118,7 @@ GATES_PUSH = (
     "`@(push)`",
     *("a directory change the guard cannot read", '`read D < f; cd "$D"`'),
     "a relative program or a relative `PATH` entry",
+    "a command git runs from its config",
 )
 GATES_PUSH_OLD = "a push is checked only as a command of its own"
 # gates.md's Hooks rows, each found by a phrase of its hold cell: what its hold cell

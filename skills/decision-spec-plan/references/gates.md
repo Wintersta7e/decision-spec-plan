@@ -54,7 +54,10 @@ sends. The Bash hook reads a push in literal words: a program that builds the pu
 (`'pu'+'sh'` in a Python body) or is read from a file (`python3 prog.py`, `python3 - < prog.py`)
 is not read as a push — git's pre-push hook checks that push itself, unless the program also
 skips the hook — nor is a script a generic runner runs that the same line wrote
-(`echo … > s.sh; watch ./s.sh`). Held though it may push nothing: a git command a runner runs
+(`echo … > s.sh; watch ./s.sh`), nor a command git runs from its config (`git -c
+core.fsmonitor=<cmd> status`, the `GIT_CONFIG_*` variables, a Python body that sets them in
+`os.environ`): a push it makes meets git's pre-push hook, the gate check, but not the Bash hook,
+so no grant note or ask comes with it. Held though it may push nothing: a git command a runner runs
 (`xargs`, `parallel`, `find -exec`, a runner's `sh -c` body) unless its subcommand is a static
 read on `RUNNER_READS` (`log`, `show`, `diff`, `status`, `blame`, `ls-files`, `ls-tree`,
 `cat-file`, `rev-parse`, `rev-list`, `check-ignore`, `check-attr`, `show-ref`, `for-each-ref`,
