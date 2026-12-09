@@ -5,6 +5,7 @@
 own output, redirected or copied, passes.
 """
 
+import statistics
 import subprocess
 import time
 import unittest
@@ -15,7 +16,11 @@ import support
 from support import RS, ev, jline, used
 
 CALLS_SECONDS = 5  # the most a line of 20,000 interpreter calls may take to read
-LINE_SECONDS = 2  # the most a long command line may take to read
+# The most a long command line may take to read, in reads of a short line on the same
+# machine: a slow runner and coverage tracing slow both alike. The 1000-word lines below
+# take 4-7 short reads (every `git` word starts a git command, so many of them in one
+# command read in gits x words); one whose every `gh` word is read to the end, 130-150.
+LINE_RATIO = 30
 
 
 def leadbash(session: str, command: str) -> str:
@@ -382,6 +387,22 @@ class GateLogWrites(support.Route):
         ):
             _ = self.hook(DENY, leadcmd(sub(c)))
 
+    def _read(self, command: str) -> tuple[int, str, float]:
+        """Return the hook's exit code, output and seconds for a lead's Bash command."""
+        start = time.monotonic()
+        try:
+            r = self.py(
+                RS,
+                "--hook",
+                input=leadbash("s1", command) + "\n",
+                merge=True,
+                timeout=20,
+            )
+            code, out = r.code, r.out
+        except subprocess.TimeoutExpired:
+            code, out = 124, "timed out after 20 s"
+        return code, out, time.monotonic() - start
+
     def _linear_time(self) -> None:
         """Long lines are read in linear time; an agent never acts on the host."""
         # a line of many calls is read in linear time
@@ -405,24 +426,13 @@ class GateLogWrites(support.Route):
         )
         # (a read-only `gh` pair: one off the forge's read-only list is asked, below)
         _ = self.hook("ask:gh pr x", leadbash("s1", "gh pr x"))
+        short = statistics.median(self._read("gh pr view")[2] for _ in range(3))
         for long in ("gh pr view " * 1000, "git x push y " * 1000):
-            start = time.monotonic()
-            try:
-                r = self.py(
-                    RS,
-                    "--hook",
-                    input=leadbash("s1", long) + "\n",
-                    merge=True,
-                    timeout=20,
-                )
-                code, out = r.code, r.out
-            except subprocess.TimeoutExpired:
-                code, out = 124, "timed out after 20 s"
-            took = time.monotonic() - start
+            code, out, took = self._read(long)
             self.ok(
-                f"a {len(long)}-byte command line is read in {took} s",
-                code == 0 and out == "" and took < LINE_SECONDS,
-                f"{took} s, {out}",
+                f"a {len(long)}-byte line is read in {took / short:.1f} short reads",
+                code == 0 and out == "" and took < LINE_RATIO * short,
+                f"{took} s, a short line {short} s, {out}",
             )
         _ = self.hook(
             "deny:a route agent never runs one", self.inagent("x1", "gh pr close 5")
