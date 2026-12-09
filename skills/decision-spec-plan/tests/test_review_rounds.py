@@ -20,7 +20,9 @@ from typing_extensions import override
 
 import support
 from support import PY, RS, ev, human, jline, ts, used
+from test_gate_rulings import REFUSED, SID, asked, ended, question, stamp, typed
 from test_route_budget import teammate_idle
+from test_route_grants import answer_line
 
 PYPROJECT = support.PLUGIN.parents[1] / "pyproject.toml"
 HEADS = 5  # the HEADs the parallel records go to, two seats each
@@ -311,7 +313,16 @@ class ReviewRounds(Rounds):
         )
 
     def test_absent_and_stale_file(self) -> None:
-        """AC-P14-4-11 (file half): no file or an unreadable one starts at round 1."""
+        """AC-P14-4-11: no file or an unreadable one starts at round 1; the report.
+
+        The plain report names the rounds and each answer's quote, and says nothing of
+        rounds without the file.
+        """
+        from dsp_route import rounds
+
+        plain = (RS, self.P, "--phase", "1", "--repo", self.R)
+        out = self.py(*plain, merge=True).out
+        self.ok("no file: no rounds line", "review rounds" not in out, out)
         head = self.new_head()
         _ = self.allowed(self.review("rev-a", "p1-push1"))
         got = self.recorded()
@@ -321,6 +332,15 @@ class ReviewRounds(Rounds):
         _ = self.allowed(self.review("rev-a", "p1-push2"))
         got = self.recorded()
         self.ok("an unparsable file: round 1", [r["head"] for r in got] == [head], got)
+        cyc = rounds.cycle(self.R, self.P)
+        assert cyc is not None
+        _ = rounds.add_answer(self.P, cyc, "more", "one more round", ts(-5))
+        out = self.py(*plain, merge=True).out
+        self.ok(
+            "the report names the rounds and the answer's quote",
+            "review rounds: 1 of 4 on main" in out and '"one more round"' in out,
+            out,
+        )
 
 
 def _reason(out: str) -> str:
@@ -329,8 +349,8 @@ def _reason(out: str) -> str:
     return str(spec.get("hookSpecificOutput", {}).get("permissionDecisionReason", ""))
 
 
-class RoundCap(Rounds):
-    """The fourth round is the user's to allow; from the third, a delta-only line."""
+class Capped(Rounds):
+    """Rounds made at new HEADs, seat spend and verdicts for the cap's tests."""
 
     def rounds_at(self, count: int, *seats: str) -> list[str]:
         """Rounds 1 … count at new HEADs, each dispatched to seats; the HEADs."""
@@ -355,6 +375,10 @@ class RoundCap(Rounds):
         )
         self.touch(path, 2)
         return path
+
+
+class RoundCap(Capped):
+    """The fourth round is the user's to allow; from the third, a delta-only line."""
 
     def test_fourth_round_denied(self) -> None:
         """AC-P14-4-3: a fourth round is held, its findings and spend named."""
@@ -515,3 +539,176 @@ class RoundCap(Rounds):
             self.ok(
                 f"{seat}: the line, no decision", "permissionDecision" not in out, out
             )
+
+
+class RoundAnswers(Capped):
+    """The user answers the cap with one more round or a rethink, in their words."""
+
+    def lead(self, *lines: str) -> None:
+        """The transcript of the lead session SID, holding lines."""
+        _ = self.write(self.HOME / f".claude/projects/p/{SID}.jsonl", "\n".join(lines))
+
+    def answer(self, *args: str) -> support.Result:
+        """`--activate --review <args>` of phase 1 on R, run by SID."""
+        return self.py(
+            RS,
+            self.P,
+            "--phase",
+            "1",
+            "--repo",
+            self.R,
+            "--activate",
+            "--review",
+            *args,
+            session=SID,
+            merge=True,
+        )
+
+    def test_answers_quote_checked(self) -> None:
+        """AC-P14-4-6: more allows one round, rethink starts again; words checked."""
+        from dsp_route import grants, rounds
+
+        _ = self.rounds_at(3, "rev-a")
+        _ = self.verdict("p1-push3", 1)
+        _ = self.new_head()
+        _ = self.hook(DENIED, self.review("rev-a", "p1-push4"))
+        q = question("Review rounds?", [("One more round", "a"), ("Waive", "b")])
+        notice = f" The user {grants.AWAY_NOTICE} their keyboard."
+        files = (self.MK(self.R), self.P / ROUNDS)
+        said = "One more round"
+        quoted = ("--quote", said)
+        for what, lines, args in (
+            ("a lead-offered line", [ended(-100), asked(-60, q)], ("more", *quoted)),
+            (
+                "a timed-out answer",
+                [ended(-100), asked(-60, q), answer_line(-50, q, said, notice)],
+                ("more", *quoted),
+            ),
+            (
+                "an earlier turn's words",
+                [typed(-200, said), ended(-100)],
+                ("rethink", *quoted),
+            ),
+            ("no --quote", [ended(-100), typed(-50, said)], ("more",)),
+        ):
+            self.lead(*lines)
+            before = support.snapshot(*files)
+            r = self.answer(*args)
+            self.ok(
+                f"{what}: exit 2, the marker and the rounds byte-identical",
+                r.code == REFUSED and support.snapshot(*files) == before,
+                r.out,
+            )
+        self.lead(ended(-100), typed(-50, "One more round"))
+        r = self.answer("more", "--quote", "One more round")
+        self.ok("more: recorded", r.code == 0, r.out)
+        _ = self.allowed(self.review("rev-a", "p1-push4"))
+        _ = self.verdict("p1-push4", 1)
+        _ = self.new_head()
+        _ = self.hook("deny:review round 5 on main", self.review("rev-a", "p1-push5"))
+        self.lead(ended(-100), typed(-50, "Rethink the change"))
+        r = self.answer("rethink", "--quote", "Rethink the change")
+        self.ok("rethink: recorded", r.code == 0, r.out)
+        _ = self.allowed(self.review("rev-a", "p1-push5"))
+        cyc = rounds.cycle(self.R, self.P)
+        assert cyc is not None
+        got = rounds.count(rounds.load(self.P), cyc)
+        self.ok("after a rethink the next dispatch is round 1", got == (1, CAP), got)
+        self.lead(ended(-100), typed(-50, "Waive the review"))
+        on = self.answer("on")
+        self.addCleanup(self.answer, "off", "--quote", "Waive the review")
+        r = self.answer("off", "--quote", "Waive the review")
+        kinds = [a.get("kind") for a in rounds.load(self.P)["answers"]]
+        self.ok(
+            "an off in the user's words is a waive",
+            on.code == r.code == 0 and kinds == ["more", "rethink", "waive"],
+            f"{r.out}\n{kinds}",
+        )
+        out = self.py(RS, "--help", merge=True).out
+        self.ok(
+            "--help names more and rethink", "more" in out and "rethink" in out, out
+        )
+
+    def test_one_answer_backs_one(self) -> None:
+        """AC-P14-4-6: one user answer backs one cap answer; a second answer counts."""
+        from dsp_route import rounds
+
+        _ = self.rounds_at(3, "rev-a")
+        _ = self.verdict("p1-push3", 1)
+        _ = self.new_head()
+        said = "One more round"
+        end, first = ended(-100), typed(-50, said)
+        self.lead(end, first)
+        r = self.answer("more", "--quote", said)
+        self.ok("the first more: recorded", r.code == 0, r.out)
+
+        def clear(m: support.Marker) -> None:
+            _ = cast("dict[str, object]", cast("object", m)).pop("review", None)
+
+        on = self.answer("on")
+        self.addCleanup(self.edit_marker, clear)
+        files = (self.MK(self.R), self.P / ROUNDS)
+        for what, args in (
+            ("the same quote again", ("more", "--quote", said)),
+            ("a rethink on the same quote", ("rethink", "--quote", said)),
+            ("a waive on the same quote", ("off", "--quote", said)),
+        ):
+            before = support.snapshot(*files)
+            r = self.answer(*args)
+            self.ok(
+                f"{what}: exit 2, says why, nothing recorded",
+                on.code == 0
+                and r.code == REFUSED
+                and "already backs" in r.out
+                and support.snapshot(*files) == before,
+                r.out,
+            )
+        cyc = rounds.cycle(self.R, self.P)
+        assert cyc is not None
+        got = rounds.count(rounds.load(self.P), cyc)
+        self.ok("one answer allowed one round", got[1] == CAP + 1, got)
+        source = stamp(first)
+        self.ok(
+            "the answer names its words' at; a run that saw them free records none",
+            rounds.backed(rounds.load(self.P), cyc) == {source}
+            and not rounds.add_answer(self.P, cyc, "rethink", said, source),
+            rounds.load(self.P),
+        )
+        self.lead(end, first, typed(-20, said))
+        r = self.answer("more", "--quote", said)
+        got = rounds.count(rounds.load(self.P), cyc)
+        self.ok(
+            "a second answer in the same words counts",
+            r.code == 0 and got[1] == CAP + 2,
+            f"{r.out}\n{got}",
+        )
+
+    def test_untimed_words_back_none(self) -> None:
+        """AC-P14-4-6: words with no timestamp back no cap answer, quoted any times."""
+        from dsp_route import rounds
+
+        _ = self.rounds_at(3, "rev-a")
+        _ = self.verdict("p1-push3", 1)
+        _ = self.new_head()
+        said = "One more round"
+        untimed = cast("dict[str, object]", json.loads(typed(-50, said)))
+        del untimed["timestamp"]
+        self.lead(ended(-100), json.dumps(untimed))
+        files = (self.MK(self.R), self.P / ROUNDS)
+        for what in ("the first more", "the second more"):
+            before = support.snapshot(*files)
+            r = self.answer("more", "--quote", said)
+            self.ok(
+                f"{what}: exit 2, says why, nothing recorded",
+                r.code == REFUSED
+                and "no time" in r.out
+                and support.snapshot(*files) == before,
+                r.out,
+            )
+        cyc = rounds.cycle(self.R, self.P)
+        assert cyc is not None
+        self.ok(
+            "an empty source records no answer",
+            not rounds.add_answer(self.P, cyc, "more", said, ""),
+            rounds.load(self.P),
+        )

@@ -11,7 +11,7 @@ import shlex
 import sys
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 if TYPE_CHECKING:
     from . import grants
@@ -295,17 +295,42 @@ def _push_target(repo: StrPath) -> str | None:
     return None
 
 
-def _off(flag: str, a: RouteArgs, *, out: bool) -> str | None:
-    """Return how flag ends an asked review, or None, printing why it may not.
+BACKED = (
+    '{flag}: each of the user\'s answers "{quote}" this turn already backs a recorded '
+    "round-cap answer, and one answer backs one; nothing was recorded."
+)
+UNTIMED = (
+    '{flag}: the user\'s answer "{quote}" carries no time, so it cannot be told '
+    "from an answer already used; nothing was recorded."
+)
+CAP_ANSWERS = ("--review more", "--review rethink")  # flags that buy review rounds
 
-    The review's push is out, or the user waived it in their own words (`--quote`):
-    an answer counts only past grants.unanswered, as for a grant. Why: the host
-    submits a timed-out question's preselected option as an answer the user never gave.
+
+def _backed(places: tuple[str, StrPath]) -> set[str]:
+    """Return the `at`s of the user's words backing a round-cap answer of the cycle."""
+    from . import rounds
+
+    planning, repo = places
+    cyc = rounds.cycle(repo, planning)
+    return rounds.backed(rounds.load(planning), cyc) if cyc is not None else set()
+
+
+def _off(
+    flag: str, a: RouteArgs, places: tuple[str, StrPath], *, out: bool
+) -> tuple[str, str] | None:
+    """Return how flag ends an asked review and the words' `at`, or None, saying why.
+
+    The review's push is out (no words), or the user waived it in their own words
+    (`--quote`): an answer counts only past grants.unanswered, as for a grant, and
+    only when it backs no round-cap answer of the cycle yet; words with no time back
+    no more or rethink, since nothing tells whether they were used. Why: the host
+    submits a timed-out question's preselected option as an answer the user never
+    gave, and one answer quoted twice bought two rounds.
     """
     from . import grants
 
     if out:
-        return "its push is out"
+        return "its push is out", ""
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if a.quote and not session:
         print(
@@ -314,13 +339,22 @@ def _off(flag: str, a: RouteArgs, *, out: bool) -> str | None:
         )
         return None
     found = _quoted(a.quote, session) if a.quote and session else []
-    noes = [
-        no
-        for s in found
-        if s.kind == "answer" and (no := grants.unanswered(s.result, s.answers))
-    ]
-    if found and len(noes) < len(found):
-        return f'waived: "{a.quote}"'
+    noes: list[str] = []
+    given: list[str] = []
+    for s in found:
+        no = grants.unanswered(s.result, s.answers) if s.kind == "answer" else None
+        if no:
+            noes.append(no)
+        else:
+            given.append(s.at)
+    if given:
+        used = _backed(places)
+        if flag in CAP_ANSWERS:
+            used.add("")  # words with no time cannot be told from used ones
+        if fresh := [at for at in given if at not in used]:
+            return f'waived: "{a.quote}"', fresh[0]
+        print((BACKED if any(given) else UNTIMED).format(flag=flag, quote=a.quote))
+        return None
     if noes:
         print(
             f"{flag}: the answer is no word of the user's: {noes[0]}; nothing changed."
@@ -330,35 +364,63 @@ def _off(flag: str, a: RouteArgs, *, out: bool) -> str | None:
     return None
 
 
-def _review(
-    a: RouteArgs, marker: dict[str, object], planning: str, repo: StrPath
-) -> int:
-    """Turn the asked review on or off as `--review` says; 2 when off is refused.
+Answer = Literal["more", "rethink", "waive"]  # the user's answers to the round cap
+Answered = tuple[Answer, str, str]  # an answer, its quote, the `at` of the user's words
 
-    on needs no proof, it only adds a hold; a marker that has one keeps its own.
+
+def _review(
+    a: RouteArgs,
+    marker: dict[str, object],
+    places: tuple[str, StrPath],
+    answers: list[Answered],
+) -> int:
+    """Turn the asked review on or off as `--review` says; 2 when refused.
+
+    on needs no proof, it only adds a hold; a marker that has one keeps its own. more
+    and rethink answer the review-round cap: the quote is checked as off's is, and
+    the answer goes to answers, written by the caller once the marker is; the
+    marker's review stays as it was. An off the user's words ended is a waive there.
     """
+    planning, repo = places
     if a.review == "on":
         reviews = pathlib.Path(planning, "reviews").glob("*-verdict.md")
         prior = sorted(p.name for p in reviews)
         _ = marker.setdefault("review", {"at": now(), "prior": prior})
         return 0
+    if a.review in {"more", "rethink"}:
+        if (off := _off(f"--review {a.review}", a, places, out=False)) is None:
+            return 2
+        kind: Answer = "more" if a.review == "more" else "rethink"
+        answers.append((kind, str(a.quote), off[1]))
+        print(f'review {a.review}: "{a.quote}"')
+        return 0
     if a.review != "off" or "review" not in marker:
         return 0
     prior = (as_dict(marker["review"]) or {}).get("prior")
-    how = _off("--review off", a, out=_push_out(planning, prior, repo))
-    if how is None:
+    off = _off("--review off", a, places, out=_push_out(planning, prior, repo))
+    if off is None:
         return 2
     del marker["review"]
+    how, source = off
+    if a.quote and source:
+        answers.append(("waive", a.quote, source))
     print(f"review off: {how}")
     return 0
 
 
-def _sins(a: RouteArgs, marker: dict[str, object], planning: str, repo: StrPath) -> int:
+def _sins(
+    a: RouteArgs,
+    marker: dict[str, object],
+    places: tuple[str, StrPath],
+    answers: list[Answered],
+) -> int:
     """Turn the seven-sins review on or off as `--sins` says; 2 when off is refused.
 
     on records the verdicts already there as sins_prior; a marker that has the sins
-    keeps its own. off is _review's rule with sins_prior (absent: none) as prior.
+    keeps its own. off is _review's rule with sins_prior (absent: none) as prior, a
+    waive in answers when the user's words ended it.
     """
+    planning, repo = places
     if a.sins == "on":
         if "sins" not in marker:
             reviews = pathlib.Path(planning, "reviews").glob("*-verdict.md")
@@ -368,22 +430,30 @@ def _sins(a: RouteArgs, marker: dict[str, object], planning: str, repo: StrPath)
     if a.sins != "off" or "sins" not in marker:
         return 0
     prior = marker.get("sins_prior")
-    how = _off("--sins off", a, out=_push_out(planning, prior, repo))
-    if how is None:
+    off = _off("--sins off", a, places, out=_push_out(planning, prior, repo))
+    if off is None:
         return 2
     del marker["sins"]
     _ = marker.pop("sins_prior", None)
+    how, source = off
+    if a.quote and source:
+        answers.append(("waive", a.quote, source))
     print(f"sins off: {how}")
     return 0
 
 
 def _gate_ruling(
-    a: RouteArgs, marker: dict[str, object], main: str, repo: StrPath
+    a: RouteArgs,
+    marker: dict[str, object],
+    main: str,
+    repo: StrPath,
+    answers: list[Answered],
 ) -> int:
     """Record the gate ruling or review switch the arguments name; 2 when refused.
 
     It runs before the marker is written, so a refusal leaves the old one as it was,
     and its git runs under the hooks' deadline: a hung git refuses, never records.
+    The round cap's answers go to answers, for the caller to write after the marker.
     """
     if not (a.gate_rule or a.gate_unrule or a.review or a.sins):
         return 0
@@ -393,9 +463,10 @@ def _gate_ruling(
     try:
         with git_deadline(common.HOOK_GIT_SECONDS):
             planning = str(marker["planning_dir"])
-            if a.review and (code := _review(a, marker, planning, repo)):
+            places = (planning, repo)
+            if a.review and (code := _review(a, marker, places, answers)):
                 return code
-            if a.sins and (code := _sins(a, marker, planning, repo)):
+            if a.sins and (code := _sins(a, marker, places, answers)):
                 return code
             if a.gate_rule:
                 return _rule(a, marker, main, repo)
@@ -1019,12 +1090,32 @@ def _identity(old: Mapping[str, object], marker: dict[str, object]) -> None:
         marker["run_upgraded"] = True
 
 
+def _add_answers(repo: StrPath, planning: str, answers: list[Answered]) -> int:
+    """Record the round cap's answers in repo's cycle, outside the marker's lock.
+
+    2 when words another run recorded since _off read the file already back one:
+    two runs at once each saw them free.
+    """
+    if not answers:
+        return 0
+    from . import rounds
+
+    code = 0
+    if (cyc := rounds.cycle(repo, planning)) is not None:
+        for kind, quote, source in answers:
+            if not rounds.add_answer(planning, cyc, kind, quote, source):
+                print(BACKED.format(flag="--quote", quote=quote))
+                code = 2
+    return code
+
+
 def activate(a: RouteArgs, main: str) -> int:
     """Record this round's arguments where the hooks and push_guard.py find them.
 
     Returns:
-        The exit code: 2 outside a repository, 1 with no session to register or a CI
-        runner this host is not, else 0.
+        The exit code: 2 outside a repository or when a round-cap answer's words
+        already back one, 1 with no session to register or a CI runner this host is
+        not, else 0.
     """
     # Absolute paths, so the hook resolves them from any working directory.
     planning = str(pathlib.Path(a.planning_dir).resolve())
@@ -1038,10 +1129,12 @@ def activate(a: RouteArgs, main: str) -> int:
     prev: RouteArgs | None = None
     marker: dict[str, object] = {}
     ledger: dict[str, int] = {}
+    answers: list[Answered] = []
 
     def change(m: dict[str, object]) -> int:
         """Rebuild the marker m from the old one it holds; _gate_ruling's refusal."""
         nonlocal prev, ledger
+        answers.clear()
         old = dict(m)
         if not old and load_json(legacy).get("planning_dir") == planning:
             old = load_json(legacy)
@@ -1051,7 +1144,7 @@ def activate(a: RouteArgs, main: str) -> int:
         args = _marker_args(a, prev, planning, main)
         marker.update(args=args, planning_dir=planning, activated=time.time())
         _kept_fields(a, old, marker, same_phase=same_phase)
-        if code := _gate_ruling(a, marker, args[4], repo):
+        if code := _gate_ruling(a, marker, args[4], repo, answers):
             return code
         _identity(old, marker)
         if code := _grants(a, marker, repo):
@@ -1064,6 +1157,8 @@ def activate(a: RouteArgs, main: str) -> int:
 
     if code := update_marker(path, change, create=True):
         return code
+    # the round cap's answers, under their own file's lock once the marker's is let go
+    taken = _add_answers(repo, planning, answers)
     print(f"route active: {path}")
     import push_guard  # only --activate needs it: the hook runs on every tool call
 
@@ -1086,4 +1181,4 @@ def activate(a: RouteArgs, main: str) -> int:
     if line := checked(answer_form_line, session):
         print(line)
     _print_allow_rules(repo)
-    return 1 if foreign else 0
+    return taken or (1 if foreign else 0)

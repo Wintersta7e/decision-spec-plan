@@ -156,7 +156,7 @@ class RouteArgs(argparse.Namespace):
     gate_unrule: str | None = None
     grant: list[str] | None = None  # KIND SCOPE
     grant_drop: str | None = None
-    review: Literal["on", "off"] | None = None
+    review: Literal["on", "off", "more", "rethink"] | None = None
     activate: bool = False
     end: bool = False
     next: bool = False
@@ -608,7 +608,8 @@ def parser(description: str | None = None) -> argparse.ArgumentParser:
     _ = ap.add_argument(
         "--quote",
         metavar="WORDS",
-        help="with --gate-rule, --grant, --review off or --sins off: the user's words, "
+        help="with --gate-rule, --grant, --review off|more|rethink or --sins off: the "
+        "user's words, "
         "verbatim from a prompt they typed or the answer they selected in this turn",
     )
     _ = ap.add_argument(
@@ -632,11 +633,12 @@ def parser(description: str | None = None) -> argparse.ArgumentParser:
     )
     _ = ap.add_argument(
         "--review",
-        choices=("on", "off"),
+        choices=("on", "off", "more", "rethink"),
         help="with --activate: on — push_guard.py holds each push until a review "
         "verdict covers it, for a review the user asked for (the pre-push pair, "
         "execution.md); off clears it, with --quote unless that review's push is out. "
-        "Kept across re-activations",
+        "Kept across re-activations. At the review-round cap, with --quote: more "
+        "allows one round past it, rethink starts the count again",
     )
     _ = ap.add_argument(
         "--activate",

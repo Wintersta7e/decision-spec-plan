@@ -1933,6 +1933,10 @@ def collect(
         return None
     # Without --repo, --activate wrote the marker in the planning dir's repository.
     route = marker_path(a.repo or base, str(base.resolve())) if use_git else None
+    if use_git:
+        from . import rounds  # lazily (TID253): only a route that reviewed has the file
+
+        extra = [*extra, *rounds.summary(base, a.repo or base)]
     state, index_text = _file_facts(a, _rung(a, route), fresh=fresh, extra=extra)
     cache = None
     if use_git and a.repo:

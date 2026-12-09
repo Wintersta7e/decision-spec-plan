@@ -15,7 +15,7 @@ import os
 import pathlib
 import re
 from collections.abc import Mapping
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from . import common
 from .common import EXEC, RegistryEntry, StrPath, as_dict, as_list
@@ -271,3 +271,60 @@ def record_round(planning_dir: StrPath, cyc: Cycle, stem: str, seat: str) -> Non
             seats.append(seat)
         rnd["seats"] = seats
         common.write_atomic(path, json.dumps(state, indent=1) + "\n")
+
+
+def backed(state: Mapping[str, list[dict[str, object]]], cyc: Cycle) -> set[str]:
+    """Return the `at` of each of the user's words backing an answer of cyc's cycle."""
+    return {
+        str(a["source"])
+        for a in state.get("answers", [])
+        if _same(a, cyc) and a.get("source")
+    }
+
+
+def add_answer(
+    planning_dir: StrPath,
+    cyc: Cycle,
+    kind: Literal["more", "rethink", "waive"],
+    quote: str,
+    source: str,
+) -> bool:
+    """Record the user's answer to the round cap, in their words, under the lock.
+
+    more allows one round past the cap, rethink starts the count again; a waive
+    is kept for the report. source is the `at` of the user's words that back it, and
+    words that back an answer of the cycle back no other: False, nothing recorded.
+    An empty source backs none, since backed cannot tell it was used. Why: one "one
+    more round" quoted twice bought two rounds. Never called inside the marker's
+    lock: one lock at a time.
+    """
+    if not source:
+        return False
+    path = _path(planning_dir)
+    with common.exclusive(path.with_name(f"{ROUNDS}.lock")):
+        state = load(planning_dir)
+        if source in backed(state, cyc):
+            return False
+        answer: dict[str, object] = {"branch": cyc.branch, "onto": cyc.onto}
+        answer |= {"at": _now(), "kind": kind, "quote": quote, "source": source}
+        state["answers"].append(answer)
+        common.write_atomic(path, json.dumps(state, indent=1) + "\n")
+        return True
+
+
+def summary(planning_dir: StrPath, repo: StrPath) -> list[str]:
+    """Return the report's lines: repo's rounds of the cap, then each answer's quote.
+
+    None at all without the file, so a route that never reviewed reports as before.
+    """
+    if not _path(planning_dir).exists() or (cyc := cycle(repo, planning_dir)) is None:
+        return []
+    state = load(planning_dir)
+    n, allowed = count(state, cyc)
+    lines = [f"review rounds: {n} of {allowed} on {cyc.branch or 'a detached HEAD'}"]
+    lines += [
+        f'  {a.get("kind")} ({a.get("at")}): "{a.get("quote")}"'
+        for a in state["answers"]
+        if _same(a, cyc)
+    ]
+    return lines
