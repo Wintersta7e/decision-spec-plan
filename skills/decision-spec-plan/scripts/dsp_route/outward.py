@@ -352,6 +352,20 @@ REF_OPTIONS = {
     ("gh", "ci-run"): ("--ref", "-r"),
     ("glab", "ci-run"): ("--ref", "-r", "--branch", "-b"),
 }
+# The options that hand a CI run inputs or variables, by tool: `gh workflow run`'s and
+# `glab ci run`'s documented ones. A run given them does more than a grant named.
+CI_INPUTS = {
+    "gh": ("-f", "-F", "--field", "--raw-field", "--json"),
+    "glab": (
+        "-i",
+        "--input",
+        "-f",
+        "--variables",
+        "--variables-env",
+        "--variables-file",
+        "--variables-from",
+    ),
+}
 COMPUTED = re.compile(r"[$`]")
 # the assignments a line may lead with and still name its action: the forge CLIs' host
 # and repository, which the action reads; any other (HOME, GITLAB_CONFIG_DIR) may change
@@ -1016,7 +1030,8 @@ def _forge_action(c: shell_cmd.Cmd, here: str | None) -> "grants.Action | None":
     issue's; with none, gh and glab take the current branch's request (`@<branch>`),
     and an issue verb names none. A release's ref is its tag; a request's source branch
     and a run's ref come from REF_OPTIONS, a new request's else from the current
-    branch. An `api` write's item is its endpoint. None when an option before the verb
+    branch. A CI run's item is its workflow, run or job word (_ci_item), an `api`
+    write's its endpoint. None when an option before the verb
     may take it (_opted), a word it needs is computed or may be an option's value, the
     subcommand is unmapped, or a merge or close also deletes the branch.
     """
@@ -1049,7 +1064,10 @@ def _forge_action(c: shell_cmd.Cmd, here: str | None) -> "grants.Action | None":
                 and (numbered or name == "release")
             ):
                 return None
-            ok_item, item = _forge_item(rest[n], name, nxt, here)
+            if name == "ci-run":
+                ok_item, item = _ci_item(c.name, rest[v], rest[v + 1 :])
+            else:
+                ok_item, item = _forge_item(rest[n], name, nxt, here)
             ok_ref, ref = _forge_ref(c.name, name, nxt, rest[v + 1 :], here)
             ok = ok_item and ok_ref
         case _:
@@ -1092,6 +1110,29 @@ def _forge_item(
         branch = _branch(here) if noun != "issue" else None
         return branch is not None, f"@{branch}"
     return bool(re.fullmatch(r"[0-9]+", nxt)), ("#" if noun == "issue" else "!") + nxt
+
+
+def _ci_item(tool: str, verb: str, after: Sequence[str]) -> tuple[bool, str | None]:
+    """Return whether a CI run's item is named, and the item.
+
+    The workflow, run or job word: the first word after the verb that is no option and
+    no ref or repository option's value. No grant names one, so the user is asked for
+    it each time. With none, `glab ci run` runs the branch's pipeline (no item); the
+    other verbs pick one as they run. Not named: that pick, and a run given CI_INPUTS
+    (a short one inside a cluster or with its value attached too).
+    """
+    inputs = CI_INPUTS[tool]
+    shorts = "".join(o[1] for o in inputs if not o.startswith("--"))
+    takes = (*REF_OPTIONS[(tool, "ci-run")], "-R", "--repo")
+    item, value = None, False
+    for w in after:
+        if w.partition("=")[0] in inputs or re.match(rf"-[^-=]*[{shorts}]", w):
+            return False, None
+        if value or w.startswith("-"):
+            value = not value and w in takes
+        elif item is None:
+            item = w
+    return item is not None or (tool, verb) == ("glab", "run"), item
 
 
 def _forge_ref(
