@@ -12,7 +12,7 @@ merged checkpoint (F41); each lane not merged gets a line with its commits since
 main branch, the gate log at its SHA, their trailers and what its worktree left
 uncommitted — the check of a group's return (F80). A lane is any `lanes/*-checkpoint.md`
 but another phase's `p<Q>-…`. Every gate log's last `exit=` line is reported; a log
-without one is still running or was piped. A HANDOFF.md (or SESSION-HANDOFF.md) over 40
+without one is still running or was piped. A HANDOFF.md (or SESSION-HANDOFF.md) over 12
 KB and an unmerged lane's checkpoint over 35 lines are flagged (F76), and its rulings
 file over 12 KB (F67). With --repo, the decision index's
 `> **Base**: `<ref>` at `<sha>`` and `> **Assumes**: `<ref>` at `<sha>`` lines are

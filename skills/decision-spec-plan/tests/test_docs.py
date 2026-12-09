@@ -601,6 +601,16 @@ class PluginFiles(support.Sandbox):
             support.grep(crit, "__tests__", F=True),
         )
 
+    def test_help_names_the_handoff_size_flagged(self) -> None:
+        """route_state.py --help names the HANDOFF size the report flags."""
+        from dsp_route import report
+
+        said = (
+            f"HANDOFF.md (or SESSION-HANDOFF.md) over {report.HANDOFF_MAX // 1000} KB"
+        )
+        helped = flat(self.py("route_state.py", "--help").out)
+        self.ok(f"route_state.py --help says {said!r}", said in helped, helped[:400])
+
     @in_checkout
     def test_readme_tells_what_the_hook_shows(self) -> None:
         """README says the hook shows the recorded budget, not a wave's spend."""
