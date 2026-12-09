@@ -351,9 +351,11 @@ rounds added defects four times, each caught only by luck (F110).
 > your own at `<head>` (`cd <scratchpad>/<your-id> && git clone -q file://<repo> clone`, then check
 > out `<head>` there: a `hunt-` seat changes nothing in the repository), its path and exit code
 > recorded. Write <`<planning-dir>/hunt/<round>/fixreg.md` |
-> `<planning-dir>/reviews/p<P>-push<n>/fixreg-r<k>.md`>: a line per claim `FIXED | NOT FIXED —
-> <finding id> — <probe path, exit>`, then each defect a diff adds in the hunt brief's report table.
-> <closing lines> Reply with the path, the count per verdict and the count of added defects.
+> `<planning-dir>/reviews/p<P>-push<n>/fixreg-r<k>.md`>: <for a push's round: line 1
+> `delta=<from>..<to>` with the range given, `<base>..<head>`, as full 40-character SHAs;> a line per claim `FIXED | NOT FIXED —
+> <finding id> — <probe path, exit>`, then each defect a diff adds in the hunt brief's report table,
+> at <the user's bar: the severities the user asked this review to report; every severity when they
+> named none>. <closing lines> Reply with the path, the count per verdict and the count of added defects.
 
 ## The pre-push pair
 
