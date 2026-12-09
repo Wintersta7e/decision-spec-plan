@@ -32,7 +32,7 @@ verification** (a ruling on an unverified claim propagates into every plan).
 **Say which, why, the headcount, the models and the cost** — agents per stage, summed; the model
 and effort you picked for each role, with a one-line reason (`prompts.md` header: the session's model unless the role's row names another;
 `effort: "high"` on every dispatch); each stage's wall-clock and each role's cost per `references/costs.md`, summed — never an
-estimate. **Name every other active route on the account** (`--activate` lists them; Quota, below).
+estimate.
 **At M and L, wait for the user's go-ahead before the first dispatch** — once, not per stage; the
 answer may stop the round, cut a role, or change a role's model or effort (`failure-modes` F45,
 F88). Restate the headcount when the index fixes it.
@@ -193,8 +193,8 @@ exits 0 — every criterion maps to a task and a test file — and you read ever
 `references/execution.md`: lanes of fresh task-group agents, one integrator per wave, you check
 its SHAs first-hand; no lane merges a file outside its plan (`scope_check.py --diff`) or a test it
 dropped, skipped or weakened unruled (`test_check.py`; at S, you run
-both before the push). Every outward action (push, PR, release) is asked for when it happens (F81), and a
-push sends only commits a full gate passed (`push_guard.py`) — except a check the user ruled skipped, a branch ruled `ungated` (CI, not yet run, is its gate), and an identical-patch rebase, never its review. The seven sins review only really
+both before the push). Every outward action (push, PR, release) is asked for when it happens unless the user's own words granted that verb and target for the route (F81), and a
+push sends only commits a full gate passed (`push_guard.py`) — except a check the user ruled skipped, a branch ruled `ungated` (CI, not yet run, is its gate), an identical-patch rebase and a push over http(s) to a near host, never its review (`gates.md` has the near-push and interpreter-body limits). The seven sins review only really
 large work: at L, the phase's last push; at any rung, a push the user asks a review of — `--sins on`
 before it, `off` after (below L the user may pick two seats: `--review on`); past 30 commits, slice by slice (`sins/lead.md`, code mode; F70, F95).
 
@@ -219,12 +219,12 @@ before it, `off` after (below L the user may pick two seats: `--review on`); pas
   idle notice repeating a return you have: one line, no tool call (F69).
 - **Never batch several edits to one file in one message**, yours or an agent's.
 - **Measure before ruling.** When two agents disagree about the tree, open the code or run a probe.
-- **Quota.** Routes on one account share its weekly limit — four at once hit it in a day and
-  stalled 62.7 h (F63). Before a stage estimated at ≥20M, quote `usage_report.py`'s
-  figures so far and the estimate. The route's goes to `route_state.py --budget` once, at the
-  go-ahead (S: told, not asked); its hook holds `exec-` dispatches until the user answers and past
-  125%, and gives each an ETA to tell them (`execution.md`, F74, F83) — headless (`claude -p`) it
-  holds nothing: record it anyway, report it at the end. A stage >25% over its announced headcount, or grown into the next rung:
+- **Quota.** Before a stage estimated at ≥20M, quote `usage_report.py`'s figures so far and the
+  estimate. The route's goes to `route_state.py --budget` once, at the go-ahead (S: told, not
+  asked); its hook holds `exec-` dispatches past a budget grant, else unanswered or past 125%, and
+  gives each an ETA to tell them (`execution.md`, F74, F83) — headless (`claude -p`) it holds
+  nothing: record it anyway, report it at the end. A stage >25% over its announced headcount, or
+  grown into the next rung:
   re-announce and wait for the user.
 - **The route runs unattended** — never ask the user to `/clear` or restart mid-route. An
   auto-compact window ≈ 300000 (`autoCompactWindow` per model under `modelSettings`, or
