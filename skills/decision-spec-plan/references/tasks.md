@@ -22,12 +22,17 @@ each dispatch and reserves nothing. The lead fixes nothing; each kept finding go
 A review of a change, at S, rests its verdict on what it read and ran (F104):
 1. Fetch the change and record its range in the index's header, `> **Review**: `<base-sha>..<head-sha>``
    (`templates.md` §1): the review covers every file `git diff --name-only` of that range lists.
-2. Probe in a tree of the review's own — `git worktree add --detach <scratch-dir> <head-sha>` — never
+2. Size the readers before the first goes out. A change too large for one reader is read in slices
+   of whole files summing at most 4,000 lines, one reader a slice — each file weighed by
+   `git diff --numstat` of that range (added + deleted), or by its line count at the head when it
+   is read whole; a file larger than a slice gets a reader of its own. The figure is reader
+   capacity measured on two machines' start contexts, 4,190 and 4,970 lines, rounded down.
+3. Probe in a tree of the review's own — `git worktree add --detach <scratch-dir> <head-sha>` — never
    the lead's checkout or the branch under review: a test, a reproduction, the code run on the input
    a finding says breaks it. Record each probe in the Coverage section with its exit code.
-3. Label each changed file in the Coverage section as you go: `Read in full`, `Diff read` or
+4. Label each changed file in the Coverage section as you go: `Read in full`, `Diff read` or
    `Not read`. Tests, recordings, documentation and lockfiles are exempt.
-4. The verdict says unfinished while any file is Not read or no probe has run;
+5. The verdict says unfinished while any file is Not read or no probe has run;
    `decision_check.py` fails the index otherwise, and the hook refuses posting the review's
    comments while it fails.
 

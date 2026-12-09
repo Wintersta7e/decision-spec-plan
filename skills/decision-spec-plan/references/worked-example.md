@@ -61,7 +61,7 @@ Each question became a **Default the user may overturn**, eleven in the end: "1.
 Lane 0, supersedes, defects, contract deltas); §1.1–§1.8 hold the contract and §1.9 the criteria
 `AC-P1-1-<n>`. Draft one had 17; `criteria_check.py` printed 17 of 17 ok.
 
-`plans/p1-01-csv-import.md`: header, architecture, the measured defect, a File structure table
+`plans/p1-01-csv-import.md`: header, a group digest of what binds every task, architecture, the measured defect, a File structure table
 whose every row cites an ask, global rules (one task, one commit; test-first; gates written to a
 file, never piped), eight tasks each naming its spec section, criteria and test file, an
 **Acceptance mapping** (`AC-P1-1-13 | 5 | internal/store/import_test.go`) and the **execution

@@ -1,6 +1,9 @@
 # The task-group brief — full text
 
-Copy to `<planning-dir>/GROUP-BRIEF-p<P>.md` before the phase's first task group. Keep every
+Copy to `<planning-dir>/GROUP-BRIEF-p<P>.md` before the phase's first task group — one brief a
+phase: a later wave or fix round appends its section under a heading naming it, never a second
+brief or one that points to another. Once a lane's commits are pushed, the brief names the lane
+with `pushed=<SHA>`, its last pushed commit. Keep every
 unmarked rule (SKILL.md, 'Adapt, don't trim'); fill every `‹ADAPT›` — `route_state.py --next`
 prints no dispatch while one is left. Each dispatch it prints names this file, the lane's plan,
 worktree, checkpoint and rulings file, and the group's tasks: the rules below reach every group
@@ -21,13 +24,16 @@ user's machine) hold beside these.
 
 1. Your dispatch's checkpoint, when it names one: its orientation map names the files and symbols
    your tasks touch and the test commands that cover them — open those before you explore.
-2. Your plan's tasks, the ones your dispatch names, and the plan's header and gate table — your
-   dispatch gives their line ranges; read those, the rest only where a task points to it.
+2. Your plan's tasks, the ones your dispatch names, and the plan's group digest (a plan without
+   one: its header) and gate table — your dispatch gives their line ranges; read those, the rest
+   only where a task points to it.
 3. The rulings file your dispatch names, whole, and from the archive only the ids it names.
 
 ## Each task
 
-- Work only in your dispatch's worktree. Each task is one commit.
+- Work only in your dispatch's worktree. Each task is one commit. When this brief names your lane
+  with `pushed=<SHA>`, never fold, amend or rebase a commit reachable from it: a fix to pushed work is a
+  new commit.
 - **Commit rules:** ‹ADAPT: the subject convention the repo's `git log` shows (a `type:` prefix, a
   scope), subject length, body length, and the trailers — exactly these; add no trailer of your own
   (subagents default to adding one).›

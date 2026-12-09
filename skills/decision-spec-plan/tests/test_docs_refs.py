@@ -95,6 +95,16 @@ LEAD_ASKS_OLD = (
 )
 # glossary.md's budget entry names the grant's ceiling
 GLOSSARY_BUDGET = ("budget grant", "`standing`")
+# the reader capacity figure, built so this file is no hit of its own
+READER_FIGURE = "4" + ",000"
+READER_HOME = "references/tasks.md"
+# the briefs name the group digest, doc tasks and the pushed commit
+BRIEF_ANCHORS = {
+    "references/tasks.md": ("`git diff --numstat`",),
+    "references/briefs/group-brief.md": ("group digest", "`pushed=<SHA>`"),
+    "references/briefs/plan-brief.md": ("Group digest", "`[doc]`"),
+    "references/worked-example.md": ("digest",),
+}
 
 
 def closing_block(text: str) -> str:
@@ -212,6 +222,49 @@ class ReferenceTexts(support.Sandbox):
         block = flat(glossary[at:end]) if at >= 0 else ""
         for said in GLOSSARY_BUDGET:
             self.ok(f"glossary.md's budget hold names {said!r}", said in block, block)
+
+    def test_reader_figure_has_one_home(self) -> None:
+        """AC-P14-4-22: the reader capacity figure is written once, in tasks.md."""
+        files = [
+            p
+            for p in sorted(PLUGIN.rglob("*"))
+            if p.is_file()
+            and p.relative_to(PLUGIN).parts[0] != "tests"
+            and "__pycache__" not in p.parts
+        ]
+        hits = [
+            f"{p.relative_to(PLUGIN).as_posix()}:{i}"
+            for p in files
+            for i, ln in enumerate(p.read_text(encoding="utf-8").split("\n"), 1)
+            for _ in range(ln.count(READER_FIGURE))
+        ]
+        head = f"{len(files)} files scanned, {len(hits)} hits of {READER_FIGURE}"
+        print(head, *hits, sep="\n")  # noqa: T201
+        self.ok("files scanned", len(files) > 0)
+        self.ok("exactly one hit", len(hits) == 1, hits)
+        self.ok(
+            f"the hit is in {READER_HOME}",
+            hits[:1] != [] and hits[0].startswith(f"{READER_HOME}:"),
+            hits,
+        )
+
+    def test_briefs_name_the_digest(self) -> None:
+        """The briefs name the group digest, doc tasks and the pushed commit."""
+        from plan_lint import DIGEST_MAX
+
+        for rel, anchors in BRIEF_ANCHORS.items():
+            text = flat((PLUGIN / rel).read_text(encoding="utf-8"))
+            missing = [a for a in anchors if a not in text]
+            self.ok(f"{rel} names its anchors", not missing, missing)
+        brief = (PLUGIN / "references/briefs/plan-brief.md").read_text(encoding="utf-8")
+        row = next(
+            (ln for ln in brief.split("\n") if ln.startswith("| Group digest")), ""
+        )
+        self.ok(
+            f"the Group digest row states plan_lint's {DIGEST_MAX} lines",
+            f"{DIGEST_MAX} lines" in row,
+            row,
+        )
 
 
 if __name__ == "__main__":
