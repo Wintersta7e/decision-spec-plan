@@ -76,7 +76,9 @@ run `criteria_check.py` on the one spec file.)
   as it stands — add only a `model` you announced for groups (each call names `effort: "high"`)
   and the archived ruling ids a task needs. Each other lane gets a line saying why it takes none: an agent out, a red gate, a plan it waits for, ready for the
   integrator. The calls name `<planning-dir>/GROUP-BRIEF-p<P>.md`, which you write once before
-  the phase's first group from `briefs/group-brief.md`: the house rules, the commit-message rules
+  the phase's first group from `briefs/group-brief.md` — one standing brief a phase: a later wave or
+  fix round appends its section under a heading naming it, never a brief that points to another —
+  holding the house rules, the commit-message rules
   (the subject convention the repo's `git log` shows, lengths, trailers — **state them; subagents
   default to adding their own trailers**), "run a gate into a file and read the file, never pipe
   it through `tail`/`head`", and the checkpoint each group overwrites — ≤35 lines with an
@@ -92,12 +94,14 @@ run `criteria_check.py` on the one spec file.)
   part grew to 91 lines and each group re-read the stack (F76). **On its return, the hook's line
   for the lane is the check** — its SHA, commits since the main branch, the gate at that SHA, the
   commits' trailers, uncommitted work — never a hand probe of the tree (one lead spent 74% of its
-  cost hand-checking 18 returns, F80); then dispatch the next group as a **new agent** — no user step.
-  **Tell the user the ETA the hook answers each `exec-` dispatch with** — the median minutes of the
-  route's finished groups, the lane's first, plus the minutes of the gates the lane's plan names —
-  and the lane's, the median × its groups left plus those gates: one wave ran 3 h 37 m with no ETA
-  in any report until the user paused it, and the median alone said 77 min for a group that ran 341
-  (`failure-modes` F83).
+  cost hand-checking 18 returns, F80); accepting a return ends with `TaskStop` on its agent; then
+  dispatch the next group as a **new agent** — no user step.
+  **Tell the user each `exec-` dispatch's ETA**: the hook gives it once a group of that kind has
+  finished (an integrator's once an integrator has) — the median minutes of the route's finished
+  groups, the lane's first, plus the minutes of the gates the lane's plan names — and the lane's,
+  the median × its groups left plus those gates; with none finished it prints nothing, and you tell
+  the user so. One wave ran 3 h 37 m with no ETA in any report until the user paused it, and the
+  median alone said 77 min for a group that ran 341 (`failure-modes` F83).
   **Name every Stage 5 agent `exec-<plan-id>-<group>`** (a
   fix group `exec-<review>-fixes`, an integrator `exec-wave<w>`): `route_state.py`'s hooks find
   them by that prefix — they tell a group past 200k tokens of context to finish its task and
@@ -105,7 +109,10 @@ run `criteria_check.py` on the one spec file.)
   Never hand a finished agent its next group by `SendMessage`, and never write a lane brief whose
   "groups" are checkpoints inside one agent; a merge point other lanes wait for is a group
   boundary, not a pause. `SendMessage` only resumes a group a limit interrupted or answers an
-  agent's question.
+  agent's question. Your first message to a returned `exec-` agent since its return gets the hook's
+  line naming the return: such a message only answers the question or blocker its return stopped
+  on, asks for the rest of a cut-off return, or resumes it after a limit — the message is
+  delivered all the same.
   **Why:** a turn re-sends the agent's whole context; whole-lane agents of 150–550 turns
   averaged 230–630k tokens per turn and cost 4–37M each here, 13–30M on another machine, and lanes kept alive
   across groups by message ran 314–719 turns and cost 23–46M each (`failure-modes` F46). `dsp-deep`
@@ -118,7 +125,8 @@ run `criteria_check.py` on the one spec file.)
   verbatim with its id, to `<planning-dir>/lanes/<plan-id>-rulings.md` — append-only; a correction is
   a new entry naming the one it replaces — then `SendMessage` one line naming the id **to a group
   still running**, never to a finished one: it wakes to answer (seven pointers to finished groups
-  cost 0.33M in one run). The agent re-reads the file before each task and before each commit, and
+  cost 0.33M in one run), one message per ruling. A seam two plans share is ruled after both
+  owning sections return, never on one side's account. The agent re-reads the file before each task and before each commit, and
   the hook holds an `exec-` agent's `git commit` while the file changed after its last read.
   Between groups, with none of the lane's running, move each ruling the lane has applied and no
   later task depends on, verbatim, to `<plan-id>-rulings-archive.md`; the dispatch names any
@@ -131,16 +139,22 @@ run `criteria_check.py` on the one spec file.)
   every pointer still arrived 5–14 min late (`failure-modes` F59). A ruling that cannot wait for
   the next task boundary (the agent is doing harm now): `TaskStop` it, check `ps` for processes it
   started, append the ruling, and dispatch a fresh group from its last commit — the dispatch names
-  what `git status` shows the stopped agent left uncommitted, and whether to keep it.
+  what `git status` shows the stopped agent left uncommitted, and whether to keep it; an edit not
+  kept goes with `git restore --worktree <file>`, file by file, on the agent's own files only.
 - A lane the user hands to the second model instead cannot commit if its sandbox mounts `.git`
   read-only — commit on its behalf and re-run any red it reports yourself.
+- **A delegate session** (another Claude session on this machine the user hands a lane or a task)
+  gets its work by cross-session message: the hook never numbers one as the user's ask, so its
+  `Msg` lines stay the user's own — never tell it to skip them.
 - **Two lanes never share a worktree.** Before editing a worktree yourself, confirm its agent is
   idle and has no message pending — quiet is not idle.
 - **The lanes run on the user's machine.** Each dispatch states the repeat counts it allows, and
   that builds and suites run at low priority (`dsp-deep`); a run that passed on a SHA is never
-  re-run on it — yours included — its log is the evidence. Lanes of one project build into one
-  shared output dir where the toolchain allows it (`CARGO_TARGET_DIR`), and a lane's worktree
-  leaves with its build output and scratch clones. **Why:** an agent ran an end-to-end suite 60
+  re-run on it — yours included — its log is the evidence. Check load and memory before you
+  dispatch an end-to-end or container run. Each lane builds into a build dir per lane, inside its
+  worktree (`CARGO_TARGET_DIR` where the toolchain shares one), never one dir across lanes: a
+  shared one aborted a concurrent gate. A lane's worktree leaves with its build dir and scratch
+  clones. **Why:** an agent ran an end-to-end suite 60
   times where its brief said 20; a lead re-ran a green 20-minute check while the user's machine
   lagged and a game crashed out of memory; lane builds and scratch clones held 18 GB on a disk 89%
   full (`failure-modes` F100).
@@ -266,6 +280,12 @@ gates through `tail`, and one hid the lint error of a red commit. A gate log is 
 log the guard refuses is rerun. **Why:** a lead pushed main twice ungated and both CI runs went
 red, unnoticed for hours (`failure-modes` F56) — CI confirms a state proven green here; it never
 discovers one. On a branch the user ruled `ungated`, CI is the gate; main still needs a log.
+Each lane's gate also runs the cheap full-gate steps (lint, type checks). Your own full gate runs in
+the background, with the one wait loop (`WAIT_LOOP` in `scripts/dsp_route/jobs.py`, `<log>` the
+gate's log) as a second background command: its end is your notice. It also ends on a `stalled=`
+line newer than its start: read the line's `running=` and the log's last line, then wait again — a
+step known to run long — or stop the gate with `kill <pid>`, its `pid=` field, and treat the gate
+as red with the reason named; never stop it on the line alone.
 
 **Below L, a review the user asks for may be the pre-push pair** (`prompts.md`, the pre-push pair) in place of the
 seven sins below — the user picks. It never runs unasked. When the request names neither, ask once:

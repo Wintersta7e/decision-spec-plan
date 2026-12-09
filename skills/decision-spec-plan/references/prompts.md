@@ -86,7 +86,9 @@ sides; compare shapes; name what you searched; *measured* vs *by reading*; one v
 deltas, never totals; migration contents, never numbers; a producer names its caller; a gate that
 scans nothing fails; a test exercises the real shape; `‹COPY›` placeholders; hygiene — nothing from
 the planning dir reaches a commit, comment, fixture, log line or README; turn economy — batched
-lookups, ranged reads. **Never have one agent emit N large items** — fan out one agent per item.
+lookups, ranged reads; a ruling's date, cited when the ruling predates the round. An `exec-`
+repair or fix prompt names the phase's group brief, `GROUP-BRIEF-p<P>.md` in the planning dir,
+and restates none of it. **Never have one agent emit N large items** — fan out one agent per item.
 
 The turn-economy rule (batch known lookups, `grep -n` first, ranged reads) and an execution agent's
 one-group limit live in the `dsp-deep` and `dsp-mechanical` definitions, so they hold however a
@@ -363,6 +365,10 @@ Two `dsp-deep` agents in one message, `name`d `hunt-state-p<P>-push<n>` and
 `hunt-product-p<P>-push<n>` (sliced: `-s<k>`), so the hunters' hold keeps them find-only. **Why:**
 reviews that read only the code against the plan, or only the newest commits, passed seven defects
 a human reviewer found (F113).
+
+Every review prompt — the pair's, the sins', §8b's, a change review's readers — carries every lens
+and scope the user names into each reader's brief, an expert lens as tasks (the checks that
+expertise runs, each one a line); the lead drops the findings below the user's bar before posting.
 
 > You are the <state | product> seat of the pre-push review of <project>'s `<base>..<SHA>`, the
 > whole branch (<n> commits, gated), read in a clone of your own at <SHA>

@@ -48,6 +48,28 @@ EXECUTION_ROUNDS = (
 ROUNDS_OLD = (
     "Three rounds at most, then the user: waive, one more, or rethink the change."
 )
+# execution.md: how the lead waits on its gates, briefs its groups and runs its lanes
+LEAD_RUNS = (
+    "returned `exec-` agent",
+    "once a group of that kind has finished",
+    "`running=`",
+    "`kill <pid>`",
+    "never a brief that points to another",
+    "cross-session message",
+    "a build dir per lane",
+    "cheap full-gate steps",
+    "after both owning sections return",
+    "one message per ruling",
+    "`git restore --worktree",
+    "ends with `TaskStop`",
+    "load and memory",
+)
+LEAD_RUNS_OLD = (
+    "one shared output dir",
+    "Tell the user the ETA the hook answers each `exec-` dispatch with",
+)
+# prompts.md: the paragraph for a prompt no brief covers
+UNBRIEFED = "A prompt no brief covers"
 
 
 def closing_block(text: str) -> str:
@@ -133,6 +155,22 @@ class ReferenceTexts(support.Sandbox):
             self.ok(f"prompts.md §8b names {said}", said in check, check)
         costs = flat((refs / "costs.md").read_text(encoding="utf-8"))
         self.ok("costs.md prices a sins fix round", "sins fix round" in costs)
+
+    def test_lead_runs_and_briefs(self) -> None:
+        """The lead's gate waits, standing brief and lane lines are in place."""
+        refs = PLUGIN / "references"
+        execution = flat((refs / "execution.md").read_text(encoding="utf-8"))
+        for said in LEAD_RUNS:
+            self.ok(f"execution.md names {said!r}", said in execution)
+        for old in LEAD_RUNS_OLD:
+            self.ok(f"execution.md drops {old!r}", old not in execution)
+        prompts = (refs / "prompts.md").read_text(encoding="utf-8")
+        at = prompts.find(UNBRIEFED)
+        para = flat(prompts[at : prompts.find("\n\n", at)]) if at >= 0 else ""
+        for said in ("`GROUP-BRIEF-p<P>.md`", "a ruling's date"):
+            self.ok(f"prompts.md's unbriefed paragraph names {said!r}", said in para)
+        lens = "every lens and scope the user names"
+        self.ok(f"prompts.md names {lens!r}", lens in flat(prompts))
 
 
 if __name__ == "__main__":
