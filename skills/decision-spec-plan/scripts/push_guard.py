@@ -1647,7 +1647,8 @@ class _Walk:
         # the names of files a command may write: a redirect target, a script a shell
         # runs, a word of a command that writes none it names is not one (`chmod +x x.sh
         # && ./x.sh` was held); a script so named twice may be written before it runs
-        written = [t.text for t, _ in redirects(command)]
+        # a string git or a wrapper may run as shell still names what it writes
+        written = [t.text for t, _ in redirects(command, every_string=True)]
         # only a push that is the whole command is checked: anything beside it may
         # change what it sends
         self.lone: bool = depth == 0 and lone_push(command, self.found)

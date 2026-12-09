@@ -685,5 +685,88 @@ class FedText(unittest.TestCase):
                 assert [c.fed_text for c in found] == [want]
 
 
+# Quoted `>` that writes nothing: a commit message, an argument, a dangling redirect.
+REDIRECT_PHANTOM = [
+    "git commit -m 'fix: x > y'",
+    "echo 'a > b'",
+    "python3 -c 'print(1 > 2)'",
+    "echo hi > ; ls",
+    "ls >\nrm d",
+    "cat <<< 'a > b'",
+    "cat <<'EOF'\na > b\nEOF",
+    # a known limit: a string piped into a shell is left unread
+    "echo 'echo x > f' | bash",
+]
+# Writes a shell runs: a shell's `-c` operand or fed text, `$( )`, `eval`, a redirect.
+REDIRECT_KEPT = [
+    ("zsh -c 'echo x > f'", ["f"]),
+    ("dash -c 'echo x > f'", ["f"]),
+    ("ksh -c 'echo x > f'", ["f"]),
+    ("mksh -c 'echo x > f'", ["f"]),
+    ("yash -c 'echo x > f'", ["f"]),
+    ("fish -c 'echo x > f'", ["f"]),
+    ("busybox sh -c 'echo x > f'", ["f"]),
+    ("bash <<< 'echo x > f'", ["f"]),
+    ("sh <<'EOF'\necho x > f\nEOF", ["f"]),
+    ("bash <<EOF\necho x > f\nEOF", ["f"]),
+    ("bash -c 'echo hi > o2'", ["o2"]),
+    ("echo $(echo hi > o3)", ["o3"]),
+    ("eval 'echo x > o4'", ["o4"]),
+    ("sh -ec 'echo y > o5'", ["o5"]),
+    ("echo hi > f1", ["f1"]),
+    ("/bin/bash -c 'echo a > o6'", ["o6"]),
+    ("sudo bash -c 'echo a > o7'", ["o7"]),
+    ("env bash -c 'echo a > o8'", ["o8"]),
+    ("bash -x -c 'echo a > o9'", ["o9"]),
+    ("bash -c 'bash -c \"echo a > o10\"'", ["o10"]),
+    ('eval "echo a > o11"', ["o11"]),
+]
+# Every static string read as shell: the reading a check of outward writes keeps.
+REDIRECT_WIDE: list[tuple[str, list[str]]] = [
+    ("git commit -m 'fix: x > y'", ["y"]),
+    ("echo 'a > b'", ["b"]),
+    ("python3 -c 'print(1 > 2)'", ["2"]),
+    ("echo hi > ; ls", []),
+    ("ls >\nrm d", []),
+    (
+        (
+            "git -c core.sshCommand='sh -c \"echo > .git/hooks/pre-push\"' "
+            "push origin main"
+        ),
+        [".git/hooks/pre-push"],
+    ),
+    # a here-string fed to a shell is read once
+    ("bash <<< 'echo x > f'", ["f"]),
+    ("cat <<< 'a > b'", ["b"]),
+]
+
+
+class Redirects(unittest.TestCase):
+    """The output redirects of a line; a string is shell only where one runs it."""
+
+    def test_rows(self) -> None:
+        """Each table is whole, so an emptied one fails."""
+        rows = (len(REDIRECT_PHANTOM), len(REDIRECT_KEPT), len(REDIRECT_WIDE))
+        assert rows == (8, 21, 8)
+
+    def test_phantom(self) -> None:
+        """A `>` in a string no shell runs, or after a dangling redirect: no write."""
+        for text in REDIRECT_PHANTOM:
+            got = [t.text for t, _ in shell_cmd.redirects(text)]
+            assert got == [], f"{text!r}: {got}"
+
+    def test_kept(self) -> None:
+        """A shell operand, `$( )`, `eval` and a plain redirect name their file."""
+        for text, want in REDIRECT_KEPT:
+            got = [t.text for t, _ in shell_cmd.redirects(text)]
+            assert got == want, f"{text!r}: {got}"
+
+    def test_every_string(self) -> None:
+        """every_string reads each static string with shell syntax as shell."""
+        for text, want in REDIRECT_WIDE:
+            got = [t.text for t, _ in shell_cmd.redirects(text, every_string=True)]
+            assert got == want, f"{text!r}: {got}"
+
+
 if __name__ == "__main__":
     _ = unittest.main()

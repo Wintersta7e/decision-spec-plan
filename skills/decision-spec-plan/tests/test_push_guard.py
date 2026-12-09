@@ -419,6 +419,8 @@ class GuardGateLogs(support.Route):
             "git push origin main 2>.git/hooks/pre-push",
             "git push origin main >>.git/config",
             f"git push origin main >{support.GUARD} 2>&1",
+            # a string git or a wrapper may run as shell still names what it writes
+            "git push origin main --push-option='a > .git/config'",
         ):
             r = g(HELD, repo, cmd)
             self.ok(f"{cmd}: named", grep(r.out, "a file git or this guard"), r.out)

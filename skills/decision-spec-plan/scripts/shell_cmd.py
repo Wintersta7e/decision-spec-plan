@@ -1569,13 +1569,67 @@ def elements(text: str) -> list[str]:
 
 
 OUTPUTS = {">", ">>", ">|", "&>", "&>>"}
+# Every shell whose `-c` operand or fed text redirects() reads as shell code.
+ANY_SHELL = SHELLS | {"mksh", "yash", "fish"}
 
 
-def redirects(text: str) -> list[tuple[Word, list[Word]]]:
+def _writes(op: str, target: Word) -> bool:
+    """Whether the redirect op writes its target.
+
+    `<>` opens its file to write, `>&` one that names no descriptor.
+    """
+    return (
+        op in OUTPUTS
+        or op == "<>"
+        or (op == ">&" and not re.fullmatch(r"\d+-?|-", target.text))
+    )
+
+
+def _runs_shell(words: list[Word]) -> bool:
+    """Whether a word of the command is a shell of ANY_SHELL, by basename."""
+    return any(w.text.rsplit("/", 1)[-1] in ANY_SHELL for w in words)
+
+
+def _shell_operand(words: list[Word]) -> bool:
+    """Whether the next word is a string a shell runs: after `eval`, or a shell's `-c`.
+
+    words are the command's words before that string; `-c` may sit in a cluster (`-ec`).
+    """
+    if not words:
+        return False
+    if words[0].text == "eval":
+        return True
+    return bool(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", words[-1].text)) and _runs_shell(
+        words[:-1]
+    )
+
+
+def _shell_text(
+    t: Word, op: str | None, before: list[Word], *, every_string: bool
+) -> str | None:
+    """Return the text of word t a shell runs as code, None when none does.
+
+    op is the redirect t is the target of, before the command's words up to t: a
+    here-string or heredoc fed to a shell, a shell's `-c` operand or `eval`'s string,
+    or with every_string any static word.
+    """
+    if op and _runs_shell(before) and (fed := _fed_text(Redirect(op), t)) is not None:
+        return fed
+    if t.static and (every_string or _shell_operand(before[:-1])):
+        return t.text
+    return None
+
+
+def redirects(
+    text: str, *, every_string: bool = False
+) -> list[tuple[Word, list[Word]]]:
     """Return (target word, the words of the command before it) of each output redirect.
 
-    `$( )` and `bash -c` strings included as words() reads them; the words are only `}`
-    after a group and none after a `)`.
+    `$( )` included; a static string with shell syntax is read as shell only when it is
+    a shell's `-c` operand, a here-string or heredoc fed to a shell, or follows `eval`,
+    or for every string with every_string (a string git or a wrapper may run as shell).
+    The words are only `}` after a group and none after a `)`; an operator after a
+    dangling redirect ends it.
     """
     out: list[tuple[Word, list[Word]]] = []
 
@@ -1588,22 +1642,18 @@ def redirects(text: str) -> list[tuple[Word, list[Word]]]:
                     op = t
                 else:
                     before = []
+                    op = None
                 continue
-            if op:
-                # `<>` opens its file to write, `>&` one that names no descriptor
-                if (
-                    op in OUTPUTS
-                    or op == "<>"
-                    or (op == ">&" and not re.fullmatch(r"\d+-?|-", t.text))
-                ):
-                    out.append((t, list(before)))
-                op = None
-            else:
+            if op and _writes(op, t):
+                out.append((t, list(before)))
+            if not op:
                 before.append(t)
+            fed = _shell_text(t, op, before, every_string=every_string)
+            op = None
             for sub in t.subs:
                 collect(sub, text)
-            if t.static and t.text != text and SYNTAX.search(t.text):
-                collect(scan(t.text)[0], t.text)
+            if fed is not None and fed != text and SYNTAX.search(fed):
+                collect(scan(fed)[0], fed)
 
     collect(scan(text)[0], text)
     return out
@@ -1954,7 +2004,8 @@ class Simple(NamedTuple):
 def simple_commands(text: str) -> list[Simple]:
     """Return each simple command of text, wrappers kept, with its redirects.
 
-    `$( )` and static strings that hold shell syntax read as redirects() reads them.
+    `$( )` and every static string that holds shell syntax read, as
+    redirects(every_string=True) reads them.
     """
     out: list[Simple] = []
 

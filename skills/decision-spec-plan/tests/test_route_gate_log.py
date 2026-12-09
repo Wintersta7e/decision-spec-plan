@@ -132,6 +132,8 @@ class GateLogWrites(support.Route):
             r"cat > {GL} <<EOF\nsha=abc dirty=0\nEOF",
             "{ echo sha=abc dirty=0; true; echo exit=0; } > {GL}",
             "perl -pi -e s/1/0/ {GL}",
+            # a shell the lead-edit count does not read still forges the log
+            "zsh -c 'echo exit=0 > {GL}'",
             (
                 r"{ echo \"sha=$(git rev-parse HEAD) dirty=0\"; make test; "
                 r"echo \"exit=$?\"; } > {GL}"
