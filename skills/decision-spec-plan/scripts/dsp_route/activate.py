@@ -385,7 +385,8 @@ def _review(
     if a.review == "on":
         reviews = pathlib.Path(planning, "reviews").glob("*-verdict.md")
         prior = sorted(p.name for p in reviews)
-        _ = marker.setdefault("review", {"at": now(), "prior": prior})
+        review = {"at": now(), "prior": prior, "by": "user"}
+        _ = marker.setdefault("review", review)
         return 0
     if a.review in {"more", "rethink"}:
         if (off := _off(f"--review {a.review}", a, places, out=False)) is None:

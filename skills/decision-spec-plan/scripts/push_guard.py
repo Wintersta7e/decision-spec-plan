@@ -34,8 +34,10 @@ With the sins on, or the pair (`--review on` in the marker: a review the user as
 below L; `--sins on`: rung L's phase-end push, or a review the user asked for), the push
 also needs a review that covers it, a seven-sins or pair verdict alike: a verdict under
 <planning-dir>/reviews/ whose first 10 lines hold `reviewed=<sha> base=<sha> blocking=0`
-(full SHAs), the reviewed commit an ancestor of the pushed one, every commit between
-them on an `after=` line (fixes made after the review), and the base an ancestor of the
+(full SHAs), the reviewed commit an ancestor of the pushed one, every non-merge commit
+between them (fixes made after the review) inside a `delta=<from>..<to>` stamp a seat
+wrote under reviews/<name>/ (`fixreg-r<k>.md` line 1, at most 30 commits; never the
+verdict's own lines), and the base an ancestor of the
 remote-tracking ref — or, for a branch the remote lacks, of one of that remote's
 tracking refs (nothing older than the base is unsent). A review of more than 30 commits
 counts only with a `slices=` line whose ranges, each at most 30 commits, cover every
@@ -742,23 +744,58 @@ def verdict_stamp(path: pathlib.Path) -> tuple[str, str] | None:
     return None
 
 
+def delta_stamps(planning: str, stem: str) -> list[tuple[str, str]]:
+    """Return the (from, to) of each `delta=<from>..<to>` stamp a seat wrote for stem.
+
+    A stamp is a line within the first 10 of a `*.md` under reviews/<stem>/, full
+    SHAs; the verdict, beside that folder, never holds one.
+    """
+    stamp = re.compile(r"delta=([0-9a-f]{40})\.\.([0-9a-f]{40})\s*")
+    return [
+        (m[1], m[2])
+        for p in sorted(pathlib.Path(planning, "reviews", stem).rglob("*.md"))
+        if p.is_file()
+        for ln in head_lines(p, 10)
+        if (m := stamp.fullmatch(ln))
+    ]
+
+
+def _uncovered(repo: StrPath, planning: str, stem: str, span: str) -> list[str]:
+    """Return the non-merge commits of span no `delta=` stamp of stem covers.
+
+    A stamp over SLICE_MAX non-merge commits covers nothing.
+    """
+
+    def commits(spec: str) -> list[str]:
+        return (git(repo, "rev-list", "--no-merges", spec) or "").split()
+
+    fixes = commits(span)
+    if not fixes:
+        return []
+    seen: set[str] = set()
+    for start, end in delta_stamps(planning, stem):
+        if len(part := commits(f"{start}..{end}")) <= SLICE_MAX:
+            seen |= set(part)
+    return [f for f in fixes if f not in seen]
+
+
 def reviewed(
     repo: StrPath, planning: str, sha: str, remote: str, onto: str | None
-) -> bool:
-    """Return whether a verdict covers sha.
+) -> list[str] | None:
+    """Return [] when a verdict covers sha, else the fixes the best one leaves out.
 
-    onto is the remote-tracking commit of the pushed branch, if any.
+    The best verdict passes every other check (stamp, ancestry, base, slices) and
+    leaves the fewest non-merge commits after its `reviewed=` outside a seat's
+    `delta=` stamps; None when no verdict passes those. onto is the remote-tracking
+    commit of the pushed branch, if any.
     """
+    best: list[str] | None = None
     for v in sorted(pathlib.Path(planning, "reviews").glob("*-verdict.md")):
         if not v.is_file() or (stamp := verdict_stamp(v)) is None:
             continue
         head = head_lines(v, 10)
         r, b = stamp
         if git(repo, "merge-base", "--is-ancestor", r, sha) is None:
-            continue
-        after = next((ln for ln in head if ln.startswith("after=")), "after=")
-        fixes = set(re.split(r"[ ,]+", after.partition("=")[2].strip()))
-        if set((git(repo, "rev-list", f"{r}..{sha}") or "").split()) - fixes:
             continue
         if onto:
             if git(repo, "merge-base", "--is-ancestor", b, onto) is None:
@@ -769,9 +806,14 @@ def reviewed(
             continue
         line = next((ln for ln in head if ln.startswith("slices=")), "slices=")
         slices = [s for s in re.split(r"[ ,]+", line.partition("=")[2].strip()) if s]
-        if covered(repo, b, r, slices):
-            return True
-    return False
+        if not covered(repo, b, r, slices):
+            continue
+        stem = v.name.removesuffix("-verdict.md")
+        if not (left := _uncovered(repo, planning, stem, f"{r}..{sha}")):
+            return []
+        if best is None or len(left) < len(best):
+            best = left
+    return best
 
 
 def active_route() -> str | None:
@@ -3583,7 +3625,15 @@ class Guard:
             *(r.arg for r in rs if r.kind == "final"),
         ]
         sins = m.get("sins") == "on"
-        # any present `review` value is on: the asked pre-push pair
+        # any present `review` value is on: the asked pre-push pair, or the review a
+        # dispatch turned on (`by` absent: the user's)
+        asked = m.get("review")
+        by = (
+            cast("dict[str, object]", asked).get("by")
+            if isinstance(asked, dict)
+            else None
+        )
+        kind = "pre-push review" if by == "dispatch" else "pre-push pair"
         return Route(
             planning,
             str(m.get("rung") or ""),
@@ -3591,7 +3641,7 @@ class Guard:
             (sins or "review" in m) and not self.review_skip,
             main and main.removeprefix("refs/heads/"),
             tuple(r for r in rs if r.kind == "ungated"),
-            "seven-sins review" if sins else "pre-push pair",
+            "seven-sins review" if sins else kind,
         )
 
     def pre_push(
@@ -3978,9 +4028,11 @@ class Guard:
         if route.review:
             src, sha, to = sent.src, sent.sha, sent.to.removeprefix("refs/heads/")
             onto = sent.onto or commit(repo, f"refs/remotes/{remote}/{to}")
-            if not reviewed(repo, route.planning, sha, remote, onto):
+            if (left := reviewed(repo, route.planning, sha, remote, onto)) != []:
                 tracking = f" (remote {remote}/{to} = {onto[:12]})" if onto else ""
                 entry = f"{src} = {sha[:12]}{tracking}"
+                if left:
+                    entry += f"\n  no delta= stamp: {' '.join(f[:12] for f in left)}"
                 if g := self.rebase_of.get(sha):
                     line = NOT_REVIEWED.format(
                         src=src, sha12=sha[:12], G12=g[:12], kind=route.kind
@@ -4080,13 +4132,15 @@ Its verdict,
 
   reviewed=<full SHA reviewed> base=<full SHA of the base> blocking=<new criticals and \
 highs neither fixed nor waived>
-  after=<full SHA of each fix committed after the review, space-separated>
   slices=<from>..<to> …   (over {SLICE_MAX} commits: the slices reviewed, each at most \
 {SLICE_MAX} commits)
 
+and a fix committed after the review needs a seat-written stamp: line 1 of
+{planning}/reviews/<name>/fixreg-r<k>.md reads delta=<full SHA>..<full SHA> (at most \
+{SLICE_MAX} commits).
 The push goes through once blocking=0, the reviewed commit is an ancestor of the \
 pushed one, every
-commit between them is on the after= line, the base is an ancestor of the \
+commit between them lies in a delta= stamp, the base is an ancestor of the \
 remote-tracking ref (for
 a new branch, of one of that remote's tracking refs), and a review of more than \
 {SLICE_MAX} commits

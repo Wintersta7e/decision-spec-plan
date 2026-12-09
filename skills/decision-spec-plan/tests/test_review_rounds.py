@@ -6,12 +6,14 @@ is the dispatches at one HEAD until its verdict is written; a cycle ends only wh
 branch moves on a far remote.
 """
 
+import fcntl
 import json
 import multiprocessing
 import multiprocessing.synchronize
 import re
 import shutil
 import subprocess
+import time
 import tomllib
 from pathlib import Path
 from typing import cast
@@ -711,4 +713,99 @@ class RoundAnswers(Capped):
             "an empty source records no answer",
             not rounds.add_answer(self.P, cyc, "more", said, ""),
             rounds.load(self.P),
+        )
+
+
+class Provenance(Rounds):
+    """The first review dispatch turns the review hold on, as the dispatch's."""
+
+    def review_field(self) -> dict[str, object] | None:
+        """The marker's review, None without one."""
+        m = cast("dict[str, object]", json.loads(self.MK(self.R).read_text()))
+        return cast("dict[str, object] | None", m.get("review"))
+
+    def kind(self) -> str:
+        """The review kind push_guard reads from the route's marker."""
+        import push_guard
+
+        route = push_guard.Guard("s1", review_skip=False).route(str(self.MK(self.R)))
+        assert route is not None
+        return route.kind
+
+    def test_dispatch_turns_review_on(self) -> None:
+        """AC-P14-4-9: a dispatch writes review.by dispatch, under the marker's lock."""
+
+        def clear(m: support.Marker) -> None:
+            for k in ("review", "sins", "sins_prior"):
+                _ = cast("dict[str, object]", cast("object", m)).pop(k, None)
+
+        self.addCleanup(self.edit_marker, clear)
+        self.edit_marker(clear)
+        _ = self.new_head()
+        lock = self.MK(self.R).with_name(self.MK(self.R).name + ".lock")
+        before = self.MK(self.R).read_bytes()
+        event = self.review("rev-a", "p1-push1") + "\n"
+        with lock.open("a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            proc = subprocess.Popen(
+                [PY, RS, "--hook"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=self.env,
+                text=True,
+            )
+            assert proc.stdin is not None
+            _ = proc.stdin.write(event)
+            proc.stdin.close()
+            time.sleep(1.0)
+            held = self.MK(self.R).read_bytes() == before and proc.poll() is None
+            fcntl.flock(f, fcntl.LOCK_UN)
+        assert proc.stdout is not None
+        with proc.stdout as stream:
+            out = cast("str", stream.read())
+        _ = proc.wait(timeout=60)
+        self.ok("the hook's write waits on the marker's lock", held, out)
+        got = self.review_field() or {}
+        self.ok(
+            "the first review dispatch writes review.by dispatch and the agent",
+            got.get("by") == "dispatch" and got.get("agent") == "rev-a",
+            f"{out}\n{got}",
+        )
+        self.ok("a dispatch's review is named so", self.kind() == "pre-push review")
+        self.gated()
+        r = self.pre_push()
+        self.ok(
+            "an unreviewed push is held naming the review",
+            r.code != 0 and "not reviewed:" in r.out,
+            r.out,
+        )
+        self.edit_marker(clear)
+        r = self.activate_route("--review", "on")
+        got = self.review_field() or {}
+        self.ok("--review on is the user's", got.get("by") == "user", f"{r.out}\n{got}")
+        self.edit_marker(
+            lambda m: cast("dict[str, object]", cast("object", m)).update(
+                review={"at": ts(-60), "prior": []}
+            )
+        )
+        self.ok("no by reads the user's: the pair", self.kind() == "pre-push pair")
+
+    def gated(self) -> None:
+        """A passing gate log of R's HEAD."""
+        head = self.rev(self.R)
+        _ = self.write(self.P / "lanes/prov-gate.log", f"sha={head} dirty=0\nexit=0\n")
+
+    def pre_push(self) -> support.Result:
+        """push_guard as git's pre-push hook in R, main to a new remote branch."""
+        line = f"refs/heads/main {self.rev(self.R)} refs/heads/main {'0' * 40}\n"
+        return self.py(
+            support.GUARD,
+            "--pre-push",
+            "origin",
+            str(self.T / "nowhere.git"),
+            input=line,
+            cwd=self.R,
+            merge=True,
+            env={"CLAUDE_CODE_SESSION_ID": "s1"},
         )
