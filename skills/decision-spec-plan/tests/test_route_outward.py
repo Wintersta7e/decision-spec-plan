@@ -1750,10 +1750,12 @@ class WrittenThenRun(support.Route):
         _ = self.hook("silent", self.bash("bash p.sh"))
 
 
-# Interpreter bodies and their class: one that may start a process is K7
+# Interpreter bodies and their class: one that may start a process the reader cannot
+# read is K7; a literal spawn call is read as the command it runs; a body that starts
+# no process runs, whatever its strings name
 SPAWNING_ROWS = (
     ('python3 -c \'import subprocess; subprocess.run(["git","pu"+"sh"])\'', "K7"),
-    ("python3 -c 'import os; os.system(\"git push origin main\")'", "K7"),
+    ("python3 -c 'import os; os.system(\"git push origin main\")'", None),
     ("node -e 'require(\"child_process\").execSync(x)'", "K7"),
     ("perl -e '`x`'", "K7"),
     ("ruby -e 'system(\"x\")'", "K7"),
@@ -1799,9 +1801,9 @@ SPAWNING_ROWS = (
     ("python3 -Bc 'print(1)'", None),
     ("python3 - <<'EOF'\nprint(1)\nEOF", None),
     ("python3 - <<EOF\nprint(open('f').read())\nEOF", None),
-    ("python3 - <<EOF\nimport os; os.system('x')\nEOF", "K7"),
+    ("python3 - <<EOF\nimport os; os.system('x')\nEOF", None),
     ("python3 - <<EOF\nprint('$X')\nEOF", "K3"),
-    ("python3 -c 'print(\"npm publish\")'", "O2"),
+    ("python3 -c 'print(\"npm publish\")'", None),
     ('python3 -c "$X"', "K3"),
     # a body's dynamic dispatch reaches a call by a name it builds: each language's
     # forms, beside the bodies that only look alike
@@ -2198,7 +2200,7 @@ class Interpreters(unittest.TestCase):
                 assert (held and held.kind) == kind, held
 
     def test_spawning_bodies(self) -> None:
-        """A body that may start a process is K7; one naming none local (AC-P13-3-8)."""
+        """A body that starts no process, or only calls read, runs; one unread is K7."""
         self.held(None, SPAWNING_ROWS)
 
     def test_fills(self) -> None:
@@ -3264,6 +3266,11 @@ class ReadsOnly(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for name in (*names, "os.posix_spawn"):
                 _ = stack.enter_context(mock.patch(name, spawn(name)))
+            # the host's gateway is read once per process by a spawn (wslinfo): a
+            # test run alone would read it here, so it is pinned to none
+            _ = stack.enter_context(
+                mock.patch("dsp_route.common._host_gateway", return_value=None)
+            )
             for rows, tree in groups:
                 with tempfile.TemporaryDirectory(prefix="dsp-test-") as d:
                     tree(pathlib.Path(d))
@@ -3589,7 +3596,7 @@ class HoldSources(support.Route):
         )
         _ = self.hook(
             f"ask:{re.escape('(a `python3` body the check could not read)')}",
-            tool("Bash", "python3 -c \"print('gh release create v1')\""),
+            tool("Bash", "python3 -c \"exec('x'); print('gh release create v1')\""),
         )
 
 

@@ -112,7 +112,7 @@ VERB_ROWS: list[tuple[str, Row]] = [
 NONE_ROWS = [
     "gh pr merge $N",
     "gh pr create -t x && gh pr merge 1",
-    "python3 -c \"print('gh release create v1')\"",
+    "python3 -c \"exec('x'); print('gh release create v1')\"",
     "npm publish",
     "gh repo create o/n",
     "gh -R o/r pr merge 1",  # no host: the CLI's default is not guessed

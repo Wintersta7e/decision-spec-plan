@@ -81,6 +81,7 @@ layers = [
   "activate | agent | asks | budget | fingerprint | gate_log | gate_only | handed | holds | inject | jobs | lead_edits | outward",
   "grants",
   "commands | record | report | spending | switch | transcript",
+  "spawns",
   "common",
 ]
 
