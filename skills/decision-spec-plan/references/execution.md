@@ -27,7 +27,10 @@ run `criteria_check.py` on the one spec file.)
   (F93); at S, tell them the first figure and go on. The hook holds every `exec-` dispatch until
   the user has answered after the record in the session that made it (at S, the first record
   never), and again once the route's spend since the first record passes 125% of the latest
-  total: record the route's new total, say what ran over and why, and wait again. Waves, a later group's re-sizing and a context-stopped
+  total: record the route's new total, say what ran over and why, and wait again. Under the
+  user's budget grant (`--grant budget <F>M`, its figure, or `standing`: the latest estimate
+  recorded by the grant's time × 1.25; outward steps below) a recorded figure at or under its
+  ceiling is told, never asked, and the hold comes once the spend passes that ceiling instead. Waves, a later group's re-sizing and a context-stopped
   group's successor ask nothing new. **Why:** one run quoted its Stage 5 figure half a minute
   after its first dispatches, from the older group median five times too high; in another, a
   wave ran 42% over and the headcount rule never fired; in one window 58 of 121 questions were
@@ -119,8 +122,8 @@ run `criteria_check.py` on the one spec file.)
   enforces the one-group limit itself, and ends its group at the first task boundary after a
   compaction or once its context passes 200k tokens (the hook tells it; F75) — a group that does
   either has outgrown its size: size the lane's next groups smaller — `--next` does; the route's
-  budget asks nothing new until its spend passes 125%. `dsp-deep` with the model and effort
-  announced for task groups (`prompts.md` header).
+  budget asks nothing new until its spend passes the ceiling of the user's budget grant, else
+  125%. `dsp-deep` with the model and effort announced for task groups (`prompts.md` header).
 - **Rulings reach a running lane through its file, never by message alone.** Append each ruling,
   verbatim with its id, to `<planning-dir>/lanes/<plan-id>-rulings.md` — append-only; a correction is
   a new entry naming the one it replaces — then `SendMessage` one line naming the id **to a group
@@ -330,15 +333,40 @@ user as a U-ruling; pre-existing highs go to the next phase's Lane 0. **Why:** a
 whose full gate was ALL GREEN 25/25 still carried two new highs, and the review's second round struck a
 first-proposed fix that would have crashed at every launch (`failure-modes` F70).
 
-**Outward actions are the user's, each time.** A push, a PR closed or merged, a branch deleted, an
-issue closed, a release: ask for each when it happens — an earlier answer authorizes only what its
-option named. A push's ask also names what its gate left out: each `skip:` ruling in force, a
-branch ruled `ungated` (its CI has not run), a head that passes as an identical-patch rebase (that
-tree was never gated: a change on the new base can still break it), a rebased head whose review
-must run again, and a standing `verdict-unrouted` flag. While a route is active the hook asks the user before each outward action it
-recognises and refuses it to every route agent; a command it cannot read runs, and a push stays the
-pre-push hook's (`gates.md`). **Why:** a lead closed nine dependency-update PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer
-(`failure-modes` F81).
+**Outward actions are the user's.** A push, a PR closed or merged, a branch deleted, an issue
+closed, a release: ask for each when it happens, unless the user's own words granted it — an
+earlier answer authorizes only what its option named. Record a grant before you act on it:
+`route_state.py <planning-dir> --phase <P> --activate --grant outward <scope> --quote '<their
+words>'`, scope `[<remote>:]<verb>[,<verb>…]<target>` (`@<ref>`, `!<n>`, `#<n>`), or
+`--grant budget <F>M|standing` for spend (above); it lasts until `--end`, and `--grant-drop G<n>`
+drops one the user withdraws. When `--grant` refuses the quote, ask the user one question that
+proposes the grant and record it from their answer. The hook lets the lead's outward action that
+a live grant covers exactly through with a line naming the grant, and logs each use; the report
+lists the grants with their uses. A push's verbs are `push`, `force-push` and `tag-push` — a
+remote ref delete is `delete-ref`, never a push grant's — and on a push that passed its checks
+`push_guard.py` prints `[push_guard] git push <args>: granted <ids>` or `[push_guard] git push
+<args>: no grant: ask the user first (execution.md)`: an ungranted plain push stays your own ask,
+in prose. A grant never lifts the gate proof or the review: a held push gets no line. A push's
+ask also names what its gate left out: each `skip:` ruling in force, a branch ruled `ungated`
+(its CI has not run), a head that passes as an identical-patch rebase (that tree was never gated:
+a change on the new base can still break it), a rebased head whose review must run again, and a
+standing `verdict-unrouted` flag. While a route is active the hook asks the user before each
+outward action it recognises that no grant covers, and refuses it to every route agent; a command
+it cannot read runs, and a push stays the pre-push hook's (`gates.md`). Raise an outward ask last
+in the turn, after collecting the lanes' returns. **Why:** a lead closed nine dependency-update
+PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer (`failure-modes` F81).
+
+**The user's "stop asking" hands you every call that is neither budget nor outward**: you rule
+each one yourself. It never licenses `--end`, a guard bypass or the lead doing a group's work; a
+guard in the target's own tooling stays the user's call; and no turn ends or waits while work the
+route can do remains: when one item blocks, start the next independent item's harvest; at a phase end with
+the next phase's work already named, start its next stage; a hold you think false goes to your
+ask queue while the other lanes run — never debug the plugin inside a route on another project.
+The hook's lines say where work belongs: a resumed session no route registered, in a repository
+with a route's marker, is told the route and its `--activate` command; after `--end`, the next
+prompt is told once that review fixes on the route's change re-activate the route and go to an
+`exec-` group; the lead's `npm`, `make setup`, `./setup*` or `gate.py` run in the main checkout
+is told that execution belongs to an `exec-` group in a lane worktree.
 
 **CI**, after you push (an outward action — yours and the user's): one background blocking watch
 (`gh run watch <run-id> --exit-status`, or the CI's equivalent) — one notification, no polling loop;
