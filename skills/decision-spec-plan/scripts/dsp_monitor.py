@@ -2359,7 +2359,8 @@ def main(argv: list[str] | None = None) -> int:
     if found is None:
         return 1
     if isinstance(found, str):
-        _show(found, open_tab=args.open_tab)
+        with contextlib.suppress(KeyboardInterrupt):
+            _show(found, open_tab=args.open_tab)
         return 0
     from dsp_route import record
 
@@ -2369,8 +2370,9 @@ def main(argv: list[str] | None = None) -> int:
         target=scan_forever, args=(live, scanner), name="dsp-scan", daemon=True
     ).start()
     try:
-        _show(f"http://localhost:{live.port}/", open_tab=args.open_tab)
+        # a stop while the URL is shown (a browser still opening) stops cleanly too
         with contextlib.suppress(KeyboardInterrupt):
+            _show(f"http://localhost:{live.port}/", open_tab=args.open_tab)
             while True:
                 time.sleep(3600)
     finally:
