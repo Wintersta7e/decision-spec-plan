@@ -42,7 +42,12 @@ had said to leave alone, other tickets' work. It checks the other direction too:
 ask must have a row that cites it, or a user ruling that names it — one a row cites, or
 one that defers it (deferred, backlog, dropped, out of scope, not this round). One route
 reported a phase finished with an ask no plan row served, and this check green. With
---glob, only the matched plans' rows serve.
+--glob, only the matched plans' rows serve. An ask a decision row (first cell
+`**D<n>**`) cites in its `Serves` cell while the row says `backlog` is parked by that
+decision, and fails as `Ask<n>  (parked by D<n> — a user ruling must defer it)` even
+when a plan row cites it, unless a user ruling that names the ask defers it, or the row
+cites a user ruling that defers: parking a literal ask is the user's call, never a
+decision's.
 
 With `--diff <base>..<head>` or `--diff <base>...<head>` (in `--repo`, default `.`) it
 lists every file the range changed that no plan's File structure section lists: what a
@@ -65,11 +70,11 @@ no file counts), 2 when no plan matched or no plan has a File structure section.
 `--waves`: 0 when no wave shares a file, 1 when one does or a plan is missing from the
 index's plan set, 2 when the index has no table with `Plan` and `Wave` columns. With
 `--asks`: 0 when every row cites an ask and every ask is served or deferred, 1 when a
-row cites none or lists a file not to touch or an ask is neither, 2 when the plans list
-no file. With `--diff`: 0 when every changed file is planned, 1 when one is not, 2 when
-the range changed nothing or git failed. 2 also when `--diff` is no range: a single
-revision, a pathspec or an option is refused before git runs, since `git diff` against
-the worktree rewrites a stat-dirty index.
+row cites none or lists a file not to touch or an ask is neither or parked, 2 when the
+plans list no file. With `--diff`: 0 when every changed file is planned, 1 when one is
+not, 2 when the range changed nothing or git failed. 2 also when `--diff` is no range:
+a single revision, a pathspec or an option is refused before git runs, since `git diff`
+against the worktree rewrites a stat-dirty index.
 """
 
 import argparse
@@ -188,6 +193,53 @@ def unserved(text: str, cited: set[str]) -> list[str]:
     return out
 
 
+def decision_rows(text: str) -> list[tuple[str, str, str]]:
+    """(D<n>, its Serves cell, the whole row) for each decision row of text.
+
+    A decision row is a table row whose first cell is `**D<n>**`, in a table with a
+    `Serves` header; a table without one contributes nothing.
+    """
+    out: list[tuple[str, str, str]] = []
+    serves: int | None = None
+    table = False
+    for line in text.split("\n"):
+        if not line.startswith("|"):
+            table = False
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not table:
+            table = True
+            serves = cells.index("Serves") if "Serves" in cells else None
+            continue
+        m = re.fullmatch(r"\*\*(D\d+)\*\*", cells[0])
+        if m and serves is not None and serves < len(cells):
+            out.append((m[1], cells[serves], line))
+    return out
+
+
+def parked(text: str) -> dict[str, str]:
+    """{ask: D<n>} for each ask a decision row parks to the backlog without the user.
+
+    A row parks the asks its Serves cell cites when it says `backlog`; a user ruling
+    defers the park when it names the ask and defers it (DEFERS), or when the row
+    cites it and it defers something: the park is then the user's own.
+    """
+    rulings = {k: v for k, v in blocks(text).items() if k.startswith("U")}
+    out: dict[str, str] = {}
+    for d, cell, row in decision_rows(text):
+        if not re.search(r"\bbacklog\b", row, re.IGNORECASE) or any(
+            u in rulings and DEFERS.search(rulings[u]) for u in group1(ASK_RE, row)
+        ):
+            continue
+        for ask in group1(ASK_RE, cell):
+            named = [u for u, body in rulings.items() if ask in group1(ASK_RE, body)]
+            if ask.startswith("Ask") and not any(
+                DEFERS.search(rulings[u]) for u in named
+            ):
+                _ = out.setdefault(ask, d)
+    return out
+
+
 def unasked(plans: dict[str, str], sources: list[str], file_re: re.Pattern[str]) -> int:
     """Print the plan rows that cite no ask or list a file not to touch; the status.
 
@@ -231,12 +283,16 @@ def unasked(plans: dict[str, str], sources: list[str], file_re: re.Pattern[str])
         f"\n{len(bad)} of {total} planned files cite no ask (Ask<n> or U<n>) or are "
         "not to be touched"
     )
-    missing = unserved(text, cited)
+    parks = parked(text)
+    for ask, d in sorted(parks.items(), key=lambda kv: int(kv[0][3:])):
+        print(f"   {ask}  (parked by {d} — a user ruling must defer it)")
+    print(f"{len(decision_rows(text))} decision rows read; {len(parks)} asks parked")
+    missing = [a for a in unserved(text, cited) if a not in parks]
     for ask in missing:
         print(f"   {ask}  (no plan row serves it, and no U<n> defers it)")
     asks = sum(k.startswith("Ask") for k in known)
     print(f"{len(missing)} of {asks} asks no plan row serves")
-    return 2 if not total else 1 if bad or missing else 0
+    return 2 if not total else 1 if bad or missing or parks else 0
 
 
 def planned_paths(section: str) -> Iterator[str]:
