@@ -11,7 +11,7 @@ import io
 import pathlib
 import re
 import statistics
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 import shell_cmd
 
@@ -30,6 +30,7 @@ from .common import (
     StrPath,
     answered_line,
     as_dict,
+    as_list,
     budgets,
     checked,
     deny,
@@ -411,6 +412,110 @@ def stale_seat(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
         "resumed reviewers ran at 5.5–9× the median reviewer. Dispatch a fresh seat "
         "told to continue from its report (execution.md, failure-modes F113)."
     )
+
+
+ROUND_HELD = (
+    "review round {next} on {branch} — this push has had {n} review rounds "
+    "({heads}); execution.md caps the pre-push review at three, then the user. Open "
+    "findings: {found}; the newest round's reports: {reports}. Spend: review seats "
+    "{r} over {n} rounds; the route {s} since round 1 ({at}). Ask the user "
+    'once, with these findings and this spend (AskUserQuestion, header "Review '
+    'rounds"): **waive** the review (`route_state.py <planning-dir> --activate '
+    '--review off --quote "<their words>"`; `--sins off` when the sins are on), '
+    "**one more** round (`--review more --quote …`), or **rethink** the change "
+    "(`--review rethink --quote …`). Each answer is checked against the user's own "
+    "words."
+)
+
+
+def round_hold(event: Mapping[str, object], entry: RegistryEntry) -> str | None:
+    """Return the deny of a review dispatch past its cycle's allowed rounds, else None.
+
+    A dispatch at the HEAD of an open round of the cycle (the pair's second seat, a
+    seat continued before the verdict) is never held; a new round past the allowed
+    count is, its findings and spend named for the user's answer. The spend is read
+    only for a held dispatch.
+    """
+    from . import rounds
+
+    planning = entry["planning_dir"]
+    if event.get("tool_name") != "Agent" or not rounds.review_dispatch(event, planning):
+        return None
+    cyc = rounds.event_cycle(event, entry)
+    if cyc is None:
+        return None
+    state = rounds.load(planning)
+    mine, _ = rounds.counted(state, cyc)
+    if any(r.get("head") == cyc.head and rounds.is_open(planning, r) for r in mine):
+        return None
+    n, allowed = rounds.count(state, cyc)
+    if n < allowed:
+        return None
+    return _round_held(event, entry, cyc.branch, mine)
+
+
+def _round_held(
+    event: Mapping[str, object],
+    entry: RegistryEntry,
+    branch: str,
+    mine: list[dict[str, object]],
+) -> str:
+    """Return ROUND_HELD filled for the cycle's counted rounds mine (one at least).
+
+    The hold is already decided: each part read for its text falls back to
+    `unreadable` on its own, so no failed read lets the round run.
+    """
+    reviews = pathlib.Path(entry["planning_dir"]) / "reviews"
+    first = str(mine[0].get("at"))
+
+    def found() -> str:
+        for rnd in reversed(mine):
+            verdict = reviews / f"{rnd.get('stem')}-verdict.md"
+            if verdict.is_file():
+                text = verdict.read_text(errors="replace")
+                b = re.search(r"(?m)^blocking=(\S*)", text)
+                return f"{verdict}: blocking={b[1] if b else '?'}"
+        return "no verdict yet"
+
+    def reports() -> str:
+        folder = reviews / str(mine[-1].get("stem"))
+        return ", ".join(sorted(str(p) for p in folder.rglob("*") if p.is_file()))
+
+    def seat_spend() -> str:
+        import usage_report  # lazily: a held dispatch alone prices the seats (TID253)
+
+        seats = {str(s) for r in mine for s in as_list(r.get("seats")) or []}
+        seen = set[pathlib.Path]()
+        r = 0.0
+        for path in leads(event, pathlib.Path(entry["marker"])):
+            _, agents, _ = usage_report.route_cost(path, first, seen=seen)
+            r += sum(a["units"] for a in agents if a["name"] in seats)
+        return f"{r / 1e6:.1f}M"
+
+    def route_spend() -> str:
+        marker = pathlib.Path(entry["marker"])
+        phase = route_args(load_json(marker)).phase
+        return f"{spend(leads(event, marker), first, phase) / 1e6:.1f}M"
+
+    return ROUND_HELD.format(
+        next=len(mine) + 1,
+        branch=branch,
+        n=len(mine),
+        heads=", ".join(str(x.get("head"))[:12] for x in mine),
+        found=_or_unreadable(found),
+        reports=_or_unreadable(reports) or "none",
+        r=_or_unreadable(seat_spend),
+        s=_or_unreadable(route_spend),
+        at=first,
+    )
+
+
+def _or_unreadable(read: Callable[[], str]) -> str:
+    """Return what read returns, or `unreadable` when it raises."""
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 — a part of a decided hold's text, never its decision
+        return "unreadable"
 
 
 def s_harvester(event: Mapping[str, object], entry: RegistryEntry) -> bool:

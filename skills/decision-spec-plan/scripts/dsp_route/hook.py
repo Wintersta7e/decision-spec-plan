@@ -138,6 +138,7 @@ def _lead_dispatch(
         gate_dispatch,
         ledger_hold,
         returned_recipient,
+        round_hold,
         s_harvester,
         stale_seat,
     )
@@ -162,10 +163,19 @@ def _lead_dispatch(
     agent_name = str(dispatch.get("name") or "") if dispatch is not None else ""
     if event.get("tool_name") != "Agent":
         return 0
-    if agent_name.startswith((EXEC, "verify-")) and (
-        held := checked(ledger_hold, event, entry)
-        or (checked(asks_hold, session, entry) if agent_name.startswith(EXEC) else None)
-    ):
+    # a review round past the cycle's allowed count waits for the user's answer
+    held = checked(round_hold, event, entry)
+    if agent_name.startswith((EXEC, "verify-")):
+        held = (
+            checked(ledger_hold, event, entry)
+            or (
+                checked(asks_hold, session, entry)
+                if agent_name.startswith(EXEC)
+                else None
+            )
+            or held
+        )
+    if held:
         return deny(held)
     # a dispatch below or above the route roles' effort is named, never held
     if line := checked(_effort, event, entry):
@@ -174,18 +184,43 @@ def _lead_dispatch(
     if agent_name.startswith(EXEC):
         return checked(gate_dispatch, event, entry) or 0
     if agent_name.startswith(HUNT):
-        from .agent import bwrap
-
-        _ = checked(gate_dispatch, event, entry)
-        if LAST_DECISION.get() is None and not checked(bwrap):
-            emit(
-                "PreToolUse",
-                "route_state.py (hook): no bubblewrap here: find-only rests on the "
-                "brief and the fingerprint — run `route_state.py --fingerprint "
-                "<repo>` before this hunt's first dispatch and after its last return "
-                "(prompts.md §8, F109).",
-            )
+        _hunt_dispatch(event, entry)
+    _ = checked(_record_round, event, entry, agent_name)
     return 0
+
+
+def _hunt_dispatch(event: Mapping[str, object], entry: RegistryEntry) -> None:
+    """Hold a hunt to the budget; name a missing bubblewrap when it is allowed."""
+    from .agent import bwrap
+    from .holds import gate_dispatch
+
+    _ = checked(gate_dispatch, event, entry)
+    if LAST_DECISION.get() is None and not checked(bwrap):
+        emit(
+            "PreToolUse",
+            "route_state.py (hook): no bubblewrap here: find-only rests on the "
+            "brief and the fingerprint — run `route_state.py --fingerprint "
+            "<repo>` before this hunt's first dispatch and after its last return "
+            "(prompts.md §8, F109).",
+        )
+
+
+def _record_round(event: Mapping[str, object], entry: RegistryEntry, seat: str) -> None:
+    """Record a pre-push review dispatch in its round, when the call was allowed.
+
+    From the third round on, the dispatch is told to review only the delta.
+    """
+    from . import rounds
+
+    planning = entry["planning_dir"]
+    if LAST_DECISION.get() is not None:
+        return
+    if (stem := rounds.review_dispatch(event, planning)) and (
+        cyc := rounds.event_cycle(event, entry)
+    ):
+        rounds.record_round(planning, cyc, stem, seat)
+        if line := rounds.round_line(planning, cyc):
+            emit("PreToolUse", line)
 
 
 def _outward_hold(event: Mapping[str, object], entry: RegistryEntry) -> int | None:

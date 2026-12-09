@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: MIT
+"""Pre-push review rounds, counted per branch in `<planning-dir>/review-rounds.json`.
+
+A review dispatch is told from the path its prompt names, or the pair's names; a round
+is the dispatches at one HEAD until its verdict is written; a cycle ends only when the
+branch moves on a far remote.
+"""
+
+import json
+import multiprocessing
+import multiprocessing.synchronize
+import re
+import shutil
+import subprocess
+import tomllib
+from pathlib import Path
+from typing import cast
+
+from typing_extensions import override
+
+import support
+from support import PY, RS, ev, human, jline, ts, used
+
+PYPROJECT = support.PLUGIN.parents[1] / "pyproject.toml"
+HEADS = 5  # the HEADs the parallel records go to, two seats each
+CAP = 3  # the rounds a cycle has before the user is asked
+DENIED = "deny:review round 4 on main"
+ROUNDS = "review-rounds.json"
+REVIEW = "Review the branch; write your report to {p}/reviews/{stem}/state.md"
+# A sitecustomize that makes usage_report.route_cost raise once the hook imports it.
+RAISING_COST = """\
+import importlib.abc, importlib.util, sys
+
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name != "usage_report":
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(name)
+        run = spec.loader.exec_module
+
+        def exec_module(module):
+            run(module)
+
+            def route_cost(*a, **k):
+                raise OSError("unreadable transcript")
+
+            module.route_cost = route_cost
+
+        spec.loader.exec_module = exec_module
+        return spec
+
+sys.meta_path.insert(0, Finder())
+"""
+
+
+def _record_pair(
+    planning: Path, go: "multiprocessing.synchronize.Event", head: str, seat: str
+) -> None:
+    """Record seat's dispatch at head once go is set."""
+    from dsp_route import rounds
+
+    _ = go.wait()
+    cyc = rounds.Cycle("main", [], head)
+    rounds.record_round(planning, cyc, f"p1-push{int(head[:8], 16)}", seat)
+
+
+class Rounds(support.Route):
+    """s1's route on R with a budget recorded and answered, so a pair's hunt passes."""
+
+    @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Record an answered budget of phase 1, the lead's prompt before it."""
+        super().setUpClass()
+        _ = cls.write(cls.LEAD, human(-3600) + "\n")
+        record = {
+            "label": "w1",
+            "estimate": 100,
+            "phase": "1",
+            "at": ts(-600),
+            "session": "s1",
+            "answered": ts(-590),
+        }
+        _ = cls.write(cls.P / "route-budget.json", json.dumps({"budgets": [record]}))
+
+    @override
+    def setUp(self) -> None:
+        """No rounds recorded and no verdicts; R's config restored after the test."""
+        (self.P / ROUNDS).unlink(missing_ok=True)
+        shutil.rmtree(self.P / "reviews", ignore_errors=True)
+        config = self.R / ".git/config"
+        self.addCleanup(config.write_bytes, config.read_bytes())
+
+    def agent(self, name: str, prompt: str = "") -> str:
+        """A PreToolUse of the lead's Agent call that dispatches name with prompt."""
+        tool = json.dumps({"name": name, "prompt": prompt})
+        return ev(
+            "PreToolUse",
+            "s1",
+            f'"tool_name":"Agent","tool_input":{tool},'
+            f'"tool_use_id":"t1","transcript_path":"{self.LEAD}"',
+        )
+
+    def review(self, name: str, stem: str) -> str:
+        """A dispatch of name whose prompt names the review directory of stem."""
+        return self.agent(name, REVIEW.format(p=self.P, stem=stem))
+
+    def allowed(self, event: str) -> str:
+        """The hook runs event and decides nothing; its output."""
+        out = self.hook_out(event).out
+        self.ok(f"allowed  {event[-160:]}", "permissionDecision" not in out, out)
+        return out
+
+    def recorded(self) -> list[dict[str, object]]:
+        """The rounds review-rounds.json holds; [] when it is absent."""
+        path = self.P / ROUNDS
+        if not path.exists():
+            return []
+        data = cast("dict[str, object]", json.loads(path.read_text()))
+        return cast("list[dict[str, object]]", data["rounds"])
+
+    def new_head(self) -> str:
+        """A new commit on R's main, its SHA."""
+        _ = self.git("-C", self.R, "commit", "-q", "--allow-empty", "-m", "x")
+        return self.rev(self.R)
+
+
+class ReviewRounds(Rounds):
+    """What a review dispatch is, and its rounds recorded under the file's lock."""
+
+    def test_dispatch_recognised(self) -> None:
+        """AC-P14-4-1: a pre-push review is recorded; a hunt or an MR review is not."""
+        _ = self.new_head()
+        for event in (
+            self.agent("hunt-r1-a", f"Find bugs; write to {self.P}/hunt/r1/a.md"),
+            self.agent("rev-spec", f"Write {self.P}/reviews/p1-spec/state.md"),
+            self.agent("exec-p1-01-a", f"Fix {self.P}/reviews/p1-push1/state.md"),
+            self.agent("rev-mr", "Review merge request 12 against its ticket"),
+        ):
+            _ = self.hook_out(event)
+        self.ok("no review dispatch: no round", self.recorded() == [], self.recorded())
+        head = self.new_head()
+        _ = self.allowed(self.review("rev-a", "p1-push1"))
+        got = self.recorded()
+        self.ok(
+            "rev-a naming reviews/p1-push1/: round 1 of stem p1-push1",
+            [(r["stem"], r["head"], r["seats"]) for r in got]
+            == [("p1-push1", head, ["rev-a"])],
+            got,
+        )
+        head = self.new_head()
+        _ = self.allowed(self.agent("hunt-state-p1-push1", "Review the branch's state"))
+        got = self.recorded()
+        self.ok(
+            "the pair's name, no path: stem ?",
+            [(r["stem"], r["head"]) for r in got][-1:] == [("?", head)],
+            got,
+        )
+        from dsp_route import rounds
+
+        planning = self.T / "message"
+        planning.mkdir(exist_ok=True)
+        rnd: dict[str, object] = {"branch": "main", "onto": [], "head": head}
+        rnd |= {"at": ts(-100), "stem": "p1-push3", "seats": ["rev-b"]}
+        state = {"rounds": [rnd]}
+        _ = self.write(planning / ROUNDS, json.dumps(state))
+        verdict = planning / "reviews/p1-push3-verdict.md"
+        _ = self.write(verdict, "blocking=0\n")
+        message = {"tool_name": "SendMessage", "tool_input": {"to": "rev-b"}}
+        got_stem = rounds.review_dispatch(message, planning)
+        self.ok("a message to a closed round's seat: its stem", got_stem == "p1-push3")
+        self.touch(verdict, -200)
+        got_stem = rounds.review_dispatch(message, planning)
+        self.ok("a message to an open round's seat: none", got_stem is None, got_stem)
+        tool = cast(
+            "dict[str, dict[str, object]]",
+            tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"],
+        )
+        contracts = cast("list[dict[str, object]]", tool["importlinter"]["contracts"])
+        layers = next(
+            cast("list[str]", c["layers"])
+            for c in contracts
+            if c.get("type") == "layers"
+        )
+        names = [[n.strip() for n in layer.split("|")] for layer in layers]
+        at = next(i for i, n in enumerate(names) if "report" in n)
+        self.ok(
+            "rounds alone in a layer below the one holding report",
+            "rounds" in layers and at < layers.index("rounds"),
+            layers,
+        )
+
+    def test_parallel_records(self) -> None:
+        """AC-P14-4-2: dispatches at once lose no seat and split no round."""
+        head = self.new_head()
+        procs = [
+            subprocess.Popen(
+                [PY, RS, "--hook"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=self.env,
+                text=True,
+            )
+            for _ in range(2)
+        ]
+        for proc, name in zip(
+            procs, ("hunt-state-p1-push1", "hunt-product-p1-push1"), strict=True
+        ):
+            assert proc.stdin is not None
+            _ = proc.stdin.write(self.review(name, "p1-push1") + "\n")
+            proc.stdin.close()
+        codes = [p.wait(timeout=120) for p in procs]
+        got = self.recorded()
+        self.ok(
+            "the pair at one HEAD: one round, both seats",
+            codes == [0, 0]
+            and [(r["head"], sorted(cast("list[str]", r["seats"]))) for r in got]
+            == [(head, ["hunt-product-p1-push1", "hunt-state-p1-push1"])],
+            (codes, got),
+        )
+        from dsp_route import rounds
+
+        planning = self.T / "parallel"
+        planning.mkdir(exist_ok=True)
+        fork = multiprocessing.get_context("fork")
+        go = fork.Event()
+        writers = [
+            fork.Process(
+                target=_record_pair, args=(planning, go, f"{h + 1:040x}", seat)
+            )
+            for h in range(HEADS)
+            for seat in ("a", "b")
+        ]
+        for w in writers:
+            w.start()
+        go.set()
+        for w in writers:
+            w.join()
+        kept = rounds.load(planning)["rounds"]
+        whole = [r for r in kept if sorted(cast("list[str]", r["seats"])) == ["a", "b"]]
+        self.ok(
+            f"{len(whole)} whole rounds of {HEADS}",
+            len(kept) == len(whole) == HEADS and all(w.exitcode == 0 for w in writers),
+            kept,
+        )
+
+    def test_count_survives_resets(self) -> None:
+        """AC-P14-4-7: only the branch moving on a far remote starts a new cycle.
+
+        Past the third round a new stem is the fourth round of the same cycle, held.
+        """
+        for n in range(2, 2 + CAP):
+            _ = self.new_head()
+            _ = self.allowed(self.review("rev-a", f"p1-push{n}"))
+        for n in range(2 + CAP, 10):
+            _ = self.new_head()
+            _ = self.hook(DENIED, self.review("rev-a", f"p1-push{n}"))
+        got = self.recorded()
+        self.ok(
+            "stems p1-push2 … p1-push9 at new HEADs: one cycle, held past round 3",
+            len(got) == CAP and all(r["onto"] == [] for r in got),
+            got,
+        )
+        _ = self.py(RS, self.P, "--phase", "1", "--repo", self.R, "--end", merge=True)
+        _ = self.activate_route()
+        self.ok("--end, then --activate: the file kept", len(self.recorded()) == CAP)
+        _ = self.hook(DENIED, self.review("rev-a", "p1-push10"))
+        main = self.rev(self.R)
+        for name, url in (
+            ("nf", f"file://{self.T}/x.git"),
+            ("np", f"{self.T}/y.git"),
+            ("nl", "http://127.0.0.1/r.git"),
+        ):
+            _ = self.git("-C", self.R, "remote", "add", name, url)
+            _ = self.git("-C", self.R, "update-ref", f"refs/remotes/{name}/main", main)
+        _ = self.new_head()
+        _ = self.hook(DENIED, self.review("rev-a", "p1-push10"))
+        got = self.recorded()
+        self.ok(
+            "a file:, local-path or loopback remote moved: the same cycle, held",
+            len(got) == CAP and got[-1]["onto"] == [],
+            got,
+        )
+        _ = self.git("-C", self.R, "remote", "add", "far", "https://example.net/r.git")
+        _ = self.git("-C", self.R, "update-ref", "refs/remotes/far/main", main)
+        _ = self.new_head()
+        _ = self.allowed(self.review("rev-a", "p1-push11"))
+        got = self.recorded()
+        self.ok(
+            "a far remote's branch moved: a new cycle, the old rounds dropped",
+            [(r["stem"], r["onto"]) for r in got] == [("p1-push11", [main])],
+            got,
+        )
+        _ = self.git("-C", self.R, "remote", "add", "pr", "http://127.0.0.1/p.git")
+        _ = self.git(
+            "-C", self.R, "config", "remote.pr.pushurl", "https://example.net/p.git"
+        )
+        moved = self.rev(self.R)
+        _ = self.git("-C", self.R, "update-ref", "refs/remotes/pr/main", moved)
+        _ = self.new_head()
+        _ = self.allowed(self.review("rev-a", "p1-push12"))
+        got = self.recorded()
+        self.ok(
+            "a pushurl rewriting a near URL to a far one counts as far",
+            [(r["stem"], r["onto"]) for r in got]
+            == [("p1-push12", sorted([main, moved]))],
+            got,
+        )
+
+    def test_absent_and_stale_file(self) -> None:
+        """AC-P14-4-11 (file half): no file or an unreadable one starts at round 1."""
+        head = self.new_head()
+        _ = self.allowed(self.review("rev-a", "p1-push1"))
+        got = self.recorded()
+        self.ok("no file: round 1", [r["head"] for r in got] == [head], got)
+        _ = self.write(self.P / ROUNDS, "{not json")
+        head = self.new_head()
+        _ = self.allowed(self.review("rev-a", "p1-push2"))
+        got = self.recorded()
+        self.ok("an unparsable file: round 1", [r["head"] for r in got] == [head], got)
+
+
+def _reason(out: str) -> str:
+    """The permission reason a hook's output gives; "" without one."""
+    spec = cast("dict[str, dict[str, object]]", json.loads(out or "{}"))
+    return str(spec.get("hookSpecificOutput", {}).get("permissionDecisionReason", ""))
+
+
+class RoundCap(Rounds):
+    """The fourth round is the user's to allow; from the third, a delta-only line."""
+
+    def rounds_at(self, count: int, *seats: str) -> list[str]:
+        """Rounds 1 … count at new HEADs, each dispatched to seats; the HEADs."""
+        heads: list[str] = []
+        for k in range(1, count + 1):
+            heads.append(self.new_head())
+            for seat in seats:
+                _ = self.allowed(self.review(seat, f"p1-push{k}"))
+        return heads
+
+    def seat_spend(self, name: str, tokens: int) -> None:
+        """A transcript of the lead's agent name, tokens used after the rounds began."""
+        subagents = self.LEAD.parent / self.LEAD.stem / "subagents"
+        _ = self.write(subagents / f"agent-{name}.jsonl", used(60, name, tokens) + "\n")
+        _ = self.write(subagents / f"agent-{name}.meta.json", jline({"name": name}))
+        self.addCleanup(shutil.rmtree, subagents, ignore_errors=True)
+
+    def verdict(self, stem: str, blocking: int) -> Path:
+        """The verdict of stem, written after every dispatch so far."""
+        path = self.write(
+            self.P / f"reviews/{stem}-verdict.md", f"blocking={blocking}\n"
+        )
+        self.touch(path, 2)
+        return path
+
+    def test_fourth_round_denied(self) -> None:
+        """AC-P14-4-3: a fourth round is held, its findings and spend named."""
+        heads = self.rounds_at(3, "rev-a", "rev-b")
+        _ = self.allowed(self.review("rev-c", "p1-push3"))
+        self.seat_spend("rev-a", 2_000_000)
+        report = self.write(self.P / "reviews/p1-push3/state.md", "findings\n")
+        verdict = self.verdict("p1-push3", 2)
+        head = self.new_head()
+        out = self.hook(DENIED, self.review("rev-a", "p1-push4"))
+        reason = _reason(out)
+        want = (
+            f"{verdict}: blocking=2",
+            f"the newest round's reports: {report}",
+            ", ".join(h[:12] for h in heads),
+            "review seats 2.0M over 3 rounds",
+            "--review off --quote",
+            "--review more --quote",
+            "--review rethink --quote",
+        )
+        self.ok(
+            "the deny names the verdict, reports, heads, spend and commands",
+            all(w in reason for w in want)
+            and re.search(r"the route \d+\.\dM since round 1", reason),
+            reason,
+        )
+        _ = self.hook(DENIED, self.review("rev-b", "p1-push4"))
+        got = self.recorded()
+        self.ok(
+            "the held round records nothing",
+            [r["head"] for r in got] == heads and head not in heads,
+            got,
+        )
+
+    def test_unreadable_spend_still_denied(self) -> None:
+        """A fourth round is held when its message's spend cannot be read."""
+        _ = self.rounds_at(3, "rev-a")
+        _ = self.verdict("p1-push3", 1)
+        _ = self.new_head()
+        shim = self.T / "cost-shim"
+        _ = self.write(shim / "sitecustomize.py", RAISING_COST)
+        out = self.hook(
+            DENIED,
+            self.review("rev-a", "p1-push4"),
+            env={"PYTHONPATH": str(shim)},
+        )
+        self.ok(
+            "the unread parts say so",
+            "review seats unreadable" in _reason(out)
+            and "the route unreadable" in _reason(out),
+            out,
+        )
+
+    def test_same_head_after_verdict(self) -> None:
+        """AC-P14-4-4: past its verdict, a dispatch at a round's HEAD is a new round."""
+        _ = self.rounds_at(3, "rev-a")
+        _ = self.verdict("p1-push3", 0)
+        _ = self.hook(DENIED, self.review("rev-b", "p1-push3"))
+        (self.P / ROUNDS).unlink()
+        _ = self.rounds_at(2, "rev-a")
+        _ = self.new_head()
+        _ = self.allowed(self.agent("hunt-state-p1-push3", "Review the state"))
+        _ = self.verdict("p1-push3", 0)
+        _ = self.allowed(self.agent("hunt-product-p1-push3", "Review the product"))
+        got = self.recorded()
+        self.ok(
+            "a round known by name alone never closes by a verdict",
+            [(r["stem"], len(cast("list[str]", r["seats"]))) for r in got][2:]
+            == [("?", 2)],
+            got,
+        )
+
+    def test_round_three_line(self) -> None:
+        """AC-P14-4-8: round 3's dispatches are told to review only the delta."""
+        heads = self.rounds_at(2, "rev-a", "rev-b")
+        out = self.allowed(self.review("rev-a", "p1-push2"))
+        self.ok("round 2: no line", "review round" not in out, out)
+        head = self.new_head()
+        line = (
+            f"review round 3 of 3 on main: re-review only the delta "
+            f"{heads[-1][:12]}..{head[:12]}, one seat"
+        )
+        for seat in ("rev-a", "rev-b"):
+            out = self.hook(f"/{re.escape(line)}/", self.review(seat, "p1-push3"))
+            self.ok(
+                f"{seat}: the line, no decision", "permissionDecision" not in out, out
+            )
