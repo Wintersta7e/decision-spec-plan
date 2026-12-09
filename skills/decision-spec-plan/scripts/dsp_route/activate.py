@@ -40,7 +40,13 @@ from .common import (
     update_marker,
     write_atomic,
 )
-from .transcript import now, session_transcripts, shape_line, user_words
+from .transcript import (
+    answer_form_line,
+    now,
+    session_transcripts,
+    shape_line,
+    user_words,
+)
 
 RUNNER = re.compile(r"\b(?:windows|macos)-(?:latest|\d[\w.-]*)\b")
 # How many routes a session left its entry keeps: the way back to a route that
@@ -669,6 +675,8 @@ def activate(a: RouteArgs, main: str) -> int:
     # find: said here, a format change is a line at activation rather than gates
     # silently off.
     if line := checked(shape_line, session):
+        print(line)
+    if line := checked(answer_form_line, session):
         print(line)
     _print_other_routes(session, path)
     return 1 if foreign else 0

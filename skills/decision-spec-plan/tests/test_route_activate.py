@@ -732,6 +732,49 @@ class OldRoutes(support.Route):
         )
 
 
+ANSWER_FORM = (
+    "answer format: AskUserQuestion results in this session carry no known form, so "
+    "answers in this session will not count — Claude Code changed its format; update "
+    "the plugin"
+)
+
+
+class AnswerForms(support.Route):
+    """--activate says when the session's answers carry no known form (AC-P14-2-5)."""
+
+    activate: ClassVar[bool] = False
+
+    def lines(self, said: str | None) -> list[str]:
+        """--activate's answer-format lines, the lead's one result saying said."""
+        records: list[dict[str, object]] = [
+            {"type": "user", "message": {"role": "user", "content": "hi"}}
+        ]
+        if said is not None:
+            records.append(
+                {
+                    "type": "user",
+                    "toolUseResult": {"questions": [], "answers": {"Q": "Yes"}},
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "q", "content": said}
+                        ],
+                    },
+                }
+            )
+        _ = self.write(self.LEAD, "".join(support.jline(r) + "\n" for r in records))
+        r = self.activate_route()
+        return [x for x in r.out.splitlines() if x.startswith("answer format:")]
+
+    def test_unknown_form(self) -> None:
+        """Only results with none of the known forms get the line."""
+        got = self.lines("ok")
+        self.ok("text ok", got == [ANSWER_FORM], got)
+        for said in ('Your questions have been answered: "Q"="Yes"', None):
+            got = self.lines(said)
+            self.ok(f"quiet: {said}", got == [], got)
+
+
 class InstallFlag(support.Route):
     """--install-pre-push runs alone; --help says what it writes and how to undo it."""
 

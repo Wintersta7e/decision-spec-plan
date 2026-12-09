@@ -361,7 +361,13 @@ def asked(n: int, question: str, answer: str) -> dict[str, object]:
         },
         "message": {
             "role": "user",
-            "content": [{"type": "tool_result", "tool_use_id": "q", "content": "ok"}],
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "q",
+                    "content": f'The user answered: "{question}"="{answer}"',
+                }
+            ],
         },
     }
 
@@ -421,6 +427,67 @@ class FigureAnswers(unittest.TestCase):
         assert self.since(text(1, "15M?"), typed(2, "go")) is None
         # headless: no prompt of the user's at all passes at the record
         assert self.since(text(6, "running")) == stamp(5)
+
+
+ANSWERED = "0f0e0d0c-0b0a-4908-8706-050403020100"  # a UUID-shaped session id
+
+
+def result(
+    n: int, said: object, answers: dict[str, object] | None
+) -> dict[str, object]:
+    """A tool result at stamp(n) whose text is said, with answers when given."""
+    extra: dict[str, object] = {"answers": answers} if answers is not None else {}
+    return {
+        "type": "user",
+        "timestamp": stamp(n),
+        "toolUseResult": {"questions": [], **extra},
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "q", "content": said}],
+        },
+    }
+
+
+class AnsweredByUser(unittest.TestCase):
+    """Only the host's two answer forms count as the user's words (AC-P14-2-4).
+
+    This replaces the earlier rule that any value of a result's answers map is a
+    selected answer: a result in another text, or with no answers, counts nowhere, and
+    each label of a list answer counts as its own answer.
+    """
+
+    def test_only_known_forms_count(self) -> None:
+        """user_words, _said and _replies see the known forms and nothing else."""
+        from dsp_route import activate
+
+        said = activate._said  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        replies = transcript._replies  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old = transcript.PROJECTS
+        transcript.PROJECTS = pathlib.Path(tmp.name)
+        self.addCleanup(setattr, transcript, "PROJECTS", old)
+        lead = pathlib.Path(tmp.name, "p", f"{ANSWERED}.jsonl")
+        lead.parent.mkdir()
+        forms = transcript.ANSWER_FORMS
+        blocks = [{"type": "text", "text": f'{forms[1]} "Qd"="Delta"'}]
+        records = [
+            result(1, "ok", {"Qa": "Alpha"}),  # (a) answers in another text
+            result(2, f'{forms[0]} "Qb"="Beta"', None),  # (b) no answers
+            result(3, f'{forms[0]} "Qc"="Gamma"', {"Qc": "Gamma"}),  # (c), a string
+            result(4, blocks, {"Qd": "Delta"}),  # (c), text blocks
+            result(5, f'{forms[0]} "Qe"="Push, Tag"', {"Qe": ["Push", "Tag"]}),  # (d)
+        ]
+        _ = lead.write_text("".join(json.dumps(r) + "\n" for r in records))
+        want = [("Gamma", stamp(3)), ("Delta", stamp(4))]
+        want += [("Push", stamp(5)), ("Tag", stamp(5))]
+        assert transcript.user_words(ANSWERED) == want
+        for quote, at in (("Alpha", None), ("Beta", None), ("Gamma", stamp(3))):
+            assert said(quote, ANSWERED) == at, quote
+        assert said("Delta", ANSWERED) == stamp(4)
+        assert said("Tag", ANSWERED) == stamp(5)
+        answers = [s for kind, s, _ in replies([lead], 15, "w2") if kind == "answer"]
+        assert answers == [stamp(3), stamp(4), stamp(5)]
 
 
 if __name__ == "__main__":
