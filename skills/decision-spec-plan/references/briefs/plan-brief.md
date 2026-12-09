@@ -59,6 +59,8 @@ searched.** ‹ADAPT: the tools — symbol search, structural search, text searc
 | Interfaces per task | one `- Produces:` line and one `- Consumes` line, **at column 0**. A final gate task may produce nothing — **one** shortfall allowed |
 | Steps | `- [ ] …` checkboxes |
 | Fences | every ``` paired |
+| Group digest | `## Group digest` (or `###`) before the first task: at most 40 lines, the one home of what binds every task, which every group reads first. Without one, the header (the lines before the first task heading) is held to 40 lines |
+| `[doc]` | a task heading ending `[doc]` changes only prose; `route_state.py --next` gives a run of consecutive `[doc]` tasks one group, under the group-size cap |
 
 `scope_check.py` must report **0** for your plan. It reads your `## File structure` section (ends at
 the first `## Task`/`## Tasks`/`## Global`/`## Interfaces`), collects every file in backticks
@@ -74,7 +76,7 @@ refactor, a rename, a version, a file on the index's Do not touch list — is no
 your reply, and the lead asks the user. *Unasked changes were the largest class of corrections in
 one project's review rounds, and each cost a cleanup round* (`failure-modes` F89).
 
-Shape: goal, architecture paragraph, what is actually broken (*measured*), File structure, then
+Shape: goal and header fields, the group digest, architecture paragraph, what is actually broken (*measured*), File structure, then
 numbered tasks, each with Requirements / Interfaces / Steps / the test that proves it.
 
 ## Your manifest
