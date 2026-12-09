@@ -336,6 +336,67 @@ class ScopeAsksDiff(support.Sandbox):
             f"exit {r.code}: {r.out}",
         )
 
+    def test_asks_parked_by_a_decision(self) -> None:
+        """AC-P14-4-34: an ask a decision row parks to the backlog needs a user ruling.
+
+        A decision that parks a literal ask overrules the user unless a user ruling
+        defers it: one naming the ask, or one the decision row cites.
+        """
+        header = (
+            "## The asks\n| **Ask1** | a |\n| **Ask2** | b |\n## The decisions\n"
+            "| # | Decision | Why | Serves | Harvest |\n|---|---|---|---|---|\n"
+        )
+        parks = "| **D2** | the panel | moved to the backlog | Ask1 · U1 | — |\n"
+        cases = {
+            "parked": (header + parks, "", 1),
+            "deferred": (
+                header + parks,
+                "### U3 — Ask1 deferred to a later round\n",
+                0,
+            ),
+            "no backlog": (
+                header + parks.replace("the backlog", "a later task"),
+                "",
+                0,
+            ),
+            "cited ruling": (
+                header + "| **D3** | the export view | needs a format"
+                " | backlog (U6, see D1; was Ask1 · Ask2) | — |\n",
+                "### U6 — The export view waits in the backlog\n",
+                0,
+            ),
+        }
+        for name, (index, arbiter, code) in cases.items():
+            root = self.T / "parked" / name.replace(" ", "-")
+            (root / "plans").mkdir(parents=True)
+            _ = self.write(root / "00-index.md", index)
+            _ = self.write(root / "00-arbiter.md", arbiter)
+            _ = self.write(
+                root / "plans/p1-01-a.md",
+                "# p1-01-a\n## File structure\n| `src/a.py` | new | Ask1 |\n"
+                "| `src/b.py` | new | Ask2 |\n## Task 1\n",
+            )
+            r = self.py(
+                "scope_check.py",
+                root / "plans",
+                "--asks",
+                root / "00-index.md",
+                root / "00-arbiter.md",
+            )
+            line = "^ *Ask1 *(parked by D2 — a user ruling must defer it)$"
+            self.ok(
+                f"scope_check --asks, {name}: decision rows read",
+                grep(r.out, "^[1-9][0-9]* decision rows read"),
+                r.out,
+            )
+            self.ok(
+                f"scope_check --asks, {name}: exit {code}",
+                r.code == code
+                and grep(r.out, line) == (name == "parked")
+                and grep(r.out, "parked by", count=True) == (name == "parked"),
+                f"exit {r.code}: {r.out}",
+            )
+
     def test_asks_reads_the_rows_live_plans_wrote(self) -> None:
         """Rows of extensions a project's plans listed and --asks never checked."""
         root = self.T / "exts"
