@@ -2,13 +2,15 @@
 """The PreToolUse checks inside a route's agents: `exec-` and `hunt-`.
 
 Inside an `exec-` agent the context stop (F75), and a commit held while its own lane's
-rulings file changed after it last read it (F59); inside a `hunt-` agent the find-only
-hold and its shell run with the route's repository read-only (F109).
+rulings file changed after it last read it, or while a shared one holds an entry naming
+it that it has not seen (F59); inside a `hunt-` agent the find-only hold and its shell
+run with the route's repository read-only (F109).
 """
 
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 from collections.abc import Mapping
@@ -23,16 +25,27 @@ from .common import (
     REGISTRY,
     RegistryEntry,
     as_dict,
+    as_list,
     deny,
     emit,
     id_name,
     load_json,
     route_args,
 )
-from .transcript import agent_name, agent_transcript, context, dispatch_text, last_reads
+from .transcript import (
+    agent_name,
+    agent_transcript,
+    context,
+    dispatch_text,
+    last_reads,
+    read_records,
+    tool_uses,
+)
 
 # The tools whose input naming a rulings file counts as the agent reading it.
 READS = ("Read", "Bash", "Grep")
+# A rulings entry's heading line: an entry runs from it to the next.
+ENTRY = re.compile(r"^#{2,3} .*$", re.MULTILINE)
 # How long bubblewrap's probe may take before the hook counts it as unable to run.
 PROBE_S = 10
 # Where the hook runs bwrap and git from: root-owned dirs, never the caller's PATH.
@@ -59,18 +72,74 @@ def own_rulings(planning: pathlib.Path, name: str, dispatch: str) -> list[pathli
     return own
 
 
+def _lane_named(group: str, lane: str) -> bool:
+    """Whether the group's name opens with the lane's (`p4-09-n` and `p4-09`)."""
+    return group == lane or group.startswith(lane + "-")
+
+
+def _results_text(transcript: pathlib.Path) -> str:
+    """Return the text of every tool result in the agent's transcript."""
+    parts: list[str] = []
+    for r in read_records(transcript):
+        for block in tool_uses(r, "tool_result"):
+            content = block.get("content")
+            if isinstance(content, str):
+                parts.append(content)
+                continue
+            for item in as_list(content) or []:
+                b = as_dict(item)
+                if b is not None and b.get("type") == "text":
+                    parts.append(str(b.get("text") or ""))
+    return "\n".join(parts)
+
+
+def _names(body: str, names: list[str]) -> bool:
+    """Whether body names one of names as a word, or all lanes."""
+    if re.search(r"all lanes", body, re.IGNORECASE):
+        return True
+    return any(re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", body) for n in names)
+
+
 def unread_rulings(
-    transcript: pathlib.Path, planning: pathlib.Path, name: str
+    transcript: pathlib.Path, planning: pathlib.Path, name: str, repo: str = ""
 ) -> list[tuple[pathlib.Path, bool]]:
     """Return (file, read before) for each own rulings file changed since it was read.
 
     Each of the agent's own rulings files that changed after its last read of them, or
     that it never read. Only its own: a listing of `lanes/` in its transcript once made
-    every lane's file count as its (F59).
+    every lane's file count as its (F59). A file it shares only by plan id or by its
+    dispatch holds only for an entry (a `##`/`###` heading through the next) that names
+    its group, plan id, lane, repository or all lanes, and whose heading no tool result
+    in its transcript showed it; such a file with no entry heading holds as its own.
     """
     files = own_rulings(planning, name, dispatch_text(transcript))
     last = last_reads(transcript, files, READS) if files else {}
-    return [(f, f in last) for f in files if last.get(f, 0) < f.stat().st_mtime]
+    stale = [(f, f in last) for f in files if last.get(f, 0) < f.stat().st_mtime]
+    group = name.removeprefix(EXEC)
+    names = [group, *([m.group(0)] if (m := PLAN_ID.match(group)) else [])]
+    names += [
+        lane
+        for f in sorted((planning / "lanes").glob("*-rulings.md"))
+        if _lane_named(group, lane := f.name.removesuffix("-rulings.md"))
+    ]
+    names += [repo] if repo else []
+    seen: str | None = None
+    held: list[tuple[pathlib.Path, bool]] = []
+    for f, read in stale:
+        text = f.read_text(encoding="utf-8", errors="replace")
+        heads = list(ENTRY.finditer(text))
+        if _lane_named(group, f.name.removesuffix("-rulings.md")) or not heads:
+            held.append((f, read))
+            continue
+        if seen is None:
+            seen = _results_text(transcript)
+        ends = [h.start() for h in heads[1:]] + [len(text)]
+        if any(
+            h.group(0) not in seen and _names(text[h.start() : end], names)
+            for h, end in zip(heads, ends, strict=True)
+        ):
+            held.append((f, read))
+    return held
 
 
 def _route_repo(entry: RegistryEntry) -> pathlib.Path:
@@ -317,7 +386,9 @@ def agent_pre(event: Mapping[str, object], session: str, entry: RegistryEntry) -
     if event.get("tool_name") == "Bash" and makes_commit(
         command, cwd if isinstance(cwd, str) else None
     ):
-        stale = unread_rulings(transcript, pathlib.Path(entry["planning_dir"]), name)
+        planning = pathlib.Path(entry["planning_dir"])
+        repo = _route_repo(entry).name
+        stale = unread_rulings(transcript, planning, name, repo)
         if stale:
             why = {
                 True: "the lead changed it after your last read",
