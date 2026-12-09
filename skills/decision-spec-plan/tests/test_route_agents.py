@@ -164,6 +164,9 @@ class ExecAgent(Route):
         # a `-c` body filled by one assignment is read: the commit it runs is held
         _ = self.hook(held, self.inagent("x1", "X='git commit -m x'; bash -c $X"))
         _ = self.hook(held, self.inagent("x1", r"bash <<EOF\ngit commit -m x\nEOF"))
+        # a literal spawn call in an interpreter body is the commit it makes
+        spawned = "import subprocess; subprocess.run(['git','commit','-m','x'])"
+        _ = self.hook(held, self.inagent("x1", f'python3 -c \\"{spawned}\\"'))
         _ = self.hook(held, self.inagent("x1", "git merge --ff-only --no-ff lane"))
         _ = self.hook("silent", self.inagent("x1", "git merge --no-ff --ff-only lane"))
         # a script it runs is read where the command's `cd` left it, by path too, and as
@@ -371,6 +374,11 @@ class HuntAgent(Route):
             *CONFIG_WRITES,
             "git config --global core.hooksPath h",
             "git -c alias.sv=commit sv -m x",
+            # a literal spawn call in an interpreter body is the config write it makes
+            (
+                'python3 -c "import subprocess; '
+                "subprocess.run(['git','config','alias.x','!sh'])\""
+            ),
         )
         for command in writes:
             _ = self.hook("deny:find-only", self.call("h1", bash, {"command": command}))

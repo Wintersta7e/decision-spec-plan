@@ -18,6 +18,7 @@ import shell_cmd
 
 from . import common
 from .common import SKILL_DIR, parse_json
+from .spawns import AWK_PIPES, SPAWNS, UNREADABLE, BodyReading, classify
 
 # Git commands that make a commit: one made before the agent re-reads a ruling skips it
 # (F59).
@@ -278,30 +279,21 @@ FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir"}
 # The runners that run their command again, once per input or interval (_repeats).
 REPEATERS = frozenset({"xargs", "watch", "parallel"})
 # The interpreters whose program the reader reads: a file's text word by word, a body
-# (`-c`, `-e`) the same way and for what starts a process (SPAWNS).
+# (`-c`, `-e`) by what it starts (spawns.classify): nothing when it starts no process,
+# the lines of the spawn calls it reads, else word by word and K7 (SPAWNS).
 INTERPRETERS = re.compile(r"(?:python|pypy)(?:[23](?:\.\d+)?)?|nodejs|node|perl|ruby")
-# What in an interpreter body may start a process, which may run any command: the
-# design's names, `popen`, perl's `qx`, ruby's `%x`, and each language's dynamic
-# dispatch, which reaches a call by a name it builds: python's `__import__`, `getattr`
-# (`__getattribute__`), `__dict__`, `builtins`, `eval`, `exec`, `compile`, `globals()`,
-# `vars()`, `locals()`, `methodcaller`, `attrgetter`; node's computed member call
-# (`x[n](`), `Function(`, a `require(` or `import(` of no literal name; ruby's `send`,
-# `public_send`, `const_get`, `.method(`; php's `call_user_func`, `create_function`,
-# `$f(`, `->$m(`; lua's `load`, `loadstring`, `loadfile`, `dofile`; perl's `&$f`,
-# `&{…}`, `->$m`. A name counts inside a longer one, in any case: bounded,
-# `os.posix_spawn` and `create_subprocess_shell` passed; `compile` and lua's loaders
-# only alone (`re.compile`, `json.load` name no call).
-SPAWNS = re.compile(
-    r"subprocess|spawn|popen|fork|exec|system|pty|child_process|open3|__import__"
-    r"|importlib|getattr|eval|\bqx\b|`|%x\W"
-    r"|__dict__|builtins|(?<![\w.])compile\b|(?<![\w.])(?:globals|vars|locals)\s*\("
-    r"|methodcaller|attrgetter|\]\s*\(|(?-i:\bFunction\s*\()"
-    r"|(?<![\w.$])(?:require\s*\(|import\()(?!\s*(?:\"[^\"]*\"|'[^']*')\s*\))"
-    r"|\.send\b|__send__|public_send|const_get|\.method\s*\("
-    r"|call_user_func|create_function|\$\w+\s*\(|->\s*\$"
-    r"|(?<![\w.:])(?:load(?:string|file)?|dofile)\s*\(|(?<!&)&[$\{]",
-    re.IGNORECASE,
+# A Python interpreter whose body may print text that names a command and run: its
+# command word, the options it may carry before `-c` or `-`, and each redirect it may
+# carry as (operator, descriptor, target); anything else on the line reads the body
+# word by word (_lone).
+LONE_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+LONE_OPTIONS = frozenset({"-I", "-E", "-s", "-S", "-B", "-u", "-q"})
+LONE_REDIRECTS = frozenset(
+    {(">&", "2", "1"), (">", "2", "/dev/null"), (">", None, "/dev/null")}
+    | {("<", None, "/dev/null")}
 )
+# What a method call's name follows (`sh.` in `sh.gh(`), dropped for a second word read
+METHOD_OWNER = re.compile(r"[\w.]*\w\.(?=\w+\s*\()")
 # The variables each interpreter reads the directories it looks for a module in from,
 # before its own (`PYTHONPATH=./ev python3 -m mod` runs `./ev/mod.py`).
 MODULE_PATHS = {
@@ -415,13 +407,12 @@ GIT_UNREAD_VARS = (
 # Programs outside INTERPRETERS whose words may hold a program text or name a program
 # file, each read by its option table (INLINE_OPTIONS, _pwsh).
 AWKS = frozenset({"awk", "gawk", "mawk", "nawk"})
-# An awk pipe to or from a command (any `|` or `|&` but `||`), and what in a pwsh body
-# runs a command it builds (`Invoke-Expression`, `& $x`): K7 too.
-AWK_PIPES = re.compile(r"(?<!\|)\|(?!\|)")
 # awk's options whose file is its program, in place of the first other word; an
 # include (`-i`) is read beside it, a loaded extension (AWK_LOADS) is not readable.
 AWK_PROGRAMS = frozenset({"-f", "-E", "--file", "--exec"})
 AWK_LOADS = frozenset({"-l", "--load"})
+# What in a pwsh body runs a command it builds (`Invoke-Expression`, `& $x`): K7, as an
+# awk pipe (AWK_PIPES) is.
 PWSH_RUNS = re.compile(r"invoke-|start-process|\biex\b|&\s*[$({\[]", re.IGNORECASE)
 # php's `-d` keys that run nothing (`-d auto_prepend_file=x` runs x): any other, K4.
 PHP_DATA_INI = frozenset(
@@ -816,8 +807,10 @@ class _Writes(NamedTuple):
     -v`, `export "$V=x"`), after which an interpreter's or runner's variables are
     unknown (_value); walked, the id of each part the walk has reached; later, each
     run a later part's target may write if a loop runs it again (_repeats); named, each
-    part passed that may write only the names it holds (_names_written). Shared like
-    written.
+    part passed that may write only the names it holds (_names_written); covered, the
+    text, part and program name of each body read as starting no process or only the
+    calls it reads (_body_reading), word-read after all unless its interpreter is the
+    whole line (_unseen). Shared like written.
     """
 
     targets: list["_Target"]
@@ -829,6 +822,7 @@ class _Writes(NamedTuple):
     walked: set[int]
     later: list[str]
     named: list[tuple[str, frozenset[str]]]
+    covered: list[tuple[str, str, str, shell_cmd.Cmd]]
 
 
 class _Target(NamedTuple):
@@ -2588,9 +2582,16 @@ def _word_read(text: str) -> list[shell_cmd.Cmd]:
 def _said(text: str, part: str, lang: str) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
     """Return what an interpreter body names, and K7 when it may start a process.
 
-    Each command names the body of lang, the interpreter's program, as its origin.
+    The reading of a body classify finds unreadable, of pwsh's, and of every body in a
+    line that is more than its interpreter (_unseen); a body that starts no process or
+    only calls the reader reads is read by _body_reading. Each command names the body of
+    lang, the interpreter's program, as its origin. A method call is read a second time
+    as its method's name (`sh.gh('pr', 'merge', '1')` as `gh pr merge 1`): a library
+    may run a program it names that way.
     """
     said = _word_read(text)
+    if (bare := METHOD_OWNER.sub(" ", text)) != text:
+        said += _word_read(bare)
     for c in said:
         c.origin = f"a `{lang}` body the check could not read"
     return said, [Unknown("K7", part)] if SPAWNS.search(text) else []
@@ -2701,14 +2702,157 @@ def _program_text(
     return [], [Unknown("K7", part)] if SPAWNS.search(text) else []
 
 
+def spawn_readings(
+    cmd: shell_cmd.Cmd, command: str, *, env: dict[str, str] | None = None
+) -> list[BodyReading]:
+    """Return each program text an interpreter command runs, classified (classify).
+
+    The bodies of an INTERPRETERS program (`-c`, `-e`) or an awk, php, lua, deno or
+    bun one (_inline), then the text it reads its program from on stdin
+    (_stdin_reading). A computed body filled by one assignment in env is read (_filled),
+    else its text is None and it is unreadable. None for pwsh, a shell read as one, for
+    a program that runs nothing and for any other command. command, the line cmd is in.
+    """
+    found = _program_bodies(cmd)
+    if found is None:
+        return []
+    lang, bodies, stdin = found
+    out = _option_readings(cmd, lang, bodies, command, env)
+    if stdin and (fed := _stdin_reading(cmd, lang, command)) is not None:
+        out.append(fed)
+    return out
+
+
+def _program_bodies(
+    c: shell_cmd.Cmd,
+) -> tuple[str, list[shell_cmd.Word | None], bool] | None:
+    """Return the language of c's program, its body words, and whether stdin is one.
+
+    None for pwsh and for a program that runs nothing (spawn_readings).
+    """
+    spec = _interpreter(c.name)
+    if spec is not None:
+        p = _program(spec, c.words)
+        bodies: list[shell_cmd.Word | None] = [*p.bodies]
+        return (
+            None
+            if p.state == "idle"
+            else (_interp_key(c.name), bodies, p.state == "stdin")
+        )
+    lang = _lang(c)
+    got = _inline(c)
+    if lang is None or got.state == "idle":
+        return None
+    return lang, got.bodies, got.state == "stdin"
+
+
+def _lang(c: shell_cmd.Cmd) -> str | None:
+    """Return the language classify reads c's program in, None for pwsh (a shell)."""
+    if _interpreter(c.name) is not None:
+        return _interp_key(c.name)
+    name = c.name.lower().removesuffix(".exe")
+    if name in ("pwsh", "powershell"):
+        return None
+    return "awk" if name in AWKS else name
+
+
+def _option_readings(
+    c: shell_cmd.Cmd,
+    lang: str,
+    bodies: Sequence[shell_cmd.Word | None],
+    command: str,
+    env: dict[str, str] | None,
+) -> list[BodyReading]:
+    """Return the readings of a program's body words (spawn_readings).
+
+    A static body's text, a computed one's filled by one assignment in env (_filled);
+    None for one computed, unfilled or encoded.
+    """
+    part = _part(c)
+    return [
+        _reading(
+            lang,
+            part,
+            None
+            if w is None
+            else w.text
+            if w.static
+            else None
+            if env is None
+            else _filled([w], env, command),
+        )
+        for w in bodies
+    ]
+
+
+def _stdin_reading(c: shell_cmd.Cmd, lang: str, command: str) -> BodyReading | None:
+    """Return the reading of the program c reads on stdin, None where it is no text.
+
+    The static text it is fed, else its heredoc's body (_heredoc), None when that
+    expands.
+    """
+    if c.fed_text is not None:
+        return _reading(lang, _part(c), c.fed_text)
+    if (doc := _heredoc(c, command)) is not None:
+        return _reading(lang, _part(c), None if doc.expands else doc.body)
+    return None
+
+
+def _reading(lang: str, part: str, text: str | None) -> BodyReading:
+    """Return a body's reading: what it starts, unreadable when computed (None)."""
+    return BodyReading(
+        lang, part, text, UNREADABLE if text is None else classify(lang, text)
+    )
+
+
+def _spawn_lines(
+    r: BodyReading, read: _Text, here: str | None
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what the spawn calls of a read body run, and the parts unread.
+
+    Each line is read as a `bash -c` operand is (_nested).
+    """
+    out: list[shell_cmd.Cmd] = []
+    unknown: list[Unknown] = []
+    for line in r.spawned.lines:
+        more = _nested(read, shell_cmd.literal("-"), line, here, r.part) or ([], [])
+        out, unknown = out + more[0], unknown + more[1]
+    return out, unknown
+
+
+def _body_reading(
+    r: BodyReading, c: shell_cmd.Cmd, read: _Text, here: str | None
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return what a body of the interpreter c runs (tri), and the parts unread.
+
+    A computed body is K3. An unreadable one, or pwsh's, is read word by word (_said).
+    One that starts no process runs nothing; one whose every start is a call the
+    reader reads runs those calls' lines (_spawn_lines), each named as the body it
+    came from, K7 for a call whose command it builds. Either is kept in covered, to be
+    read word by word unless its interpreter is the whole line (_unseen).
+    """
+    lang = program_name(c.name)
+    if r.text is None:
+        return [], [Unknown("K3", r.part)]
+    if r.spawned.state == "unreadable" or _lang(c) is None:
+        return _said(r.text, r.part, lang)
+    read.writes.covered.append((r.text, r.part, lang, c))
+    cmds, unknown = _spawn_lines(r, read, here)
+    for x in cmds:
+        x.origin = f"a spawn call in the `{lang}` body"
+    return cmds, unknown + ([Unknown("K7", r.part)] if r.spawned.k7 else [])
+
+
 def _interpreted(
     c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
     """Return the commands an interpreter c's program names, and the parts unread.
 
-    Its file's text word by word (_file_read); a body the same way, K7 when it names
-    what starts a process (SPAWNS), K3 when computed; the program it reads on stdin as
-    a body (static text) or a file, K2 when the reader cannot see it; a module by path,
+    Its file's text word by word (_file_read); a body by what it starts (_body_reading):
+    nothing when it starts no process, the lines of the spawn calls it reads, else word
+    by word with K7 when it names what starts a process (SPAWNS), K3 when computed; the
+    program it reads on stdin as a body (static text) or a file, K2 when the reader
+    cannot see it; a module by path,
     or Python's from the directory it runs in. An option the reader does not know is
     K4, and so is a variable it reads code or options from (_injected) or a warning
     filter naming a module (_dotted). A `./f` whose `#!` names no shell is read as its
@@ -2724,13 +2868,9 @@ def _interpreted(
         return [], [Unknown("K4", part)]
     if p.state not in ("", "stdin"):
         return [], [] if p.state == "idle" else [Unknown("K4", part)]
-    found: list[tuple[list[shell_cmd.Cmd], list[Unknown]]] = [
-        ([], [Unknown("K3", part)])
-        if text is None
-        else _said(text, part, program_name(c.name))
-        for text in (
-            w.text if w.static else _filled([w], env, read.command) for w in p.bodies
-        )
+    found = [
+        _body_reading(r, c, read, here)
+        for r in _option_readings(c, key, p.bodies, read.command, env)
     ]
     found += [_module(c, w, read, here, env) for w in p.modules]
     if p.file is not None:
@@ -2870,16 +3010,13 @@ def _stdin(
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
     """Return what an interpreter c reads its program from stdin names, the unread.
 
-    Static text fed (a heredoc too, _heredoc) is a body; a file, read as _fed reads
-    one (the line alone, or written by it); else K2.
+    Static text fed (a heredoc too, _heredoc) is a body, read by what it starts
+    (_body_reading), K3 for a heredoc that expands; a file, read as _fed reads one (the
+    line alone, or written by it); else K2.
     """
-    part, lang = _part(c), program_name(c.name)
-    if c.fed_text is not None:
-        return _said(c.fed_text, part, lang)
-    if (doc := _heredoc(c, read.command)) is not None:
-        if doc.expands:
-            return [], [Unknown("K3", part)]
-        return _said(doc.body, part, lang)
+    part = _part(c)
+    if (fed := _stdin_reading(c, _lang(c) or "", read.command)) is not None:
+        return _body_reading(fed, c, read, here)
     if c.fed is not None and (
         _basename(c.fed.text) in read.written or _alone(read.command)
     ):
@@ -3044,7 +3181,8 @@ def _inlined(
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
     """Return what the program an awk, php, lua, deno, bun or pwsh c runs names.
 
-    A text read as an interpreter's body (_said): word by word, K7 when it may start a
+    A text read as an interpreter's body (_body_reading): nothing when it starts no
+    process; else, and always pwsh's, word by word (_said), K7 when it may start a
     process, an awk pipe (AWK_PIPES) or a pwsh body's built command (PWSH_RUNS) too;
     K3 when computed, or encoded (pwsh's `-EncodedCommand`). A program file read as an
     interpreter's (_file_read), the program it reads on stdin as _stdin reads it. An
@@ -3075,20 +3213,9 @@ def _inlined(
         if text is not None and (SPAWNS.search(text) or extra.search(text)):
             found = found[0], [Unknown("K7", part)]
         out, unknown = out + found[0], unknown + found[1]
-    for w in got.bodies:
-        text = (
-            None
-            if w is None
-            else w.text
-            if w.static
-            else _filled([w], env, read.command)
-        )
-        found: tuple[list[shell_cmd.Cmd], list[Unknown]] = (
-            ([], [Unknown("K3", part)])
-            if text is None
-            else _said(text, part, program_name(c.name))
-        )
-        if text is not None and not found[1] and extra.search(text):
+    for r in _option_readings(c, _lang(c) or "", got.bodies, read.command, env):
+        found = _body_reading(r, c, read, here)
+        if r.text is not None and not found[1] and extra.search(r.text):
             found = found[0], [Unknown("K7", part)]
         out, unknown = out + found[0], unknown + found[1]
     if got.state == "stdin":
@@ -4517,7 +4644,21 @@ def _one(
         # and scripts were walked, their writes counted there
         if (task is None or task[2]) and _may_write(c, here, env, read.command):
             _writer(c, read, here, env)
+    else:
+        ran = [*ran, *_spawned(c, read, here, env)]
     return [*(tools or []), *ran], unknown, _dir_after(c, here)
+
+
+def _spawned(
+    c: shell_cmd.Cmd, read: _Text, here: str | None, env: dict[str, str]
+) -> list[shell_cmd.Cmd]:
+    """Return the commands the spawn calls of c's interpreter bodies run.
+
+    Read without tri, for the commit and config checks (bash_commands): a literal spawn
+    call in a body is the command it runs (spawn_readings, _spawn_lines).
+    """
+    readings = spawn_readings(c, read.command, env=env)
+    return [x for r in readings for x in _spawn_lines(r, read, here)[0]]
 
 
 def _unread(
@@ -4646,7 +4787,7 @@ def _lines(
         return None
     written = {} if within is None else within.written
     writes = (
-        _Writes([], [], [], [], [()], [], set(), [], [])
+        _Writes([], [], [], [], [()], [], set(), [], [], [])
         if within is None
         else within.writes
     )
@@ -4672,9 +4813,74 @@ def _lines(
             unknown += [Unknown("K6", part) for part in writes.later[later:]]
         if tri and within is None:
             unknown += _at_once(writes.order)
+            more = _unseen(command, found, writes.covered, unknown)
+            cmds, unknown = cmds + more[0], unknown + more[1]
     except Exception:  # noqa: BLE001 — a part the walk fails on leaves the line unread
         return None
     return Reading(cmds, unknown)
+
+
+def _unseen(
+    command: str,
+    found: Sequence[shell_cmd.Event],
+    covered: Sequence[tuple[str, str, str, shell_cmd.Cmd]],
+    unknown: Sequence[Unknown],
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return the word reading of each covered body whose output something may run.
+
+    A body read as starting no process, or only its calls, is read word by word
+    (_said) unless its interpreter is the whole line (_lone): any other part, pipe,
+    redirect or substitution may run what it prints or change what its name runs.
+    Every one is read so where the line runs unseen text: a script it cannot open
+    (K1), a shell fed a program's output (K2), a computed body (K3) or one a writer
+    may change (K6).
+    """
+    unseen = any(u.kind in ("K1", "K2", "K3", "K6") for u in unknown)
+    out: list[shell_cmd.Cmd] = []
+    more: list[Unknown] = []
+    for text, part, lang, c in covered:
+        if unseen or not _lone(c, found, command):
+            cmds, missed = _said(text, part, lang)
+            out, more = out + cmds, more + missed
+    return out, more
+
+
+def _lone(c: shell_cmd.Cmd, found: Sequence[shell_cmd.Event], command: str) -> bool:
+    """Return whether c is the whole line: one Python interpreter, by its bare name.
+
+    The line, command, holds c alone and starts with it: no list, pipe, `&`, group,
+    subshell, `!`, `time` or substitution; no assignment, wrapper or computed word.
+    Its words are LONE_PYTHON, LONE_OPTIONS, then `-c` and the body, or `-` with one
+    quoted heredoc as its only stdin; its other redirects are LONE_REDIRECTS.
+    """
+    if len(found) != 1 or found[0][1] is not c or len(c.at) != 1:
+        return False
+    first = c.words[0]
+    if first.source != command or command[: first.start].strip():
+        return False
+    if c.at[0][0].background or c.after or c.assigns or c.via or c.loose:
+        return False
+    if not all(w.static and not w.subs for w in c.words):
+        return False
+    argv = c.argv
+    heredocs = [w for op, w in c.redirects if op in ("<<", "<<-")]
+    if argv[-2:-1] == ["-c"]:
+        options, fed = argv[1:-2], not heredocs
+    elif argv[-1:] == ["-"]:
+        options = argv[1:-1]
+        fed = len(heredocs) == 1 and not heredocs[0].expands
+    else:
+        return False
+    return (
+        fed
+        and LONE_PYTHON.fullmatch(argv[0]) is not None
+        and set(options) <= LONE_OPTIONS
+        and all(
+            (str(op), op.fd, w.text) in LONE_REDIRECTS
+            for op, w in c.redirects
+            if op not in ("<<", "<<-")
+        )
+    )
 
 
 def _repeats(command: str, found: Sequence[shell_cmd.Event]) -> bool:
