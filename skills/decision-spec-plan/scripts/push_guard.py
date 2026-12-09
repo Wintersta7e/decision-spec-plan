@@ -1485,14 +1485,324 @@ def program_flag(cmd: Cmd) -> str | None:
     return None
 
 
-def resolved(word: Word, env: Env) -> Word:
-    """Return word as a static word of its value when the command sets its variables."""
-    value = None if word.static else word.expand(env)
+def resolved(word: Word, env: Env, *, ifs: bool = False) -> Word:
+    """Return word as a static word of its value when the command sets its variables.
+
+    Not while a variable may be set where the walk cannot see it (ifs:
+    written_unseen), nor when the text the word was read from may (_known).
+    """
+    value = None if word.static or ifs or not _known(word) else word.expand(env)
     # an unquoted value with blanks or glob characters is split or globbed, an empty one
     # dropped
     if not value or TEMP in value or re.search(r"[\s*?\[]", value):
         return word
     return literal(value)
+
+
+def split_resolved(word: Word, env: Env, *, ifs: bool) -> list[Word]:
+    """Return the words bash splits word into, when it is a value the command sets.
+
+    Only an unquoted `$NAME` or `${NAME}` alone, whose value the command's own
+    assignment gives (not the hook's) while values and IFS are known (ifs:
+    written_unseen; _known): text with a field, no glob character and no fresh temp
+    directory, split on blanks. Any other word as resolved reads it.
+    """
+    raw = word.source[word.start : word.end] if word.source is not None else ""
+    m = re.fullmatch(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", raw)
+    name = m and (m[1] or m[2])
+    value = env.get(name) if name and not ifs and _known(word) else None
+    if (
+        not name
+        or not value
+        or not value.strip(" \t\n")
+        or value == os.environ.get(name)
+        or TEMP in value
+        or re.search(r"[*?\[]|[^\S \t\n]", value)
+    ):
+        return [resolved(word, env, ifs=ifs)]
+    return [literal(f) for f in value.split()]
+
+
+def split_command(ws: Sequence[Word], env: Env, *, ifs: bool) -> list[Word]:
+    """Return a command's words, its name and git's up to its subcommand split.
+
+    Each so split as split_resolved does, an option's value included (`git -c $P`),
+    the rest as resolved does.
+    """
+    out = split_resolved(ws[0], env, ifs=ifs) if ws else []
+    rest = list(ws[1:])
+    while (
+        rest
+        and out[0].static
+        and out[0].text == "git"
+        and (g := git_args(Cmd([], out))) is not None
+        and g[1] == ""
+    ):
+        out += split_resolved(rest.pop(0), env, ifs=ifs)
+    return out + [resolved(w, env, ifs=ifs) for w in rest]
+
+
+def value_of(word: Word, env: Env, *, ifs: bool) -> str | None:
+    """Return word's value, None when bash may split, glob or drop it.
+
+    An unquoted expansion whose value is empty or holds a blank or glob character;
+    None as well for a word that reads a variable or `~` while one may be set where
+    the walk cannot see it (ifs: written_unseen), or whose text may (_known).
+    """
+    unseen = ifs and _names(word) != []
+    value = word.expand(env) if _known(word) and not unseen else None
+    if (
+        value is not None
+        and not word.static
+        and _unquoted(word)
+        and (not value or re.search(r"[ \t\n*?\[]", value))
+    ):
+        return None
+    return value
+
+
+def _names(word: Word) -> list[str] | None:
+    """Return the variables word reads: each `$NAME`/`${NAME}`, HOME for a leading `~`.
+
+    None for a `~user`, `~+` or `~-`, whose directory the walk does not read.
+    """
+    names: list[str] = []
+    for i, (kind, s) in enumerate(word.parts):
+        m = re.fullmatch(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", s)
+        if kind == "exp" and m:
+            names.append(m[1] or m[2])
+        elif kind == "lit" and i == 0 and s.startswith("~"):
+            if s != "~" and not s.startswith("~/"):
+                return None
+            names.append("HOME")
+    return names
+
+
+def _known(word: Word) -> bool:
+    """Whether the walk knows each variable word reads (values_known).
+
+    Read from the text the word was scanned from; `~` reads HOME, and `~user` is not
+    known; nor is `$_`, which every command sets to its last word, or `$PWD`, which
+    each `cd` sets. A word built from a value has no such text and keeps its reading.
+    """
+    if word.source is None:
+        return True
+    names = _names(word)
+    return names == [] or (
+        names is not None
+        and not {"_", "PWD"} & set(names)
+        and values_known(word.source)
+    )
+
+
+# bash's builtins and reserved words (`compgen -b -k`): a command so named runs in the
+# shell itself, and may set any of its variables
+SHELL_WORDS = frozenset(
+    [
+        "!",
+        ".",
+        ":",
+        "[",
+        "[[",
+        "]]",
+        "alias",
+        "bg",
+        "bind",
+        "break",
+        "builtin",
+        "caller",
+        "case",
+        "cd",
+        "command",
+        "compgen",
+        "complete",
+        "compopt",
+        "continue",
+        "coproc",
+        "declare",
+        "dirs",
+        "disown",
+        "do",
+        "done",
+        "echo",
+        "elif",
+        "else",
+        "enable",
+        "esac",
+        "eval",
+        "exec",
+        "exit",
+        "export",
+        "false",
+        "fc",
+        "fg",
+        "fi",
+        "for",
+        "function",
+        "getopts",
+        "hash",
+        "help",
+        "history",
+        "if",
+        "in",
+        "jobs",
+        "kill",
+        "let",
+        "local",
+        "logout",
+        "mapfile",
+        "popd",
+        "printf",
+        "pushd",
+        "pwd",
+        "read",
+        "readarray",
+        "readonly",
+        "return",
+        "select",
+        "set",
+        "shift",
+        "shopt",
+        "source",
+        "suspend",
+        "test",
+        "then",
+        "time",
+        "times",
+        "trap",
+        "true",
+        "type",
+        "typeset",
+        "ulimit",
+        "umask",
+        "unalias",
+        "unset",
+        "until",
+        "wait",
+        "while",
+        "{",
+        "}",
+    ]
+)
+# the builtins that set no variable the walk reads: `cd` sets the directories it
+# follows; printf only with no `-v`
+QUIET_BUILTINS = frozenset({"cd", "echo", "true", "false", ":", "pwd", "test", "["})
+# text that may write a variable whatever command holds it: arithmetic, `[[`, a
+# substitution, a `${` that assigns, indirects, slices or subscripts
+REWRITES = re.compile(r"\(\(|\$\[|\[\[|[<>]\(|`|\$\(|\$\{[^}]*[:\[!@=]")
+SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "\n"})
+
+
+@functools.lru_cache(maxsize=64)
+def values_known(text: str) -> bool:
+    """Whether text's variables, IFS included, hold only what its assignments give.
+
+    Only when no part of it can rewrite one: the text names no IFS and holds no
+    REWRITES, each part is a plain `NAME=word` or a simple command that sets no
+    variable (_quiet), and each redirect is one that names none (_quiet_redirect). A
+    list of the commands that write a variable never closes: on a line of any other
+    shape every value is unknown.
+    """
+    if re.search(r"\bIFS\b", " ".join([text, *(w.text for w in words(text))])):
+        return False
+    if REWRITES.search(text):
+        return False
+    tokens: list[Token] = [*scan(text)[0], ";"]
+    pairs = list(itertools.pairwise(tokens))
+    if not all(
+        isinstance(to, Word) and _quiet_redirect(op, to)
+        for op, to in pairs
+        if isinstance(op, Redirect)
+    ):
+        return False
+    targets = {id(to) for op, to in pairs if isinstance(op, Redirect)}
+    part: list[Word] = []
+    for t in tokens:
+        if isinstance(t, Redirect) or id(t) in targets:
+            continue
+        if isinstance(t, Word):
+            part.append(t)
+        elif t not in SEPARATORS or not _quiet(part):
+            return False
+        else:
+            part = []
+    return True
+
+
+def _quiet(part: Sequence[Word]) -> bool:
+    """Whether a simple command's words, its assignments first, set no variable unseen.
+
+    Each assignment a plain `NAME=word` (no `+=`, no subscript, no array), no word
+    holding a substitution, and a static name that is no shell builtin or reserved word
+    (an external program cannot set the shell's variables), one of QUIET_BUILTINS, or
+    printf whose first word is static and no word starts `-v`.
+    """
+    if any(w.subs or w.array is not None for w in part):
+        return False
+    shapes = [
+        re.match(
+            r"[A-Za-z_]\w*(=|\+=|\[)", w.source[w.start : w.end] if w.source else ""
+        )
+        for w in part
+    ]
+    n = next((i for i, m in enumerate(shapes) if m is None), len(part))
+    if any(m is not None and m[1] != "=" for m in shapes[:n]):
+        return False
+    if n == len(part):
+        return True
+    name, args = part[n], part[n + 1 :]
+    if not name.static:
+        return False
+    if name.text == "printf":
+        return all(a.static for a in args[:1]) and not any(
+            a.text.startswith("-v") for a in args
+        )
+    return name.text in QUIET_BUILTINS or name.text not in SHELL_WORDS
+
+
+def _quiet_redirect(op: Redirect, to: Word) -> bool:
+    """Whether a redirect names no variable and no file a value computes.
+
+    A heredoc or here-string; else on a numbered descriptor, `>`, `>>` or `<` to a
+    static file, any to /dev/null, and `2>&1`. Not `{fd}>`, which sets fd.
+    """
+    if op.fd is not None and not op.fd.isdigit():
+        return False
+    if op in ("<<", "<<-", "<<<"):
+        return True
+    return to.static and (
+        op in (">", ">>", "<")
+        or to.text == "/dev/null"
+        or (op == ">&" and op.fd == "2" and to.text == "1")
+    )
+
+
+def written_unseen(command: str, env: Env) -> bool:
+    """Whether IFS or any variable may be set where the walk cannot see it.
+
+    When the command's values are not known (values_known), or the hook's own IFS is
+    not the default.
+    """
+    return not values_known(command) or env.get("IFS", " \t\n") != " \t\n"
+
+
+def _unquoted(word: Word) -> bool:
+    """Whether an expansion in word is outside quotes (one with no source text is)."""
+    raw = word.source[word.start : word.end] if word.source is not None else "$"
+    quote, i = "", 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "$`":
+            return True
+        i += 1
+    return False
 
 
 PUSH_WORD = re.compile(r"(?<![\w.$-])push(?![\w(-])")
@@ -1685,6 +1995,165 @@ PUSH_PROGRAMS = ("--receive-pack", "--exec")
 # git's other subcommands that push: git runs the pre-push hook only from push, so none
 # of their pushes is checked; each is held
 PACK_PUSHES = frozenset({"send-pack", "http-push"})
+# git's builtin commands (`git --list-cmds=builtins`) but those that push: git never
+# runs an alias so named, so one reads the same whatever repository it runs in
+GIT_BUILTINS = frozenset(
+    [
+        "add",
+        "am",
+        "annotate",
+        "apply",
+        "archive",
+        "bisect",
+        "blame",
+        "branch",
+        "bugreport",
+        "bundle",
+        "cat-file",
+        "check-attr",
+        "check-ignore",
+        "check-mailmap",
+        "check-ref-format",
+        "checkout",
+        "checkout--worker",
+        "checkout-index",
+        "cherry",
+        "cherry-pick",
+        "clean",
+        "clone",
+        "column",
+        "commit",
+        "commit-graph",
+        "commit-tree",
+        "config",
+        "count-objects",
+        "credential",
+        "credential-cache",
+        "credential-cache--daemon",
+        "credential-store",
+        "describe",
+        "diagnose",
+        "diff",
+        "diff-files",
+        "diff-index",
+        "diff-tree",
+        "difftool",
+        "fast-export",
+        "fast-import",
+        "fetch",
+        "fetch-pack",
+        "fmt-merge-msg",
+        "for-each-ref",
+        "for-each-repo",
+        "format-patch",
+        "fsck",
+        "fsck-objects",
+        "fsmonitor--daemon",
+        "gc",
+        "get-tar-commit-id",
+        "grep",
+        "hash-object",
+        "help",
+        "hook",
+        "index-pack",
+        "init",
+        "init-db",
+        "interpret-trailers",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "ls-tree",
+        "mailinfo",
+        "mailsplit",
+        "maintenance",
+        "merge",
+        "merge-base",
+        "merge-file",
+        "merge-index",
+        "merge-ours",
+        "merge-recursive",
+        "merge-recursive-ours",
+        "merge-recursive-theirs",
+        "merge-subtree",
+        "merge-tree",
+        "mktag",
+        "mktree",
+        "multi-pack-index",
+        "mv",
+        "name-rev",
+        "notes",
+        "pack-objects",
+        "pack-redundant",
+        "pack-refs",
+        "patch-id",
+        "pickaxe",
+        "prune",
+        "prune-packed",
+        "pull",
+        "range-diff",
+        "read-tree",
+        "rebase",
+        "receive-pack",
+        "reflog",
+        "remote",
+        "remote-ext",
+        "remote-fd",
+        "repack",
+        "replace",
+        "rerere",
+        "reset",
+        "restore",
+        "rev-list",
+        "rev-parse",
+        "revert",
+        "rm",
+        "shortlog",
+        "show",
+        "show-branch",
+        "show-index",
+        "show-ref",
+        "sparse-checkout",
+        "stage",
+        "stash",
+        "status",
+        "stripspace",
+        "submodule--helper",
+        "switch",
+        "symbolic-ref",
+        "tag",
+        "unpack-file",
+        "unpack-objects",
+        "update-index",
+        "update-ref",
+        "update-server-info",
+        "upload-archive",
+        "upload-archive--writer",
+        "upload-pack",
+        "var",
+        "verify-commit",
+        "verify-pack",
+        "verify-tag",
+        "version",
+        "whatchanged",
+        "worktree",
+        "write-tree",
+    ]
+)
+
+
+def reads_anywhere(c: Cmd | Opaque) -> bool:
+    """Whether part c pushes nothing whatever directory it runs in.
+
+    Assignments alone, a `cd`, or git with a static builtin subcommand outside the
+    push family (GIT_BUILTINS); any other git may run an alias that directory's config
+    defines, and any other part a file there.
+    """
+    if isinstance(c, Opaque):
+        return False
+    if not c.words or c.argv[:1] == ["cd"]:
+        return True
+    g = git_args(c) if c.name == "git" else None
+    return g is not None and g[1] in GIT_BUILTINS
 
 
 def lone_push(command: str, found: Sequence[Event]) -> bool:
@@ -1834,6 +2303,12 @@ class Seen:
     git_env: bool = False
     config_env: bool = False
     pushd: bool = False
+    # IFS or any variable may be set where the walk cannot see it (written_unseen): no
+    # value is known, and an unquoted one may split anywhere
+    ifs: bool = False
+    # a `cd` went where only such a value says: a part run there but reads_anywhere
+    # may push
+    lost: bool = False
 
 
 @dataclasses.dataclass
@@ -1959,6 +2434,7 @@ class _Walk:
         # shell (an exported function): only the command itself feeds a shell a file
         self.found: list[Event] = events(command, pipes=depth == 0)
         self.seen: Seen = self.state.seen
+        self.seen.ifs |= written_unseen(command, self.state.env)
         self.depth: int = depth
         self.command: str = command  # the text a fed program's heredoc is found in
         self.pushes: list[Push] = []
@@ -2006,10 +2482,18 @@ class _Walk:
             elif c is None:
                 if len(self.stack) > 1:
                     _ = self.stack.pop()
-            elif isinstance(c, Opaque):
-                self._opaque(c)
             else:
-                self._command(c)
+                if (
+                    self.seen.lost
+                    and self.stack[-1][0] is None
+                    and not reads_anywhere(c)
+                ):
+                    # in a directory a value the walk does not know chose: any one
+                    self.pushes.append(Push(dir=None))
+                if isinstance(c, Opaque):
+                    self._opaque(c)
+                else:
+                    self._command(c)
         self.state.dir = self.stack[0][0]
         for p in self.pushes:
             p.lone, p.writes = self.lone, self.writes
@@ -2079,7 +2563,8 @@ class _Walk:
         repo = here
         for opt, value in opts:
             if opt == "-C":
-                repo = cd(repo, value.expand(env), self.made) if value else MISSING_DIR
+                to = value and value_of(value, env, ifs=self.seen.ifs)
+                repo = cd(repo, to, self.made) if value else MISSING_DIR
         sub, texts, form = unalias(
             repo, sub, [w.text for w in args], opts, config_env=config_env
         )
@@ -2152,7 +2637,11 @@ class _Walk:
             run = "lost" if lost else self._dispatch(c, here)
             if run == "cd":
                 to = next((w for w in c.words[1:] if w.text not in ("-L", "-P")), None)
-                new = None if to is None or to.text in ("-", "--") else to.expand(env)
+                new = (
+                    None
+                    if to is None or to.text in ("-", "--")
+                    else value_of(to, env, ifs=self.seen.ifs)
+                )
                 new = new and cd(here, new, self.made)
                 lost = new in (None, MISSING_DIR)
                 stack[-1] = (new, env)
@@ -2310,18 +2799,62 @@ class _Walk:
             # unreadable, or written by the command before it runs: not the file read
             # now
             self.pushes.append(Push(dir=here, form=f"a push run through {script.text}"))
+        elif text is None and self._lost(script, here):
+            self.pushes.append(Push(dir=here, form="a script the command computes"))
         return inner.dir if sourced and text is not None else here
+
+    def _hidden(self, word: Word, env: Env) -> bool:
+        """Whether word reads a value the walk would know but for a write it cannot see.
+
+        While any variable may be set unseen (Seen.ifs), or one word reads is set by a
+        builtin or the like (_known); `~` reads HOME. Not one whose value the walk
+        cannot compute anyway: each name it reads holds a command's output (`X=$(ls);
+        $X`).
+        """
+        names = _names(word)
+        return (
+            names != []
+            and (self.seen.ifs or not _known(word))
+            and (names is None or any(env.get(n, "") is not None for n in names))
+        )
+
+    def _splits(self, ws: Sequence[Word]) -> bool:
+        """Whether a word of ws is an unquoted value split on an IFS it cannot read.
+
+        A runner's words may so become `git push` (`sudo $P`) while IFS may differ
+        (Seen.ifs).
+        """
+        return self.seen.ifs and any(not w.static and _unquoted(w) for w in ws)
+
+    def _lost(self, script: Word, here: str | None) -> bool:
+        """Whether script is a relative path in a directory the walk cannot see set.
+
+        A sourced file it could not read may have changed it (Seen.ifs, here None).
+        """
+        return here is None and self.seen.ifs and not script.text.startswith(("/", "~"))
 
     def _opaque(self, c: Opaque) -> None:
         """Walk what a shell runs that the reader cannot see: a script file it reads."""
         here, env, failed = self.stack[-1]
-        script = c.script and resolved(c.script, env)
+        script = c.script and resolved(c.script, env, ifs=self.seen.ifs)
         text = read_script(script, here) if self.depth < SCRIPT_DEPTH else None
+        unread = c.sourced and (not script or text is None)
+        if unread:
+            # a file sourced unread may set any variable, and `cd`: none is known after
+            # it, nor the directory
+            env.clear()
+        if script and self._hidden(script, env):
+            # unread, or read through a `~` of a HOME set unseen, only for a value the
+            # walk does not know: it may be any script
+            self.pushes.append(Push(dir=here, form="a script the command computes"))
         if script:
             after = self._run(script, text, sourced=c.sourced, assigns=c.assigns)
-            self.stack[-1] = (after, env, failed)
-        elif c.held or self.pushing or names_push(c.words, env, here, self.named):
-            self.pushes.append(Push(dir=here, form=f"a push run through {c}"))
+            self.stack[-1] = (None if unread else after, env, failed)
+        else:
+            if c.held or self.pushing or names_push(c.words, env, here, self.named):
+                self.pushes.append(Push(dir=here, form=f"a push run through {c}"))
+            if unread:
+                self.stack[-1] = (None, env, failed)
 
     def _command(self, c: Cmd) -> None:
         """Walk a simple command: after a failed `cd`, a computed name, assignments."""
@@ -2345,7 +2878,10 @@ class _Walk:
                 r"[A-Za-z_]\w*=.*", c.words[0].expand(env) or "", re.DOTALL
             )
         )
-        cmd = Cmd(c.assigns, [resolved(w, env) for w in c.words], c.after)
+        # an unquoted value names the command, and git's options and subcommand, by the
+        # words bash splits it into (`P='-c a=b'; git $P grep x`)
+        ifs = self.seen.ifs
+        cmd = Cmd(c.assigns, split_command(c.words, env, ifs=ifs), c.after)
         # what its stdin reads, and where it runs, locate a program fed to it
         # (`printf … | python3 -`)
         cmd.fed, cmd.fed_text, cmd.redirects, cmd.at = (
@@ -2355,7 +2891,11 @@ class _Walk:
             c.at,
         )
         if cmd.words and (assigned or not cmd.words[0].static):
-            if self.pushing or names_push(cmd.words, env, here, self.named):
+            if (
+                self.pushing
+                or names_push(cmd.words, env, here, self.named)
+                or self._hidden(cmd.words[0], env)
+            ):
                 self.pushes.append(
                     Push(dir=here, form="a command name the command computes")
                 )
@@ -2368,6 +2908,8 @@ class _Walk:
             if any(_config_name(n) for n, _ in cmd.assigns):
                 self._config()
             return
+        if "/" in cmd.words[0].text and self._lost(cmd.words[0], here):
+            self.pushes.append(Push(dir=here, form="a script the command computes"))
         self._simple(cmd, here, env, failed)
 
     def _declare(self, cmd: Cmd, env: Env) -> None:
@@ -2412,10 +2954,34 @@ class _Walk:
             self._bodies(cmd, here, env)
         elif run == "through":
             self._through(cmd, here, config_env=config_env)
-        elif run == "git" and (parsed := git_args(cmd)):
+        elif (
+            run == "git"
+            and (parsed := git_args(cmd))
+            and not self._split_git(cmd, parsed, here)
+        ):
             self._git(parsed, here, env, git_env=git_env, config_env=config_env)
         elif run == "script" and (text := run_script(cmd.words[0], here)) is not None:
             _ = self._run(cmd.words[0], text, sourced=False, assigns=cmd.assigns)
+
+    def _split_git(
+        self,
+        cmd: Cmd,
+        parsed: tuple[GitOptions, str | None, list[Word]],
+        here: str | None,
+    ) -> bool:
+        """Record, and return whether, git's words split in a way the walk cannot read.
+
+        Each unquoted expansion up to and including its subcommand, an option's value
+        included, that split_command left whole: its value is unknown, holds a glob
+        character or is the hook's, or IFS may differ (Seen.ifs), and it may split into
+        push (`-c $P`, `--git-dir=$G`).
+        """
+        head = cmd.words[1 : len(cmd.words) - len(parsed[2])]
+        split = any(not w.static and _unquoted(w) for w in head)
+        if split:
+            form = "a git subcommand the command computes"
+            self.pushes.append(Push(dir=here, form=form))
+        return split
 
     def _bodies(self, cmd: Cmd, here: str | None, env: Env) -> None:
         """Record the pushes an interpreter's program texts start (spawn_readings).
@@ -2456,15 +3022,26 @@ class _Walk:
             (w for w in cmd.words[1:] if w.text not in ("-L", "-P", "--")), None
         )
         moved_to: bool | None = True  # whether the `cd` succeeds; None: it may not have
+        # OLDPWD or HOME, or the value target reads, may be set where the walk cannot
+        # see it: any directory
+        unseen = self.seen.ifs if target is None else self._hidden(target, env)
         if target is not None and target.text == "-":
-            new = env.get("OLDPWD")  # where the last `cd` left; None before any
+            # where the last `cd` left; None before any
+            new = None if self.seen.ifs else env.get("OLDPWD")
+            unseen = self.seen.ifs
         else:
-            to = env.get("HOME") if target is None else target.expand(env)
+            to = (
+                (None if self.seen.ifs else env.get("HOME"))
+                if target is None
+                else value_of(target, env, ifs=self.seen.ifs)
+            )
+            unseen = unseen and to is None
             new = cd(here, to, self.made)
             if new == MISSING_DIR and to is not None and TEMP not in to:
                 failed, moved_to = failed or (here,), False
         if new is None:
             moved_to = None
+        self.seen.lost |= unseen
         # a `cd` that fails leaves OLDPWD as it was
         if moved_to is not False:
             env["OLDPWD"] = here if moved_to else None
@@ -2484,6 +3061,7 @@ class _Walk:
             aliased
             or (git_at and re.search(r"\bpush\b", rest[git_at.end() :]))
             or (git_at and self.pushing)
+            or self._splits(cmd.words[1:])
         ):
             self.pushes.append(Push(dir=here, form=f"a push run through `{cmd.name}`"))
         elif not runner_proven(cmd):
@@ -2520,13 +3098,16 @@ class _Walk:
             if all(w.static for w in ws[i:])
         ]
         texts += [w.text for w in ws if w.static and re.search(r"[\s;&|]", w.text)]
+        fed = None
         if cmd.fed and self.depth < SCRIPT_DEPTH:
-            fed = read_script(resolved(cmd.fed, env), here)
+            fed = read_script(resolved(cmd.fed, env, ifs=self.seen.ifs), here)
             texts += [fed] if fed else []
         pre = {n: v.expand(env) for n, v in cmd.assigns}
         if (
             self.pushing
             or names_push([w for w in ws if not w.static], env, here, self.named)
+            or (cmd.fed is not None and fed is None and self._hidden(cmd.fed, env))
+            or self._splits(ws)
             or any(walk(t, here, self.depth + 1, child()) for t in texts)
         ):
             self.pushes.append(Push(dir=here, form=f"a push run through `{program}`"))
@@ -2546,7 +3127,17 @@ class _Walk:
         for opt, value in opts:
             if opt == "-C":
                 # a bare `-C` is a usage error: git runs nothing
-                repo = cd(repo, value.expand(env), self.made) if value else MISSING_DIR
+                to = value and value_of(value, env, ifs=self.seen.ifs)
+                repo = cd(repo, to, self.made) if value else MISSING_DIR
+                if (
+                    value
+                    and to is None
+                    and self._hidden(value, env)
+                    and sub not in GIT_BUILTINS
+                ):
+                    # unread only for a value the walk does not know: any repository,
+                    # where a push or an alias its config defines runs
+                    self.pushes.append(Push(dir=None))
         sub, texts, form = unalias(
             repo, sub, [w.text for w in args], opts, config_env=config_env
         )

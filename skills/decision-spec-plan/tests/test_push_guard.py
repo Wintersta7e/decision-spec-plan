@@ -440,11 +440,11 @@ class GuardGateLogs(support.Route):
         )
         _ = g(2, OUTSIDE, f'git -C "{root}/w t" push origin HEAD:feature')
         _ = self.git("-C", repo, "worktree", "remove", f"{root}/w t")
-        # a directory the command computes is held; one it sets, or a fresh mktemp one,
-        # followed
+        # a directory the command computes is held; one it sets followed; a fresh
+        # mktemp one is held too, as no value is known on a line with a substitution
         _ = g(2, OUTSIDE, f"D={root}/wt; cd $D && git push origin feature")
         _ = g(2, wt, 'cd "$(git rev-parse --show-toplevel)" && git push origin feature')
-        _ = g(0, wt, 'W=$(mktemp -d) && cd "$W" && git push origin feature')
+        _ = g(2, wt, 'W=$(mktemp -d) && cd "$W" && git push origin feature')
         # any git command before the push holds it, read-only or not
         _ = g(2, repo, "git fetch . feature:main && git push origin main")
         _ = g(
@@ -1402,6 +1402,8 @@ class PushWordFlow(support.Route):
             "git commit -m 'fix push text' && python3 -c 'print(1)'",
             "git log --grep=push && node -e '1'",
             'bash -c "$CMD" # git push',
+            # a static value split into git's options and subcommand
+            "P='-c a=b'; git $P grep foo",
         ):
             _ = self.guard(0, self.R, cmd)
 
@@ -1467,6 +1469,220 @@ class PushWordFlow(support.Route):
         assert rows
         for cmd in rows:
             _ = self.guard(HELD, self.R, cmd)
+
+    def test_split_unquoted_values(self) -> None:
+        """An unquoted value bash splits, or splits on a changed IFS, is not one word.
+
+        A trailing blank in a `cd` or `-C` target, and any unquoted value once the line
+        names IFS: each pushes when bash runs it, so each is held.
+        """
+        rows = [
+            "D='{repo} '; cd $D && git push origin main",
+            "D='{repo} '; git -C $D push origin main",
+            "IFS=: ; D='{repo}:'; cd $D && git push origin main",
+            "IFS=: ; P='push:origin:main'; git $P",
+        ]
+        for cmd in rows:
+            _ = self.guard(HELD, self.R, cmd.format(repo=self.R))
+        for cmd in rows:
+            self.pushes(cmd.format(repo=self.FREE))
+        # a value read whole where bash reads it so; none once the line names IFS
+        _ = self.guard(0, self.R, "P=status; git $P")
+        _ = self.guard(HELD, self.R, 'IFS=: ; P=status; git "$P" && git log -1')
+
+    def test_split_value(self) -> None:
+        """AC-P14-3-25: an unquoted static value is split into words as bash splits it.
+
+        Split, a push is no lone one: its words are computed. Each of git's words up to
+        its subcommand is split, an option's value included; one left whole (a glob
+        character, a value inside a longer word) is held. Quoted, or on a line that
+        names IFS, the value is one word, held as the 1.8.0 release held it.
+        """
+        cmd = "P='push origin main'; git $P"
+        r = self.guard(HELD, self.R, cmd)
+        self.ok("split push: beside", grep(r.out, "beside other commands"), r.out)
+        self.pushes(cmd)
+        r = self.guard(HELD, self.R, "P='-c core.hooksPath=/dev/null push'; git $P")
+        self.ok("split options: named", grep(r.out, "git options before push"), r.out)
+        for cmd in (
+            "P='push origin main'; git \"$P\"",
+            "IFS=: ; P='push origin main'; git $P",
+        ):
+            r = self.guard(2, self.R, cmd)
+            self.ok(
+                f"{cmd}: not split",
+                grep(r.out, "a git subcommand the command computes"),
+                r.out,
+            )
+        # an option's value that splits into push
+        pushing = [
+            "P='a.b=c push origin main'; git -c $P",
+            "G='.git push origin main'; git --git-dir=$G",
+            "D='. push origin main'; git -C $D",
+        ]
+        for cmd in [*pushing, "P='a.b=c push'; git -c $P status"]:
+            _ = self.guard(HELD, self.R, cmd)
+        _ = self.guard(HELD, self.R, "P='a.b=c push origin main *'; git -c $P")
+        for cmd in pushing:
+            self.pushes(cmd)
+
+    def test_values_set_unseen(self) -> None:
+        """A variable set where the walk cannot read its value is not read as before.
+
+        A builtin that sets it (`read`, `printf -v`), a nameref, or a sourced file the
+        walk cannot read: each pushes when bash runs it, so each is held.
+        """
+        for repo in (self.R, self.FREE):
+            self.addCleanup(self.rm, self.write(repo / "setp", "P=push\n"))
+        rows = [
+            "P=status; read P <<< push; git $P origin main",
+            "P=status; printf -v P push; git $P origin main",
+            "P=status; declare -n P=Q; Q=push; git $P origin main",
+            'P=status; source "$(echo setp)"; git $P origin main',
+            "D=/; read D <<< {repo}; cd $D && git push origin main",
+            'D=/; read D <<< {repo}; git -C "$D" push origin main',
+        ]
+        for cmd in rows:
+            _ = self.guard(HELD, self.R, cmd.format(repo=self.R))
+        for cmd in rows:
+            self.pushes(cmd.format(repo=self.FREE))
+        # set only by assignments, a value is read; none after a sourced file
+        _ = self.guard(0, self.R, "P=log; P=status; git $P && git log -1")
+        _ = self.guard(HELD, self.R, 'source ./setp; P=status; git "$P"')
+
+    def test_ifs_unseen(self) -> None:
+        """A value set where the walk cannot see it is neither read nor split as before.
+
+        IFS or any variable a computed name, a nameref, `eval` or a sourced file may
+        set: an unquoted value in git's or a runner's words, an option's value included,
+        may split into push, and no value, script or directory read through one is
+        known. Each pushes when bash runs it, so each is held.
+        """
+        d = self.T / "ifs-ship"
+        _ = self.write(d / "ship.sh", "git push origin main\n")
+        _ = self.write(d / "ok.sh", "git status\n")
+        _ = self.write(d / "back.sh", "cd ../free && git push origin main\n")
+        for repo in (self.R, self.FREE):
+            self.addCleanup(self.rm, self.write(repo / "setifs", "IFS=x\n"))
+        held = [
+            "IFS=x; P='a=bxpush'; git -c $P status",
+            "v=IFS; printf -v \"$v\" x; P='a=bxpush'; git -c $P status",
+            "v=IFS; read -r \"$v\" <<< x; P='a=bxpush'; git -c $P status",
+            "v=I; declare \"${v}FS=x\"; P='a=bxpush'; git -c $P status",
+            "declare -n r=I${q}FS; r=x; P='a=bxpush'; git -c $P status",
+            "v=I; eval \"${v}FS=x\"; P='a=bxpush'; git -c $P status",
+            "v=IFS; printf -v \"$v\" x; P='statusxpush'; git $P",
+            "source ./setifs; P='a=bxpush'; git -c $P status",
+            "IFS=x; P='a=bxpush'; sudo git -c $P status",
+            "IFS=x; P='pushxoriginxmain'; sudo git $P",
+            "HOME='-c a=b push'; git ~",
+        ]
+        # names written unseen: held whether or not a static value splits
+        pushing = [
+            "v=IFS; printf -v \"$v\" x; P='a.b=cxpush'; git -c $P origin main",
+            "source ./setifs; P='a.b=cxpush'; git -c $P origin main",
+            "P='-c a=b'; declare \"-n\" r=P; r='push origin main'; git $P",
+            "P='-c a=b'; declare -\\n r=P; r='push origin main'; git $P",
+            "P='-c a=b'; declare -n r=P; r='push origin main'; git $P",
+            "P='-c a=b'; declare -n r=$'\\x50'; r='push origin main'; git $P",
+            "P='-c a=b'; read $'\\x50' <<< 'push origin main'; git $P",
+            "P='-c a=b'; n=P; printf -v \"$n\" 'push origin main'; git $P",
+            "P='-c a=b'; n=P; read -r \"$n\" <<< 'push origin main'; git $P",
+            "P='-c a=b'; n=P; eval \"$n='push origin main'\"; git $P",
+            # a script or directory read through such a value
+            "IFS=: ; S={d}; bash $S/ship.sh",
+            "IFS=: ; S={d}; . $S/ship.sh",
+            "S={d}; read S <<< {d}; bash $S/ship.sh",
+            'S={d}; n=S; printf -v "$n" {d}; bash $S/ship.sh',
+            "IFS=: ; D={d}; cd $D && bash back.sh",
+            "D=/; read D <<< {d}; cd $D && bash back.sh",
+            "cd {d}; source ./unread.sh; bash back.sh",
+        ]
+        pushing = [cmd.format(d=d) for cmd in pushing]
+        for cmd in [*held, *pushing]:
+            _ = self.guard(HELD, self.R, cmd)
+        for cmd in pushing:
+            self.pushes(cmd)
+        for cmd in (
+            "P='a=b'; git -c $P status",
+            f"S={d}; bash $S/ok.sh",
+        ):
+            _ = self.guard(0, self.R, cmd)
+
+    def test_values_known_by_line_shape(self) -> None:
+        """A value is known only on a line no part of which can rewrite one.
+
+        A builtin (`builtin read`, `read -a`, `printf -vP`, `wait -p`), arithmetic in
+        `[[`, a `${` offset or a subscript, `$_` and `$PWD`: each sets a value the walk
+        would read otherwise. Each pushes or may, so each is held; a line of plain
+        assignments, external commands and quiet builtins keeps its values.
+        """
+        _ = self.git("-C", self.FREE, "branch", "-f", "status")
+        self.addCleanup(self.git, "-C", self.FREE, "branch", "-D", "status")
+        self.addCleanup(
+            self.git, "-C", self.BARE, "update-ref", "-d", "refs/heads/status"
+        )
+        sub = self.R / "sub"
+        sub.mkdir(exist_ok=True)
+        self.addCleanup(self.rm, sub)
+        d = self.T / "shape-ship"
+        _ = self.write(d / "ok.sh", "git status\n")
+        # bash runs `git -c a.b=c push origin main status`, `git push origin main`
+        pushing = [
+            "P=a.b=c; builtin read -r P <<< 'a.b=c push origin main'; git -c $P status",
+            "P='a.b=c'; printf -vP '%s' 'a.b=c push origin main'; git -c $P status",
+            "true push; git $_ origin main",
+        ]
+        held = [
+            "P='a=b'; read -aP <<< 'a=b push'; git -c $P status",
+            "P='a=b'; sleep 0 & wait -p P; git -c $P status",
+            "P='a=b'; command printf -v P 'a=bxpush'; IFS=x; git -c $P status",
+            "v=IFS; [[ 1 -eq $v=1 ]]; P='a=b1push'; git -c $P status",
+            "v=IFS; : ${x:$v=1}; P='a=b1push'; git -c $P status",
+            "v=IFS; a[$v=1]=0; P='a=b1push'; git -c $P status",
+            # any builtin that is not quiet leaves every value unknown
+            "read -r x < f; P='a=b'; git -c $P status",
+        ]
+        for cmd in [*pushing, *held]:
+            _ = self.guard(HELD, self.R, cmd)
+        for cmd in pushing:
+            self.pushes(cmd)
+        # the hook's own `$_` and `$PWD` are not the shell's once a command or a `cd`
+        # ran: the push runs in the route's repository
+        for cmd in ("true push; git $_ origin main", f"cd {self.R}; git -C $PWD push"):
+            event = {"tool_input": {"command": cmd}, "cwd": str(self.FREE)}
+            env = {"_": "/usr/bin/python3", "PWD": str(self.FREE)}
+            r = self.py(support.GUARD, input=json.dumps(event), merge=True, env=env)
+            self.ok(f"{cmd}: held with the hook's own values", r.code == HELD, r.out)
+        for cmd in (
+            "P='a=b'; git -c $P status",
+            "D=sub; cd $D && git status",
+            f"S={d}; bash $S/ok.sh",
+            "P='a=b'; echo hi > out.txt; git -c $P status",
+        ):
+            _ = self.guard(0, self.R, cmd)
+
+    def test_unknown_target_holds_only_a_push_from_it(self) -> None:
+        """A `cd` or `-C` into a directory no value names holds only what may push.
+
+        Push, a computed subcommand, one no git builtin names (an alias resolves from
+        that repository's config), or a later part that runs there; a git builtin
+        outside the push family reads the same whatever the repository.
+        """
+        for cmd in (
+            'source ./x.sh; git -C "$D" push origin main',
+            'read D < f; git -C "$D" pu',
+            'read D < f; cd "$D" && git push',
+            'read D < f; git -C "$D" $S',
+            'read D < f; cd "$D" && git pu',
+            'read D < f; cd "$D" && bash ship.sh',
+        ):
+            _ = self.guard(HELD, self.R, cmd)
+        for cmd in (
+            'read D < f; git -C "$D" status',
+            'read D < f; cd "$D" && git status',
+        ):
+            _ = self.guard(0, self.R, cmd)
 
     def test_stdin_bodies(self) -> None:
         """AC-P14-3-22: a program an interpreter reads on stdin that pushes is held.
