@@ -138,6 +138,8 @@ class RouteArgs(argparse.Namespace):
     gate_rule: str | None = None
     quote: str | None = None
     gate_unrule: str | None = None
+    grant: list[str] | None = None  # KIND SCOPE
+    grant_drop: str | None = None
     review: Literal["on", "off"] | None = None
     activate: bool = False
     end: bool = False
@@ -357,6 +359,11 @@ def exclusive(lock: pathlib.Path) -> Generator[None, None, None]:
 def marker_lock(path: pathlib.Path) -> pathlib.Path:
     """Return the lock file of the marker at path: `<marker>.lock` beside it."""
     return path.with_name(f"{path.name}.lock")
+
+
+def asks_log(marker: pathlib.Path) -> pathlib.Path:
+    """Return the route's log of the user's messages: `REGISTRY/<marker stem>.asks`."""
+    return REGISTRY / f"{marker.stem}.asks"
 
 
 def read_marker(path: pathlib.Path) -> dict[str, object] | None:
@@ -582,13 +589,27 @@ def parser(description: str | None = None) -> argparse.ArgumentParser:
     _ = ap.add_argument(
         "--quote",
         metavar="WORDS",
-        help="with --gate-rule, --review off or --sins off: the user's words, verbatim "
-        "from a prompt they typed or the answer they selected in this turn",
+        help="with --gate-rule, --grant, --review off or --sins off: the user's words, "
+        "verbatim from a prompt they typed or the answer they selected in this turn",
     )
     _ = ap.add_argument(
         "--gate-unrule",
         metavar="GR<n>",
         help="with --activate: drop the gate ruling GR<n> the user withdrew",
+    )
+    _ = ap.add_argument(
+        "--grant",
+        nargs=2,
+        metavar=("KIND", "SCOPE"),
+        help="with --activate and --quote: record what the user's own words grant the "
+        "route — KIND outward with SCOPE [<remote>:]<verb>[,<verb>…]<target> (@<ref>, "
+        "!<n>, #<n>; the remote defaults to the repository's only one), or KIND "
+        "budget with SCOPE <F>M or standing. Kept until --end",
+    )
+    _ = ap.add_argument(
+        "--grant-drop",
+        metavar="G<n>",
+        help="with --activate: drop the grant G<n>",
     )
     _ = ap.add_argument(
         "--review",

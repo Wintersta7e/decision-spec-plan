@@ -436,6 +436,7 @@ SAFETY: dict[str, str] = {
 # Each check it runs through `checked(`: a deadline passes the call, as any failure.
 DISCIPLINE: dict[str, str] = {
     "outward": "it holds only what it read as outward; a push is the pre-push hook's",
+    "_granted": "it only lifts an ask: cut short, the call is asked as before",
     "marker_write": "it catches an agent's mistake, as the outward check (Msg37)",
     "gate_state_write": "it catches a gate turned off by mistake, as marker_write",
     "agent_pre": "its hunt- branch refuses inside hunter_pre; exec- is discipline",

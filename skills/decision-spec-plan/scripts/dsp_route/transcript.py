@@ -15,7 +15,7 @@ import pathlib
 import re
 import tempfile
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 from .common import (
     REGISTRY,
@@ -643,19 +643,28 @@ REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def user_words(session: str) -> list[tuple[str, str]]:
-    """Return (text, timestamp) of each of the user's own words in the current turn.
+class Source(NamedTuple):
+    """One of the user's own words: a prompt they typed or a label they selected."""
 
-    The turn: the records after the lead's newest `end_turn`. A source is a prompt the
-    user typed (`<system-reminder>` spans removed; an agent's return is none) or a label
-    of an AskUserQuestion answer (each of a list's on its own). Why: the questions and
-    their options, the lead's own text, hook output and agent returns are words the
-    user never said, and a quote
-    found there would record a ruling they never gave. No words without a UUID-shaped
-    session id that names exactly one transcript: an id such as `*` would read every
-    session's words.
+    text: str
+    at: str  # the record's timestamp
+    kind: str  # "prompt" or "answer"
+    result: str  # an answer's tool_result text; "" for a prompt
+    answers: Mapping[str, object]  # an answer's whole answers map; {} for a prompt
+
+
+def user_sources(session: str, *, whole: bool = False) -> list[Source]:
+    """Return the user's own words in the current turn, one Source each.
+
+    The turn: the records after the lead's newest `end_turn` (whole: every turn). A
+    source is a prompt the user typed (`<system-reminder>` spans removed; an agent's
+    return is none) or a label of an AskUserQuestion answer (each of a list's on its
+    own). Why: the questions and their options, the lead's own text, hook output and
+    agent returns are words the user never said, and a quote found there would record
+    a ruling they never gave. No words without a UUID-shaped session id that names
+    exactly one transcript: an id such as `*` would read every session's words.
     """
-    words: list[tuple[str, str]] = []
+    words: list[Source] = []
     if not SESSION_ID.fullmatch(session):
         return words
     paths = list(PROJECTS.glob(f"*/{glob.escape(session)}.jsonl"))
@@ -663,7 +672,7 @@ def user_words(session: str) -> list[tuple[str, str]]:
         for r in read_records(path):
             message = as_dict(r.get("message")) or {}
             if r.get("type") == "assistant":
-                if message.get("stop_reason") == "end_turn":
+                if message.get("stop_reason") == "end_turn" and not whole:
                     words = []
                 continue
             if not human(r):
@@ -672,16 +681,29 @@ def user_words(session: str) -> list[tuple[str, str]]:
             result = as_dict(r.get("toolUseResult"))
             if result is not None:
                 answers = as_dict(result.get("answers")) or {}
+                said = result_text(r)
                 for v in answers.values():
                     labels = as_list(v) or [v]  # each label of a multi-select answer
-                    words += [(s, stamp) for s in labels if isinstance(s, str)]
+                    words += [
+                        Source(s, stamp, "answer", said, answers)
+                        for s in labels
+                        if isinstance(s, str)
+                    ]
                 continue
             attachment = as_dict(r.get("attachment")) or {}
             prompt = attachment.get("prompt") or message.get("content")
             text = REMINDER.sub("", _blocks_text(prompt))
             if not is_return(text):
-                words.append((text, stamp))
+                words.append(Source(text, stamp, "prompt", "", {}))
     return words
+
+
+def user_words(session: str) -> list[tuple[str, str]]:
+    """Return (text, timestamp) of each of the user's own words in the current turn.
+
+    user_sources' text and timestamp.
+    """
+    return [(s.text, s.at) for s in user_sources(session)]
 
 
 def turn_answer(

@@ -15,7 +15,7 @@ import pathlib
 import sys
 import time
 from collections.abc import Mapping
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from . import common
 from .common import (
@@ -40,6 +40,9 @@ from .common import (
     parse_json,
     route_args,
 )
+
+if TYPE_CHECKING:
+    from .outward import Held
 
 THROTTLE_S = 20
 # The agent types only the route dispatches (agents/dsp-*.md), bare or plugin-qualified.
@@ -174,14 +177,53 @@ def _outward_hold(event: Mapping[str, object], entry: RegistryEntry) -> int | No
 
     Only a part the check reads as outward is held. A part it cannot read runs, and a
     check that raised passes the call: refusing or asking on every unreadable local
-    command stopped ordinary work, and a push is still held by the pre-push hook.
+    command stopped ordinary work, and a push is still held by the pre-push hook. A
+    lead's part a live grant of the user's covers goes on to the later checks, with a
+    line naming the grant (_granted).
     """
     from .outward import outward
 
     held = checked(outward, event, entry)
     if held is None or held.state != "outward":
         return None
+    if not event.get("agent_id") and checked(_granted, event, entry, held):
+        return None
     return _outward(event, held.kind, held.part, held.reason)
+
+
+def _granted(event: Mapping[str, object], entry: RegistryEntry, held: "Held") -> bool:
+    """Return whether a live grant covers the held part, telling and logging its use.
+
+    With no live grant no action is read: reading one runs git. Each covering grant is
+    checked again against its session's transcript (activate.grant_stands), once a run
+    and never kept: the marker is a plain file, and a grant written into it by hand
+    never passed `--grant`. No permission decision is printed, so the user's own ask
+    rules still apply to the call.
+    """
+    from . import grants
+    from .activate import grant_stands
+    from .outward import bash_call, held_action
+
+    path = pathlib.Path(str(entry.get("marker") or ""))
+    marker = common.read_marker(path) or {}
+    if not grants.live(marker):
+        return False
+    cwd = bash_call(event)[1]
+    action = held_action(held, cwd)
+    ids = grants.covered([action], marker)
+    if action is None or ids is None:
+        return False
+    covering = [g for g in grants.live(marker) if g.get("id") in ids]
+    if not all(grant_stands(g, marker, path, cwd or ".") for g in covering):
+        return False
+    quotes = [str(g.get("quote")) for g in covering]
+    emit(
+        "PreToolUse",
+        f"route_state.py (hook): `{held.part}` is granted by {', '.join(ids)} "
+        f'("{"; ".join(quotes)}") — no ask; the user\'s own ask rules still apply',
+    )
+    grants.record_use(path, str(marker.get("run") or ""), ids, action)
+    return True
 
 
 def _review(event: Mapping[str, object], entry: RegistryEntry) -> int | None:
@@ -248,6 +290,25 @@ def _forged_log(event: Mapping[str, object]) -> int | None:
     )
 
 
+def _lead_marker_edit(event: Mapping[str, object]) -> str | None:
+    """Return why the lead's edit tool may not write the route's marker, else None.
+
+    route_state.py writes the marker, and a grant in it lifts an ask: a hand edit is
+    refused. The lead's Bash call is not checked here (an agent's is).
+    """
+    if event.get("tool_name") not in EDITS:
+        return None
+    from .holds import marker_write
+
+    if hit := checked(marker_write, event):
+        return (
+            f"{hit}: the lead never edits the route's marker by hand — "
+            "route_state.py writes it, and a grant is recorded with --grant, which "
+            "checks the user's own words."
+        )
+    return None
+
+
 def _pre_tool_use(
     event: Mapping[str, object], session: str, entry: RegistryEntry
 ) -> int:
@@ -263,7 +324,9 @@ def _pre_tool_use(
     if event.get("tool_name") in (*EDITS, "Bash"):
         from .lead_edits import edit_hold
 
-        if held := checked(edit_hold, event, session, entry):
+        if held := _lead_marker_edit(event) or checked(
+            edit_hold, event, session, entry
+        ):
             return deny(held)
     return _lead_dispatch(event, session, entry)
 
@@ -428,10 +491,14 @@ def _inject_state(
         a = route_args(marker)
     except (OSError, ValueError, KeyError):
         return 0
-    from .inject import budget_line, skill_changes
+    from .inject import budget_line, grants_lines, skill_changes
     from .report import report, rulings_line
 
-    extra = [*budget_line(a.planning_dir, marker, a.phase), *rulings_line(marker)]
+    extra = [
+        *budget_line(a.planning_dir, marker, a.phase),
+        *rulings_line(marker),
+        *grants_lines(event, path, marker),
+    ]
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         _ = report(a, fresh=False, extra=extra)

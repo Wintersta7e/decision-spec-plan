@@ -24,7 +24,8 @@ Usage:
         [--sections 38-48 | 38-] [--spec-dir DIR] [--all]
         [--activate [--rung S|M|L] [--ci-harness LABEL] [--sins on|off]
             [--review on|off]
-            [--gate-rule KIND[:ARG] --quote WORDS | --gate-unrule GR<n>]]
+            [--gate-rule KIND[:ARG] --quote WORDS | --gate-unrule GR<n>
+             | --grant outward|budget SCOPE --quote WORDS | --grant-drop G<n>]]
     route_state.py <planning-dir> --phase P [--repo DIR] --install-pre-push
     route_state.py <planning-dir> --phase P --repo DIR --next [--group-size N]
     route_state.py <planning-dir> --phase P --repo DIR --end
@@ -118,7 +119,11 @@ activated with `--rung S` it refuses the lead's dispatch of an agent whose name 
 description says harvest: at S the lead harvests itself (F87). While a route is active
 it asks the user before the lead's outward actions, lets a command it cannot read run
 for the lead and agents alike, and refuses outward actions inside a route agent
-(`references/gates.md`, F81). It refuses a hand-written gate log (`lanes/*gate*.log`)
+(`references/gates.md`, F81). A lead's outward action that a live grant from the
+user's own words covers exactly (`--grant`) is not asked: a line names the grant, each
+use is logged, and the user's own ask rules still apply. The report lists the grants in
+force with their uses. It refuses a hand-written gate
+log (`lanes/*gate*.log`)
 to the lead and its agents alike: Write or Edit on one, `sed -i` on one,
 `echo`/`printf`/heredoc text or a literal `exit=<n>` redirected into one (F97). A check
 that fails lets the call through, except a safety check whose git passes the deadline:
@@ -162,7 +167,13 @@ import sys
 from pathlib import Path
 
 # loaded on every path, the hook's too
-from dsp_route.common import RouteArgs, default_branch, parser
+from dsp_route.common import (
+    RouteArgs,
+    default_branch,
+    marker_path,
+    parser,
+    read_marker,
+)
 
 # A --gate-rule value: a check is a gate.py harness label.
 RULING = re.compile(r"(?:skip|final):[A-Za-z0-9._-]+|ungated(?::.+)?")
@@ -193,6 +204,8 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         "--gate-rule": a.gate_rule,
         "--quote": a.quote,
         "--gate-unrule": a.gate_unrule,
+        "--grant": a.grant,
+        "--grant-drop": a.grant_drop,
         "--review": a.review,
     }
     if not a.next and (given := [f for f, v in flags.items() if v]) and not a.activate:
@@ -204,8 +217,8 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         ap.error("--gate-rule takes no --gate-unrule")
     if a.gate_rule and not a.quote:
         ap.error("--gate-rule needs --quote with the user's words")
-    if a.quote and not (a.gate_rule or a.review == "off" or a.sins == "off"):
-        ap.error("--quote goes with --gate-rule, --review off or --sins off")
+    if a.quote and not (a.gate_rule or a.grant or a.review == "off" or a.sins == "off"):
+        ap.error("--quote goes with --gate-rule, --grant, --review off or --sins off")
     if a.gate_rule and not RULING.fullmatch(a.gate_rule):
         ap.error(
             f"--gate-rule {a.gate_rule}: give skip:<check>, final:<check>, ungated or "
@@ -213,6 +226,23 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         )
     if a.gate_unrule and not re.fullmatch(r"GR\d+", a.gate_unrule):
         ap.error(f"--gate-unrule {a.gate_unrule}: give a ruling's id, GR<n>")
+    grant_errors(ap, a)
+
+
+def grant_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
+    """Exit 2 through ap on --grant or --grant-drop given with what they exclude."""
+    if a.grant:
+        if a.gate_rule or a.gate_unrule or a.grant_drop:
+            ap.error("--grant takes no --gate-rule, --gate-unrule or --grant-drop")
+        if not a.quote:
+            ap.error("--grant needs --quote with the user's words")
+        if a.grant[0] not in ("outward", "budget"):
+            ap.error(f"--grant {a.grant[0]}: the kind is outward or budget")
+    if a.grant_drop:
+        if not re.fullmatch(r"G\d+", a.grant_drop):
+            ap.error(f"--grant-drop {a.grant_drop}: give a grant's id, G<n>")
+        if a.quote:
+            ap.error("--grant-drop takes no --quote: dropping a grant only narrows")
 
 
 def own_arguments(argv: list[str]) -> int:
@@ -228,6 +258,22 @@ def own_arguments(argv: list[str]) -> int:
     from dsp_route.fingerprint import fingerprint_cli
 
     return fingerprint_cli(argv)
+
+
+def grants_extra(a: RouteArgs) -> list[str]:
+    """Return the plain report's grants in force, when the route's marker holds any.
+
+    No spend: the plain report has no session to read the leads' transcripts from.
+    """
+    from dsp_route import grants
+
+    base = Path(a.planning_dir)
+    path = marker_path(a.repo or base, str(base.resolve())) if base.is_dir() else None
+    marker = read_marker(path) if path else None
+    if path is None or not marker or "grants" not in marker:
+        return []
+    run = str(marker.get("run") or "")
+    return grants.grants_line(marker, None, grants.uses(path, run))
 
 
 def main() -> int:
@@ -253,7 +299,7 @@ def main() -> int:
         return next_groups(a)
     if a.install_pre_push or a.end:
         return install_pre_push(a) if a.install_pre_push else end(a)
-    code = report(a)
+    code = report(a, extra=grants_extra(a))
     if code == 0 and a.activate:
         code = activate(a, a.main or (default_branch(a.repo) if a.repo else "main"))
     return code

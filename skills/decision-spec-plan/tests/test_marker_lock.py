@@ -6,16 +6,22 @@ it back; unlocked, each overwrote what the other had just written.
 """
 
 import ast
+import json
 import subprocess
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import support
 from support import RS, SCRIPTS, jline
+from test_gate_rulings import ended, typed
 
 TIMES = 40  # activations and answers in the race, each
+SID = (
+    "3e4f5a6b-7c8d-4e9f-8a0b-1c2d3e4f5a6b"  # a UUID: only such a session's words count
+)
 
 # Run in the sandbox: argv[2] names the mode.
 #   activate <n> <plan> <repo>         activate() of phase 1 n times
+#   grant <n> <plan> <repo>            activate() with --grant push@feat-<i>, i < n
 #   took <n> <marker> <event> <pause>  inject.took(event) n times, pause s apart
 #   refuse 0 <marker>                  update_marker with a change that refuses (2)
 PROBE = """import contextlib, io, json, pathlib, sys, time
@@ -30,6 +36,19 @@ if mode == "activate":
     for _ in range(n):
         with contextlib.redirect_stdout(io.StringIO()):
             activate.activate(a, "main")
+elif mode == "grant":
+    for i in range(n):
+        a = common.parser().parse_args(
+            [sys.argv[4], "--phase", "1", "--repo", sys.argv[5], "--activate",
+             "--grant", "outward", f"push@feat-{i}",
+             "--quote", f"you can push feat-{i}"],
+            namespace=common.RouteArgs(),
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = activate.activate(a, "main")
+        if code == 2:
+            sys.exit(out.getvalue())
 elif mode == "took":
     entry = {"marker": sys.argv[4]}
     event = json.loads(sys.argv[5])
@@ -123,6 +142,45 @@ class MarkerRace(support.Route):
         self.ok(
             f"{TIMES} activations beside {TIMES} answers: {asks} answers tallied",
             (a.returncode, b.returncode, asks) == (0, 0, TIMES),
+            (a.returncode, a_err, b.returncode, b_err),
+        )
+
+    def test_no_lost_grant(self) -> None:
+        """AC-P14-2-1: 40 recorded grants beside 40 tallied answers keep every one."""
+        _ = self.git("-C", self.R, "remote", "add", "origin", "https://example.net/o/r")
+        prompts = [typed(-50, f"you can push feat-{i}") for i in range(TIMES)]
+        lead = self.HOME / ".claude/projects/p" / f"{SID}.jsonl"
+        _ = self.write(lead, "\n".join([ended(-100), *prompts]) + "\n")
+        before = len(self.marker().get("asks", []))
+        mk = self.MK(self.R)
+        data = cast("dict[str, object]", json.loads(mk.read_text()))
+        data["run_at"] = 0  # the prompts below fall in the run
+        _ = mk.write_text(json.dumps(data))
+        env = {**self.env, "CLAUDE_CODE_SESSION_ID": SID}
+        run = [support.PY, "-c", PROBE, SCRIPTS]
+        a = subprocess.Popen(
+            [*run, "grant", str(TIMES), self.P, self.R],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        b = subprocess.Popen(
+            [*run, "took", str(TIMES), mk, jline(answered()), "0.005"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _, a_err = a.communicate(timeout=300)
+        _, b_err = b.communicate(timeout=300)
+        m = cast("dict[str, list[dict[str, object]]]", json.loads(mk.read_text()))
+        asks = len(m.get("asks", [])) - before
+        refs = {g.get("ref") for g in m.get("grants", [])}
+        self.ok(
+            f"{TIMES} grants beside {TIMES} answers: {len(refs)} kept, {asks} tallied",
+            (a.returncode, b.returncode, asks) == (0, 0, TIMES)
+            and refs == {f"feat-{i}" for i in range(TIMES)},
             (a.returncode, a_err, b.returncode, b_err),
         )
 
