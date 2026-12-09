@@ -36,6 +36,7 @@ from .common import (
     failed_closed,
     is_return,
     load_json,
+    one_output,
     parse_json,
     route_args,
 )
@@ -630,6 +631,12 @@ def hook() -> int:
     Returns:
         The hook's exit code: 2 sends an agent back to its running job, else 0.
     """
+    with one_output():  # the host reads one document a run
+        return _hook()
+
+
+def _hook() -> int:
+    """Run the hooks on the event on stdin; hook()'s exit code."""
     t0 = time.time()  # the event's time in the monitor's log
     try:
         event = as_dict(parse_json(sys.stdin.read()))
