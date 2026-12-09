@@ -27,7 +27,6 @@ from .common import (
     RegistryEntry,
     RouteArgs,
     StrPath,
-    ago,
     as_dict,
     as_list,
     checked,
@@ -49,7 +48,6 @@ from .transcript import (
     epoch,
     names_figure,
     now,
-    session_transcripts,
     shape_line,
     user_sources,
 )
@@ -58,8 +56,6 @@ RUNNER = re.compile(r"\b(?:windows|macos)-(?:latest|\d[\w.-]*)\b")
 # How many routes a session left its entry keeps: the way back to a route that
 # recorded no event.
 PREVIOUS_MAX = 8
-# How recently an other route's lead was active for --activate to name the route.
-RECENT_S = 48 * 3600
 
 
 def foreign_runners(repo: StrPath) -> list[str]:
@@ -931,34 +927,38 @@ def _register(
     print(f"hooks registered for session {session}")
 
 
-def _print_other_routes(session: str, path: pathlib.Path) -> None:
-    """Print each other route on this account, with when its lead was last active.
+def _allow_rules(home: pathlib.Path, repo: pathlib.Path) -> list[str]:
+    """Return the allow rules for the skill's own scripts that no settings file holds.
 
-    One whose lead was last active over RECENT_S ago is only counted: every marker a
-    route left listed by name buried the live ones (R6).
+    One `Bash(python3 <script> *)` per script with a `__main__` entry, derived so a new
+    script needs no list kept by hand; the user's, the project's and the local settings
+    are only read.
     """
-    # Activity = the newest write to any registered lead's transcript for that route; a
-    # route restarted in a new session has two registry entries.
-    latest: dict[str, float] = {}
-    for sid, e in routes(session):
-        if e["marker"] == str(path):
-            continue
-        seen = [p.stat().st_mtime for p in session_transcripts(sid)]
-        seen = seen or [pathlib.Path(e["marker"]).stat().st_mtime]
-        latest[e["planning_dir"]] = max(*seen, latest.get(e["planning_dir"], 0))
-    now = time.time()
-    older = [now - t for t in latest.values() if now - t > RECENT_S]
-    for planning_dir, t in latest.items():
-        if now - t <= RECENT_S:
-            print(
-                f"other route on this account: {planning_dir} (lead last active "
-                f"{ago(now - t)} ago) — it shares the weekly and second-model quota"
-            )
-    if older:
+    held: set[object] = set()
+    for f in (
+        home / ".claude/settings.json",
+        repo / ".claude/settings.json",
+        repo / ".claude/settings.local.json",
+    ):
+        allow = as_list((as_dict(load_json(f).get("permissions")) or {}).get("allow"))
+        held.update(allow or [])
+    return [
+        rule
+        for script in sorted(SCRIPT.parent.glob("*.py"))
+        if (rule := f"Bash(python3 {script} *)") not in held
+        and 'if __name__ == "__main__":' in script.read_text(encoding="utf-8")
+    ]
+
+
+def _print_allow_rules(repo: pathlib.Path) -> None:
+    """Print the skill's allow rules the user's settings lack, under one line."""
+    if rules := _allow_rules(pathlib.Path.home(), repo):
         print(
-            f"{len(older)} older route markers (oldest {ago(max(older))}) — end each "
-            "from its own session with --end"
+            "these allow rules let the skill's own scripts run unprompted — add them "
+            "to your settings:"
         )
+        for rule in rules:
+            print(rule)
 
 
 def end(a: RouteArgs) -> int:
@@ -1085,5 +1085,5 @@ def activate(a: RouteArgs, main: str) -> int:
         print(line)
     if line := checked(answer_form_line, session):
         print(line)
-    _print_other_routes(session, path)
+    _print_allow_rules(repo)
     return 1 if foreign else 0

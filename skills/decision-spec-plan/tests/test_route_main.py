@@ -23,15 +23,9 @@ class MainBranch(support.Route):
 
     def test_main_default_and_fallback(self) -> None:
         """--main defaults to master, and a wrong --main falls back with a flag."""
-        t, home, repo, plan = self.T, self.HOME, self.R, self.P
-        reg = home / ".claude/dsp-routes"
-        mrepo = self.init_repo(t / "mrepo", branch="master")
+        reg = self.HOME / ".claude/dsp-routes"
+        mrepo = self.init_repo(self.T / "mrepo", branch="master")
         (mrepo / ".plan").mkdir()
-        # The route of s1 restarted as s9: listed once, active as of s9's transcript
-        # (5 min ago).
-        _ = shutil.copy(reg / "s1.json", reg / "s9.json")
-        self.touch(home / ".claude/projects/p/s9.jsonl", -300)
-        self.touch(self.MK(repo), -3 * 86400)
         # The stop hook's sent-waits sidecar lives in the registry too, and is no route.
         _ = self.write(reg / "s9.waits.json", '{"a1:b1": 1}\n')
         r = self.py(
@@ -51,16 +45,6 @@ class MainBranch(support.Route):
             "--main defaults to master",
             support.grep_file(self.MK(mrepo), '"--main", "master"'),
             self.MK(mrepo).read_text(),
-        )
-        self.ok(
-            "activate lists the other route once, active as of its lead's transcript",
-            support.grep(
-                r.out,
-                f"other route on this account: {plan} (lead last active 5m ago)",
-                count=True,
-            )
-            == 1,
-            r.out,
         )
         out = self.py(
             RS, mrepo / ".plan", "--phase", "1", "--repo", mrepo, "--main", "main"

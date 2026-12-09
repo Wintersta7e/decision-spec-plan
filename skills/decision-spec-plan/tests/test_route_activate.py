@@ -670,24 +670,26 @@ class RunIdentity(support.Route):
         )
 
 
+def other_route(case: support.Route, session: str, age_s: float) -> Path:
+    """Register session on a route of its own whose lead was active age_s ago."""
+    plan = case.T / f"plan-{session}"
+    marker = case.write(case.T / f"marker-{session}.json", "{}\n")
+    case.touch(marker, -age_s)
+    case.touch(case.HOME / f".claude/projects/p/{session}.jsonl", -age_s)
+    entry: dict[str, object] = {
+        "marker": str(marker),
+        "planning_dir": str(plan),
+        "ledger": {},
+    }
+    reg = case.HOME / ".claude/dsp-routes"
+    _ = case.write(reg / f"{session}.json", json.dumps(entry) + "\n")
+    return plan
+
+
 class OldRoutes(support.Route):
-    """--activate names a recent other route and counts old ones; --end retires one."""
+    """--end retires a route beside the other routes on the account."""
 
     activate: ClassVar[bool] = False
-
-    def other(self, session: str, age_s: float) -> Path:
-        """Register session on a route of its own whose lead was active age_s ago."""
-        plan = self.T / f"plan-{session}"
-        marker = self.write(self.T / f"marker-{session}.json", "{}\n")
-        self.touch(marker, -age_s)
-        self.touch(self.HOME / f".claude/projects/p/{session}.jsonl", -age_s)
-        entry: dict[str, object] = {
-            "marker": str(marker),
-            "planning_dir": str(plan),
-            "ledger": {},
-        }
-        _ = self.write(self.reg / f"{session}.json", json.dumps(entry) + "\n")
-        return plan
 
     @property
     def reg(self) -> Path:
@@ -695,24 +697,11 @@ class OldRoutes(support.Route):
         return self.HOME / ".claude/dsp-routes"
 
     def test_old_routes_and_end(self) -> None:
-        """A 1 h-old route by name, a 5-day-old one counted; --end removes the route."""
-        recent, old = self.other("s7", 3600), self.other("s8", 5 * 86400)
+        """--end removes the route's marker and its entries, no other route's."""
+        for session, age_s in (("s7", 3600), ("s8", 5 * 86400)):
+            _ = other_route(self, session, age_s)
         r = self.activate_route()
-        self.ok(
-            "the 1 h-old route is named",
-            support.grep(r.out, f"other route on this account: {recent} .*1h ago"),
-            r.out,
-        )
-        self.ok("the 5-day-old route is not named", str(old) not in r.out, r.out)
-        self.ok(
-            "the 5-day-old route is counted",
-            support.grep(
-                r.out,
-                "1 older route markers (oldest 5d) — end each from its own session "
-                "with --end",
-            ),
-            r.out,
-        )
+        self.ok("activate exits 0", r.code == 0, r.out)
         # the route restarted in a second session: both entries name its marker
         _ = self.write(self.reg / "s2.json", (self.reg / "s1.json").read_text())
         r = self.py(RS, self.P, "--phase", "1", "--repo", self.R, "--end")
@@ -730,6 +719,90 @@ class OldRoutes(support.Route):
             and support.grep(r.out, f"removed .*{self.MK(self.R).name}"),
             r.out,
         )
+
+
+ALLOW_HEAD = (
+    "these allow rules let the skill's own scripts run unprompted — add them to your "
+    "settings:"
+)
+
+
+def entry_points() -> list[str]:
+    """The allow rule of each script holding a `__main__` entry, in name order."""
+    return [
+        f"Bash(python3 {f} *)"
+        for f in sorted(SCRIPTS.glob("*.py"))
+        if 'if __name__ == "__main__":' in f.read_text(encoding="utf-8")
+    ]
+
+
+class ActivateOutput(support.Route):
+    """--activate names no other route and prints the skill's missing allow rules.
+
+    [p14] supersedes the route_state.py docstring's "An other route on this account
+    is named …" sentence: the sentence and the asserts of that print are gone.
+    """
+
+    activate: ClassVar[bool] = False
+
+    @staticmethod
+    def rules(out: str) -> list[str]:
+        """The rules --activate printed under its allow-rule line."""
+        lines = out.splitlines()
+        if ALLOW_HEAD not in lines:
+            return []
+        rest = lines[lines.index(ALLOW_HEAD) + 1 :]
+        return [x for x in rest if x.startswith("Bash(")]
+
+    def test_no_other_routes(self) -> None:
+        """A recent and an old other route: neither named nor counted (AC-P14-2-31)."""
+        for session, age_s in (("s7", 300), ("s8", 5 * 86400)):
+            _ = other_route(self, session, age_s)
+        r = self.activate_route()
+        self.ok("activate exits 0", r.code == 0, r.out)
+        for word in ("other route", "older route"):
+            self.ok(f"no {word} line", word not in r.out, r.out)
+        r = self.py(RS, "--help", merge=True)
+        text = " ".join(r.out.split())  # argparse wraps the help
+        self.ok("--help names no other route", "other route" not in text, r.out)
+
+    def test_allow_rules(self) -> None:
+        """Each missing rule printed; none once the settings hold them (AC-P14-2-32).
+
+        The count of derived entry points is in the first check's name.
+        """
+        want = entry_points()
+        own = f"Bash(python3 {SCRIPTS / 'route_state.py'} *)"
+        self.ok(f"{len(want)} entry points", len(want) > 0 and own in want, want)
+        r = self.activate_route()
+        self.ok("every rule printed under its line", self.rules(r.out) == want, r.out)
+        files = (
+            self.HOME / ".claude/settings.json",
+            self.R / ".claude/settings.json",
+            self.R / ".claude/settings.local.json",
+        )
+        texts: list[str] = []
+        for i, path in enumerate(files):
+            self.addCleanup(self.rm, path)
+            rules = [*want[i::3], "Bash(ls *)"]
+            texts.append(json.dumps({"permissions": {"allow": rules}}) + "\n")
+            _ = self.write(path, texts[-1])
+        r = self.activate_route()
+        self.ok(
+            "none printed when the settings hold them all",
+            ALLOW_HEAD not in r.out and "Bash(python3" not in r.out,
+            r.out,
+        )
+        self.ok(
+            "the settings are only read",
+            [p.read_text() for p in files] == texts,
+            [p.read_text() for p in files],
+        )
+        missing = want[2::3][0] if want[2::3] else want[0]
+        held = [x for x in want if x != missing]
+        _ = self.write(files[2], json.dumps({"permissions": {"allow": held}}) + "\n")
+        r = self.activate_route()
+        self.ok("only the missing rule", self.rules(r.out) == [missing], r.out)
 
 
 ANSWER_FORM = (
