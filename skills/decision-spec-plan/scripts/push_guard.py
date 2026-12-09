@@ -149,6 +149,7 @@ from shell_cmd import (
     OUTPUTS,
     REDIRECTS,
     SHELLS,
+    SYNTAX,
     TEMP,
     Assign,
     Cmd,
@@ -156,6 +157,7 @@ from shell_cmd import (
     GitOptions,
     Opaque,
     Redirect,
+    Token,
     Word,
     events,
     git_args,
@@ -1445,6 +1447,18 @@ def git_runner(sub: str, args: Sequence[str]) -> str | None:
     return None
 
 
+def git_reads(sub: str | None, texts: Sequence[str], form: str | None) -> bool:
+    """Return whether git sub, its alias read (unalias), runs nothing _git records.
+
+    No held form, a static subcommand that is no push (PACK_PUSHES), runs no command
+    (git_runner) and has no line or unread option git_options finds.
+    """
+    if form or sub is None or sub == "push" or sub in PACK_PUSHES:
+        return False
+    lines, unread = git_options(sub, texts)
+    return git_runner(sub, texts) is None and not lines and not unread
+
+
 def interpreter_named(name: str) -> bool:
     """Return whether name is a program whose body the spawn reader reads.
 
@@ -1854,21 +1868,80 @@ class Push:
     dash_c: bool = False
 
 
-def _fresh_state(command: str, decoded: Sequence[str]) -> State:
-    r"""Return the state a walk of the whole command starts from.
+def _tokens(command: str) -> list[tuple[Word, int, bool]]:
+    """Return each word words() reads in command, as it reads them.
 
-    `push` as a word once its quotes and escapes are read (`p\ush`, a `bash -c` string's
-    words), or a line that runs git with push after it (a heredoc fed to a shell): a
-    word holding push (`events=push`, `push:none`, `a.push(`) held five agents' local
-    work on 2026-10-31. A script's whole text does not count, only each computed
-    command's own words (names_push): this test suite's held every computed name in it.
+    With the index in the list of the top-level word it is read from, and whether a
+    `$( )`, backticks, `<( )` or `>( )` holds it.
+    """
+    out: list[tuple[Word, int, bool]] = []
+
+    def collect(
+        tokens: list[Token], text: str, top: int | None, *, nested: bool
+    ) -> None:
+        for t in tokens:
+            if isinstance(t, str):
+                continue
+            at = len(out) if top is None else top
+            out.append((t, at, nested))
+            for sub in t.subs:
+                collect(sub, text, at, nested=True)
+            if t.static and t.text != text and SYNTAX.search(t.text):
+                collect(scan(t.text)[0], t.text, at, nested=nested)
+
+    collect(scan(command)[0], command, None, nested=False)
+    return out
+
+
+def _writes(c: Cmd) -> bool:
+    """Return whether c writes a file: a redirect, tee's, dd's, `sed -i`, `perl -i`."""
+    return (
+        any(op in OUTPUTS and w.text != "/dev/null" for op, w in c.redirects)
+        or c.name in ("tee", "dd", "sponge")
+        or (
+            c.name in ("sed", "perl")
+            and any(re.match(r"-[a-zA-Z]*i|--in-place", t) for t in c.argv[1:])
+        )
+    )
+
+
+def _blanked(command: str, spans: Iterable[tuple[int, int]]) -> str:
+    """Return command with each span's text but its newlines turned to blanks."""
+    chars = list(command)
+    for a, b in spans:
+        for i in range(a, b):
+            if chars[i] != "\n":
+                chars[i] = " "
+    return "".join(chars)
+
+
+def _comments(
+    command: str, covered: Sequence[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Return the span of each comment in command: a `#` outside every covered span."""
+    out: list[tuple[int, int]] = []
+    for m in re.finditer("#", command):
+        p = m.start()
+        if any(a <= p < b for a, b in [*covered, *out]):
+            continue
+        end = command.find("\n", p)
+        out.append((p, len(command) if end < 0 else end))
+    return out
+
+
+def _fresh_state() -> State:
+    """Return the state a walk of the whole command starts from.
+
+    Whether it pushes is set by the walk (_Walk._pushing): a push word counts only in
+    a part not proved data, never in a word holding push (`events=push`, `push:none`,
+    `a.push(`), which held five agents' local work on 2026-10-31.
     """
     return State(
         # OLDPWD is the hook's, not the shell's: `cd -` before any `cd` is computed
         env={k: v for k, v in os.environ.items() if k != "OLDPWD"},
         exported=set(os.environ),
         seen=Seen(),
-        pushing="push" in decoded or bool(GIT_PUSH_LINE.search(command)),
+        pushing=False,
     )
 
 
@@ -1880,13 +1953,12 @@ class _Walk:
     ) -> None:
         """Read the command, and what its words say about the files it writes."""
         decoded = [w.text for w in words(command)]
-        self.state: State = state or _fresh_state(command, decoded)
+        self.state: State = state or _fresh_state()
         text = " ".join([command, *decoded])
         # a script's text runs after what ran it, which may have redefined `cat` or the
         # shell (an exported function): only the command itself feeds a shell a file
         self.found: list[Event] = events(command, pipes=depth == 0)
         self.seen: Seen = self.state.seen
-        self.pushing: bool = self.state.pushing
         self.depth: int = depth
         self.command: str = command  # the text a fed program's heredoc is found in
         self.pushes: list[Push] = []
@@ -1919,6 +1991,11 @@ class _Walk:
         # each shell's directory, its variables, and (dir,) where a `cd` that failed
         # left it
         self.stack: list[Frame] = [(cwd, self.state.env, None)]
+        # a child walk (a script, a runner's words, a spawned line) keeps its parent's
+        self.pushing: bool = self.state.pushing or self._pushing(
+            command, self.found, cwd
+        )
+        self.state.pushing = self.pushing
 
     def walk(self) -> list[Push]:
         """Return each push the command runs; the state records where it ends."""
@@ -1937,6 +2014,221 @@ class _Walk:
         for p in self.pushes:
             p.lone, p.writes = self.lone, self.writes
         return self.pushes
+
+    def _pushing(self, command: str, found: Sequence[Event], cwd: str | None) -> bool:
+        """Return whether a push word sits in text of command that is not proved data.
+
+        Today's test (a `push` word, a line running git with push after it) over the
+        text left once the words and heredocs of proved-data parts (_proved) and the
+        comments are blanked, and over each line a body spawns, which is never data. A
+        runner's word its child walk runs as a command line (_runner) counts as itself:
+        that walk reads it as shell code.
+        """
+        toks = _tokens(command)
+        blank, bodies, spawned, run = self._proved(command, found, cwd, toks)
+        tops = [(w.start, w.end) for i, (w, top, _) in enumerate(toks) if top == i]
+        located: list[tuple[int, int]] | None = []
+        for i, (w, top, _) in enumerate(toks):
+            if top == i and w.heredoc is not None and located is not None:
+                at = command.find(w.heredoc, w.end)
+                located = [*located, (at, at + len(w.heredoc))] if at >= 0 else None
+        notes = [] if located is None else _comments(command, [*tops, *located])
+        spans = [(toks[t][0].start, toks[t][0].end) for t in blank]
+        text = "\n".join([_blanked(command, [*spans, *bodies, *notes]), *spawned])
+        decoded = [
+            w.text
+            for w, top, _ in toks
+            if top not in blank and not (top in run and w.source != command)
+        ]
+        decoded += [w.text for line in spawned for w in words(line)]
+        return "push" in decoded or bool(GIT_PUSH_LINE.search(text))
+
+    def _dispatch(self, cmd: Cmd, here: str | None) -> str:
+        """Return what a command with a name runs: the branch _simple takes for it.
+
+        `pushd`, `cd`, `runner` (runner_name), `bodies` (an interpreter), `through`
+        (OPAQUE), `git`, `script` (a file run_script reads), else `none`.
+        """
+        tests = (
+            ("pushd", lambda: cmd.name in ("pushd", "popd")),
+            ("cd", lambda: cmd.name == "cd"),
+            ("runner", lambda: runner_name(cmd.argv) is not None),
+            ("bodies", lambda: interpreter_named(cmd.name)),
+            ("through", lambda: cmd.name in OPAQUE),
+            ("git", lambda: git_args(cmd) is not None),
+            (
+                "script",
+                lambda: (
+                    self.depth < SCRIPT_DEPTH
+                    and run_script(cmd.words[0], here) is not None
+                ),
+            ),
+        )
+        return next((run for run, test in tests if test()), "none")
+
+    def _git_reads(
+        self,
+        parsed: tuple[GitOptions, str | None, list[Word]],
+        here: str | None,
+        env: Env,
+        *,
+        config_env: bool,
+    ) -> bool:
+        """Return whether a git command runs nothing _git records (git_reads)."""
+        opts, sub, args = parsed
+        repo = here
+        for opt, value in opts:
+            if opt == "-C":
+                repo = cd(repo, value.expand(env), self.made) if value else MISSING_DIR
+        sub, texts, form = unalias(
+            repo, sub, [w.text for w in args], opts, config_env=config_env
+        )
+        return git_reads(sub, texts, form)
+
+    def _part(
+        self, c: Cmd, run: str, here: str | None, env: Env, *, config_env: bool
+    ) -> tuple[bool, bool, list[str]]:
+        """Return whether part c, which runs run (_dispatch), is data, can be read.
+
+        And the lines its bodies spawn. Data: a command that runs nothing, a git that
+        runs nothing _git records, an interpreter with a body the reader finds and
+        every body `data` or `read` with no command it builds (its text but the lines
+        it spawns). Read: data, a `cd` or a git command.
+        """
+        from dsp_route import commands  # noqa: PLC0415 — only an interpreter pays it
+
+        data, lines = False, list[str]()
+        if run == "none":
+            data = "/" not in c.name
+        elif run == "git" and (parsed := git_args(c)):
+            data = self._git_reads(parsed, here, env, config_env=config_env)
+        elif run == "bodies":
+            # a body the reader does not find (`ruby3.2 -e`) is no data
+            readings = commands.spawn_readings(c, self.command)
+            data = bool(readings) and all(
+                r.spawned.state == "data"
+                or (r.spawned.state == "read" and not r.spawned.k7)
+                for r in readings
+            )
+            lines = [line for r in readings for line in r.spawned.lines]
+        # a runner or a script may run a file the line writes first, unread
+        return data, data or run in ("cd", "git"), lines
+
+    def _parts(
+        self, found: Sequence[Event], cwd: str | None
+    ) -> list[tuple[Cmd, str, bool, bool, list[str]]] | None:
+        """Return each part of found with what it runs and whether it is data.
+
+        As (part, its _dispatch, whether it is data itself, whether the walk can read
+        it, the lines its bodies spawn: _part), replaying only `cd` and plain
+        assignments; None when found holds a part the walk cannot place (one the
+        reader cannot follow). After a `cd` it cannot resolve, a `pushd`, or a command
+        name it computes, no later part is data.
+        """
+        stack: list[tuple[str | None, Env]] = [(cwd, dict(self.state.env))]
+        config_env = self.seen.config_env or self.seen.git_env
+        lost = False
+        out: list[tuple[Cmd, str, bool, bool, list[str]]] = []
+        for kind, c in found:
+            if kind == "open":
+                stack.append((stack[-1][0], dict(stack[-1][1])))
+                continue
+            if c is None:
+                if len(stack) > 1:
+                    _ = stack.pop()
+                continue
+            if isinstance(c, Opaque):
+                return None
+            here, env = stack[-1]
+            if not c.words:
+                for name, value in c.assigns:
+                    env[name] = value.expand(env)
+                config_env |= any(
+                    n.startswith("GIT_") or _config_name(n) for n, _ in c.assigns
+                )
+                out.append((c, "assign", False, True, []))
+                continue
+            lost = lost or c.loose or not c.words[0].static
+            run = "lost" if lost else self._dispatch(c, here)
+            if run == "cd":
+                to = next((w for w in c.words[1:] if w.text not in ("-L", "-P")), None)
+                new = None if to is None or to.text in ("-", "--") else to.expand(env)
+                new = new and cd(here, new, self.made)
+                lost = new in (None, MISSING_DIR)
+                stack[-1] = (new, env)
+            lost = lost or run == "pushd"
+            out.append((c, run, *self._part(c, run, here, env, config_env=config_env)))
+        return out
+
+    def _proved(
+        self,
+        command: str,
+        found: Sequence[Event],
+        cwd: str | None,
+        toks: Sequence[tuple[Word, int, bool]],
+    ) -> tuple[set[int], list[tuple[int, int]], list[str], set[int]]:
+        """Return the top-level words (_tokens) and heredoc bodies of command to blank.
+
+        A part is proved data when it runs nothing (_parts), no `$( )` or the like holds
+        it, its output reaches no part in its pipeline that is not data, and it writes
+        no file while any part of the line is one the walk cannot read. A runner's
+        words are never data: they are judged in its child walk and here. A word is
+        blanked when every part holding it is so; a heredoc fed to a data part that
+        does not expand, too. Then the lines the parts' bodies spawn, and the top-level
+        words a runner's child walk runs as a command line (_runner).
+        """
+        parts = self._parts(found, cwd)
+        where: dict[tuple[str | None, int, int], list[tuple[int, bool]]] = {}
+        for w, top, nested in toks:
+            where.setdefault((w.source, w.start, w.end), []).append((top, nested))
+        if parts is None:
+            return set(), [], [], set()
+        spawned = [line for *_, lines in parts for line in lines]
+        run = {
+            i
+            for c, kind, *_ in parts
+            if kind == "runner"
+            for i, (w, top, _) in enumerate(toks)
+            if top == i
+            and w.source == command
+            and w.static
+            and re.search(r"[\s;&|]", w.text)
+            and any(
+                (x.source, x.start, x.end) == (command, w.start, w.end)
+                for x in c.words[1:]
+            )
+        }
+        unreadable = not all(readable for *_, readable, _ in parts)
+        data: dict[int, bool] = {}
+        owners: dict[int, list[bool]] = {}
+        bodies: list[tuple[int, int]] = []
+        for k in range(len(parts) - 1, -1, -1):
+            c, _, itself, _, _ = parts[k]
+            ws = [*c.words, *(w for _, w in c.redirects)]
+            hits = [where.get((w.source, w.start, w.end)) for w in ws]
+            if any(h is None for h in hits):
+                return set(), [], spawned, run
+            downstream = all(
+                data[m]
+                for m in range(k + 1, len(parts))
+                for p, i in c.at
+                for q, j in parts[m][0].at
+                if p is q and j > i
+            )
+            flows = (
+                downstream
+                and not any(n for h in hits if h for _, n in h)
+                and not (unreadable and _writes(c))
+            )
+            data[k] = flows and itself
+            for h in hits:
+                for top, _ in h or ():
+                    owners.setdefault(top, []).append(data[k])
+            for op, w in c.redirects if data[k] else ():
+                if op in ("<<", "<<-") and w.heredoc and not w.expands:
+                    at = command.find(w.heredoc, w.end) if w.source == command else -1
+                    bodies += [(at, at + len(w.heredoc))] if at >= 0 else []
+        return {t for t, o in owners.items() if all(o)}, bodies, spawned, run
 
     def _config(self) -> None:
         """Record that the command changes git's config or where git reads it."""
@@ -2109,22 +2401,20 @@ class _Walk:
         # a prefix holds for its own command only (`GIT_PAGER=cat git log; git push`)
         git_env = self.seen.git_env or prefix_git
         config_env = self.seen.config_env or prefix_config or git_env
-        if cmd.name in ("pushd", "popd"):
+        run = self._dispatch(cmd, here)
+        if run == "pushd":
             self.seen.pushd = True
-        elif cmd.name == "cd":
+        elif run == "cd":
             self._cd(cmd, here, env, failed)
-        elif program := runner_name(cmd.argv):
+        elif run == "runner" and (program := runner_name(cmd.argv)):
             self._runner(cmd, here, program, elsewhere=True)
-        elif interpreter_named(cmd.name):
+        elif run == "bodies":
             self._bodies(cmd, here, env)
-        elif cmd.name in OPAQUE:
+        elif run == "through":
             self._through(cmd, here, config_env=config_env)
-        elif parsed := git_args(cmd):
+        elif run == "git" and (parsed := git_args(cmd)):
             self._git(parsed, here, env, git_env=git_env, config_env=config_env)
-        elif (
-            self.depth < SCRIPT_DEPTH
-            and (text := run_script(cmd.words[0], here)) is not None
-        ):
+        elif run == "script" and (text := run_script(cmd.words[0], here)) is not None:
             _ = self._run(cmd.words[0], text, sourced=False, assigns=cmd.assigns)
 
     def _bodies(self, cmd: Cmd, here: str | None, env: Env) -> None:
