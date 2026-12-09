@@ -1425,6 +1425,15 @@ class PushWordFlow(support.Route):
             "tee run.sh <<'E'\ngit push origin main\nE\nbash run.sh",
             "echo 'git push origin main' > run.sh; sh run.sh",
             "python3 -c \"import os; os.system('git push origin main')\"",
+            # a shell runs a list as `sh -c <first> <rest>`: the first is a line
+            (
+                "python3 -c 'import subprocess;"
+                ' subprocess.run(["git $(printf pu)sh origin main"], shell=True)\''
+            ),
+            (
+                "python3 -c 'import subprocess;"
+                ' subprocess.run(["git pu" "sh origin main", "x"], shell=True)\''
+            ),
             (
                 'python3 -c "import subprocess;'
                 " subprocess.run(['git','push','origin','main'])\""
