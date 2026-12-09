@@ -15,6 +15,14 @@ from .common import REGISTRY, as_dict, as_list, load_json
 from .transcript import agent_transcript, started_jobs, tasks_dir
 
 JOB_WAITS = 2
+# The one loop an agent or the lead waits on a job with: it ends on the gate log's
+# `exit=`, on a `stalled=` line newer than its start, or on the job's end, and survives
+# a log that does not exist yet (an empty count reads as 0).
+WAIT_LOOP = (
+    "n=$(grep -sc '^stalled=' <log>); until grep -qs '^exit=' <log> || "
+    '[ "$(grep -sc \'^stalled=\' <log>)" -gt "${n:-0}" ] 2>/dev/null || '
+    "tail -n1 <job output> | grep -Eq '^\\[(exited|killed)'; do sleep 20; done"
+)
 
 
 def _running(tasks: object) -> set[str]:
@@ -105,10 +113,12 @@ def own_wait(event: Mapping[str, object], session: str) -> int:
         f"route_state.py (hook): your own background job is still running — {what} — "
         "and nothing wakes you when it ends: of 81 turns agents ended this way, none "
         "woke, and each sat until the lead noticed, the longest 6 h 44 min (F92). Wait "
-        "for it in the foreground now: Bash `until grep -q '^exit=' <its log> || tail "
-        "-n1 <its output> | grep -Eq '^\\[(exited|killed)'; do sleep 20; done` with "
-        "timeout 240000 — under the prompt cache's 5 minutes — repeated until it ends; "
-        "then finish your task and return. If it already ended, carry on.",
+        f"for it in the foreground now: Bash `{WAIT_LOOP}`, <log> its gate log and "
+        "<job output> its output file, with timeout 240000 — under the prompt cache's "
+        "5 minutes — repeated until it ends. It also ends on a `stalled=` line newer "
+        "than the wait's start: read the line's `running=` and the log's last line, "
+        "then wait again, or stop the gate with `kill <pid>`, its pid= field. Then "
+        "finish your task and return. If it already ended, carry on.",
         file=sys.stderr,
     )
     return 2

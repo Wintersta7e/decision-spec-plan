@@ -67,8 +67,9 @@ BASE = re.compile(
 )
 
 
-# (log, sha, dirty, exit code or None, CI harness or None) of a gate log
-GateLog = tuple[pathlib.Path, str, str, str | None, str | None]
+# (log, sha, dirty, exit code or None, CI harness or None, last line stalled=) of a
+# gate log
+GateLog = tuple[pathlib.Path, str, str, str | None, str | None, bool]
 # (path, HEAD) of a branch's worktree
 Worktree = tuple[str | None, str | None]
 
@@ -92,6 +93,7 @@ FLAG_KINDS = (
     "lane-moved-past-merge",
     "checkpoint-long",
     "rulings-large",
+    "gate-stalled",
     "gate-no-exit",
     "gate-red",
     "verdict-unrouted",
@@ -208,6 +210,7 @@ class GateLogFact(TypedDict):
     dirty: int | None
     exit: int | None
     harness: str | None
+    stalled: bool  # its last line is gate.py's `stalled=`: silent, still running
 
 
 class RecordFact(TypedDict):
@@ -457,7 +460,7 @@ def lane_checkpoints(lanes: pathlib.Path, phase: str) -> list[pathlib.Path]:
 
 def _gate_log(log: pathlib.Path) -> tuple[float, GateLog]:
     """Return when a gate log's run started (run_time), and what push_guard.py reads."""
-    first, last, harness = "", None, None
+    first, last, harness, final = "", None, None, ""
     with log.open(errors="replace", newline="\n") as f:
         for n, ln in enumerate(f):
             if n < GATE_HEAD and not first and ln.startswith("sha="):
@@ -466,10 +469,13 @@ def _gate_log(log: pathlib.Path) -> tuple[float, GateLog]:
                 harness = ln[len("harness=") :].strip()
             if m := re.fullmatch(r"exit=(\d+)\s*", ln):
                 last = m[1]
+            if ln.strip():
+                final = ln
     # gate.py writes more fields after dirty= (`wt=<lane>`, `tree=<tree>`)
     head = re.fullmatch(r"sha=([0-9a-f]{40}) dirty=(\d+)(?:\s.*)?\s*", first)
     sha, dirty = (head[1], head[2]) if head else ("", "")
-    return run_time(log, first), (log, sha, dirty, last, harness)
+    stalled = final.startswith("stalled=")
+    return run_time(log, first), (log, sha, dirty, last, harness, stalled)
 
 
 def gate_logs(lanes: pathlib.Path, phase: str) -> list[GateLog]:
@@ -1339,13 +1345,14 @@ def _checkpoint_facts(
 
 def _gate_fact(gate: GateLog) -> GateLogFact:
     """Return one gate log's facts, its dirty count and exit code as int."""
-    log, sha, dirty, code, harness = gate
+    log, sha, dirty, code, harness, stalled = gate
     return {
         "log": log.name,
         "sha": sha,
         "dirty": int(dirty) if dirty else None,
         "exit": int(code) if code is not None else None,
         "harness": harness,
+        "stalled": stalled,
     }
 
 
@@ -1630,7 +1637,10 @@ def _gate_flags(logs: Iterable[GateLogFact], g: GitFacts | None) -> list[Flag]:
         rel, code, ci = f"lanes/{x['log']}", x["exit"], x["harness"]
         if x["log"] in retired:
             continue
-        if code is None:
+        if code is None and x["stalled"]:
+            what = "gate log's last line is stalled="
+            out.append(_flag("gate-stalled", x["log"], f"{what:<34} {rel}"))
+        elif code is None:
             what = "gate log has no exit= line"
             out.append(_flag("gate-no-exit", x["log"], f"{what:<34} {rel}"))
         elif code:

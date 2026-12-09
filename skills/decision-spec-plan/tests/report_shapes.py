@@ -331,10 +331,10 @@ def collect_json(
 def lane_states(cls: type[Shapes], root: Path) -> list[str]:
     """Return the CLI arguments of a route whose nine plan ids cover every lane state.
 
-    p1-01 merged, its branch then one commit on; p1-02 red; p1-03 gating; p1-04 ready;
-    p1-05 no gate log; p1-06 a dirty gate; p1-07 no SHA; p1-08 a SHA not in the
-    repository; p1-09 only in the plan index. A verdict routes a finding to a fix
-    that no file names.
+    p1-01 merged, its branch then one commit on; p1-02 red; p1-03 gating, its gate
+    silent past the stall threshold; p1-04 ready; p1-05 no gate log; p1-06 a dirty
+    gate; p1-07 no SHA; p1-08 a SHA not in the repository; p1-09 only in the plan
+    index. A verdict routes a finding to a fix that no file names.
     """
     r, plan, _ = cls.base(root)
     lanes = plan / "lanes"
@@ -344,7 +344,7 @@ def lane_states(cls: type[Shapes], root: Path) -> list[str]:
     _ = cls.commit(root / "wt-01", "g1", "more\n", "p1-01-a more")
     gates = {
         2: "dirty=0\nexit=1\n",
-        3: "dirty=0\nrunning\n",
+        3: "dirty=0\nrunning\nstalled=10m since=2026-01-01T00:00:00Z pid=1\n",
         4: "dirty=0\nexit=0\n",
         6: "dirty=1\nexit=0\n",
     }

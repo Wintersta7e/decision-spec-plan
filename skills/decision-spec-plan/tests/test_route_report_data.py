@@ -338,6 +338,32 @@ class GateHead(support.Sandbox):
             got,
         )
 
+    def test_stalled_last_line(self) -> None:
+        """AC-P14-4-29: a last line stalled= is gate-stalled; exit=143 is red."""
+        from dsp_route import report
+
+        gate_fact = report._gate_fact  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        gate_flags = report._gate_flags  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        head, lanes = f"sha={'a' * 40} dirty=0\n", self.T / "st/lanes"
+        stall = "stalled=12m since=2026-01-01T00:00:00Z pid=1 running=sleep 9\n"
+        for name, body in (
+            ("a", f"test x ... \n{stall}"),
+            ("b", "exit=143\n"),
+            ("c", f"{stall}more\nexit=0\n"),
+        ):
+            _ = self.write(lanes / f"{name}-gate.log", head + body)
+        facts = {f["log"]: f for f in map(gate_fact, report.gate_logs(lanes, "1"))}
+        flags = {f["subject"]: f["kind"] for f in gate_flags(facts.values(), None)}
+        states = {k: report.gate_state(f) for k, f in facts.items()}
+        self.ok(
+            "a: gate-stalled; b: gate-red and red; c: no flag",
+            flags == {"a-gate.log": "gate-stalled", "b-gate.log": "gate-red"}
+            and facts["a-gate.log"]["stalled"]
+            and not facts["c-gate.log"]["stalled"]
+            and states["b-gate.log"] == "red",
+            (flags, facts),
+        )
+
     def test_newest_run_decides(self) -> None:
         """A lane's gate is its newest clean run's, as push_guard.py holds the push."""
         from dsp_route import report
@@ -823,7 +849,14 @@ class Superseded(support.Sandbox):
             )
             self.touch(path, offset)
             logs.append(
-                {"log": log, "sha": sha, "dirty": 0, "exit": code, "harness": None}
+                {
+                    "log": log,
+                    "sha": sha,
+                    "dirty": 0,
+                    "exit": code,
+                    "harness": None,
+                    "stalled": False,
+                }
             )
         got = report.superseded(str(r), lanes, logs)
         self.ok(
