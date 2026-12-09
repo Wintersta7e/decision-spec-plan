@@ -794,12 +794,14 @@ def failed_closed(check: Callable[[*Ts], T], *args: *Ts) -> tuple[T | None, str 
         return None, type(e).__name__
 
 
-def deny(reason: str, decision: str = "deny") -> int:
-    """Print the PreToolUse hook output that denies (or asks about) the call; 0.
+OUTPUT: contextvars.ContextVar[list[tuple[str, str]] | None] = contextvars.ContextVar(
+    "OUTPUT", default=None
+)
+"""The run's `(event name, line)` context lines `one_output` holds; None: print each."""
 
-    The decision is kept in LAST_DECISION, so the recorder logs what the call printed.
-    """
-    _ = LAST_DECISION.set((decision, reason))
+
+def _print_decision(decision: str, reason: str) -> None:
+    """Print the PreToolUse hook output of decision (deny or ask) and its reason."""
     print(
         json.dumps(
             {
@@ -811,13 +813,58 @@ def deny(reason: str, decision: str = "deny") -> int:
             }
         )
     )
-    return 0
 
 
-def emit(name: str, text: str) -> None:
+def _print_context(name: str, text: str) -> None:
     """Print the hook output that adds text to the context of hook event `name`."""
     print(
         json.dumps(
             {"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}}
         )
     )
+
+
+@contextlib.contextmanager
+def one_output() -> Generator[None, None, None]:
+    """Hold what deny and emit print in the block, and print it as one document.
+
+    On exit: the decision when the block made one, else the context lines joined by
+    newlines under the first line's event name, else nothing. Why: the host reads one
+    JSON document from a hook, and a deny and a context line printed in one run made
+    two.
+    """
+    lines: list[tuple[str, str]] = []
+    token = OUTPUT.set(lines)
+    before = LAST_DECISION.get()
+    try:
+        yield
+    finally:
+        OUTPUT.reset(token)
+        decision = LAST_DECISION.get()
+        if decision is not None and decision is not before:
+            _print_decision(*decision)
+        elif lines:
+            _print_context(lines[0][0], "\n".join(text for _, text in lines))
+
+
+def deny(reason: str, decision: str = "deny") -> int:
+    """Print the PreToolUse hook output that denies (or asks about) the call; 0.
+
+    The decision is kept in LAST_DECISION, so the recorder logs what the call printed;
+    inside one_output it is printed on the block's exit.
+    """
+    _ = LAST_DECISION.set((decision, reason))
+    if OUTPUT.get() is None:
+        _print_decision(decision, reason)
+    return 0
+
+
+def emit(name: str, text: str) -> None:
+    """Print the hook output that adds text to the context of hook event `name`.
+
+    Inside one_output the text is held and printed on the block's exit.
+    """
+    if (lines := OUTPUT.get()) is not None:
+        lines.append((name, text))
+    else:
+        _print_context(name, text)
