@@ -309,6 +309,26 @@ class SingleInstance(support.MonitorSandbox):
         self.ok("none: curl.exe asked P once", log == want[:1], log)
         self.ok("none: one stderr line", len(m.err.splitlines()) == 1, m.err)
 
+    def test_stop_while_showing(self) -> None:
+        """A stop that comes while the URL is shown (a browser opening) exits 0.
+
+        For the serving monitor and for a second launch showing the first's URL.
+        """
+        p = free_ports(dsp_monitor.PORT_SPAN)
+        first = self.start_monitor(port=p)
+        browser = self.write(self.T / "browser", "#!/bin/sh\nsleep 3\n")
+        self.chmod_x(browser)
+        env = {**self.env, "BROWSER": str(browser)}
+        for case, port in (("serving", 0), ("second launch", p)):
+            m = support.start_monitor(env, "--open", port=port)
+            self.addCleanup(m.stop)
+            shows_first = m.url == first.url
+            self.ok(
+                f"{case}: the first's URL is {port == p}", shows_first == (port == p)
+            )
+            self.ok(f"{case}: stops with exit 0", m.stop() == 0, m.err)
+            self.ok(f"{case}: stderr empty", m.err == "", m.err)
+
 
 FAST = {"SCAN_S": 0.05}  # the scan's floor, short so a change shows within a poll
 
