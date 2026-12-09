@@ -170,6 +170,22 @@ GATES_OLD = (
     "`zsh -c`",
     "`dash -c`",
 )
+# failure-modes.md: the rows added on top of the highest id before them, each a title
+MODES_BEFORE = 113
+MODES_NEW = (
+    "Unbounded pre-push review rounds",
+    "Reader slices sized by a guessed figure",
+    "A hung gate nobody waited on",
+)
+# rule cells the merged code made false: what each now holds and what it no longer says
+MODES_RULES = (
+    ("F46", "the hook names a message to a returned `exec-` agent", None),
+    ("F63", "the ceiling of the user's budget grant", "lists every other route"),
+    ("F74", "the ceiling of the user's budget grant", None),
+    ("F76", "under 12 KB of current state", "40 KB"),
+    ("F81", "the user's own words granted", None),
+    ("F113", "`delta=` stamp", "three rounds at most, then the user"),
+)
 
 
 def closing_block(text: str) -> str:
@@ -369,6 +385,35 @@ class ReferenceTexts(support.Sandbox):
                         self.ok(f"{key!r} row names {said!r}", said in cell)
         for old in GATES_OLD:
             self.ok(f"gates.md drops {old!r}", old not in flat(text))
+
+    def test_failure_modes_numbered_once(self) -> None:
+        """failure-modes.md numbers each row once and its rule cells state the code.
+
+        F101 was never written, so the ids are not one contiguous run: each id is
+        unique and the highest is the last before plus the rows added.
+        """
+        text = (PLUGIN / "references/failure-modes.md").read_text(encoding="utf-8")
+        rows = [ln for ln in text.splitlines() if re.match(r"\| F\d+ \|", ln)]
+        cells = {
+            c[0]: c
+            for c in ([flat(x) for x in re.split(r"(?<!\\)\|", r)[1:-1]] for r in rows)
+        }
+        ids = [int(r.split(" | ")[0].removeprefix("| F")) for r in rows]
+        print(f"{len(rows)} failure-mode rows read")  # noqa: T201
+        self.ok("rows read", len(rows) > 0)
+        self.ok("every id once", len(set(ids)) == len(ids), sorted(ids))
+        top = MODES_BEFORE + len(MODES_NEW)
+        self.ok(f"the highest id is F{top}", max(ids, default=0) == top, max(ids))
+        self.ok("no unnumbered row", "F‹" not in text)  # noqa: RUF001
+        titles = [c[1] for c in cells.values() if len(c) > 1]
+        for title in MODES_NEW:
+            self.ok(f"a row is titled {title!r}", title in titles)
+        for rid, held, gone in MODES_RULES:
+            rule = cells.get(rid, ["", "", "", ""])[-1]
+            with self.subTest(row=rid):
+                self.ok(f"{rid}'s rule holds {held!r}", held in rule, rule)
+                if gone:
+                    self.ok(f"{rid}'s rule lacks {gone!r}", gone not in rule, rule)
 
 
 if __name__ == "__main__":
