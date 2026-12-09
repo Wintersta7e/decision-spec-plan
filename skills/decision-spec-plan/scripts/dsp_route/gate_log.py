@@ -183,7 +183,9 @@ def _spelled_into(
     line or a status echo after the gate run is no claim in it.
     """
     for part in shell_cmd.elements(command):
-        into = [t for t, _ in shell_cmd.redirects(part) if is_log(text(t))]
+        # every string: a shell this reader does not unwrap may still write the log
+        writes = shell_cmd.redirects(part, every_string=True)
+        into = [t for t, _ in writes if is_log(text(t))]
         spelled: list[str] = []
         for _, c in shell_cmd.events(part):
             if not isinstance(c, shell_cmd.Cmd) or not c.words:

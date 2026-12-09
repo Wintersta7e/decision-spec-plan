@@ -176,6 +176,22 @@ class LeadEdits(support.Route):
         self.ok("none of them counted", self.held(r / "src/e.py") == "deny")
         self.ok("a counted file still passes", self.held(r / "src/a.py") == "")
 
+    def test_phantom_writes_not_counted(self) -> None:
+        """AC-P14-4-23: a `>` inside a commit message writes no repository file."""
+        r = self.R
+        got = self.ran_bash("git commit -m 'fix: x > src/c.py'")
+        self.ok("the commit passes", got == "", self.out)
+        self.ok("a first edit passes", self.ran(r / "src/a.py") == "", self.out)
+        self.ok("a second edit passes", self.ran(r / "src/e.py") == "", self.out)
+
+    def test_shell_operand_writes_count(self) -> None:
+        """AC-P14-4-23: a write in a `bash -c` operand still counts."""
+        r = self.R
+        got = self.ran_bash("bash -c 'echo hi > src/a.py'")
+        self.ok("the command passes", got == "", self.out)
+        self.ok("it counted: a second passes", self.ran(r / "src/d.py") == "", self.out)
+        self.ok("and a third edit is denied", self.held(r / "src/e.py") == "deny")
+
     def test_a_rebase_counts_once_pushed(self) -> None:
         """A rebase or merge in progress passes until its branch reached a remote."""
         r, wt = self.R, self.WT
