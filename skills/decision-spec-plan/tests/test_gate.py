@@ -5,11 +5,16 @@ The log holds sha and dirty before the run, the status after it.
 """
 
 import fcntl
+import json
 import os
 import re
+import shutil
+import subprocess
+import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
-from typing import ClassVar
+from typing import IO, ClassVar
 
 from typing_extensions import override
 
@@ -161,6 +166,143 @@ class GateMachine(support.Sandbox):
             and lines(pd / "lanes/b-gate.log")[-1] == "exit=0",
             busy.out,
         )
+
+
+# gate.py run with module values set first: argv[1] is a JSON object of them
+WRAPPER = """\
+import json, sys
+sys.path.insert(0, {scripts!r})
+import gate
+for k, v in json.loads(sys.argv[1]).items():
+    setattr(gate, k, v)
+sys.argv = ["gate.py", *sys.argv[2:]]
+sys.exit(gate.main())
+"""
+WAIT_S = 10  # the longest a row waits for a line it expects
+
+
+class GateSlots(support.Sandbox):
+    """AC-P14-4-24: half the cores, and a waiting gate names the logs holding slots."""
+
+    @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        """The wrapper, a repository, its planning dir and the slots dir."""
+        super().setUpClass()
+        cls.wrapper: Path = cls.write(
+            cls.T / "gate_wrapper.py", WRAPPER.format(scripts=str(support.SCRIPTS))
+        )
+        cls.r: Path = cls.init_repo(cls.T / "gs/r")
+        cls.pd: Path = cls.T / "gs/pd"
+        cls.slots: Path = cls.HOME / ".claude/dsp-routes/gate-slots"
+
+    @override
+    def setUp(self) -> None:
+        """Start each test with no lock file."""
+        shutil.rmtree(self.slots, ignore_errors=True)
+        self.slots.mkdir(parents=True)
+
+    @staticmethod
+    def text(path: Path) -> str:
+        """The file's text, "" while it does not exist."""
+        try:
+            return path.read_text()
+        except FileNotFoundError:
+            return ""
+
+    def start(
+        self, name: str, cmd: str, env: dict[str, str]
+    ) -> tuple[subprocess.Popen[bytes], Path]:
+        """Gate name of cmd started in the background; its process and stderr file."""
+        err = self.T / f"gs/{name}.err"
+        with err.open("wb") as fh:
+            proc = subprocess.Popen(
+                [
+                    support.PY, self.wrapper, json.dumps({"POLL_S": 0.2}),
+                    self.pd, name, "--repo", self.r, "--", cmd,
+                ],
+                env={**self.env, "DSP_GATE_WAIT_MIN": "1", **env},
+                stdout=subprocess.DEVNULL,
+                stderr=fh,
+            )  # fmt: skip
+        self.addCleanup(proc.kill)
+        return proc, err
+
+    @staticmethod
+    def wait_for(test: Callable[[], bool], secs: float = WAIT_S) -> bool:
+        """Whether test came true within secs."""
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            if test():
+                return True
+            time.sleep(0.05)
+        return test()
+
+    def hold(self, i: int, text: str = "") -> IO[str]:
+        """Slot i's lock file, text written, held by the test until closed."""
+        f = (self.slots / f"{i}.lock").open("a")
+        self.addCleanup(f.close)
+        _ = f.write(text)
+        f.flush()
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return f
+
+    def test_half_the_cores_by_default(self) -> None:
+        """With DSP_GATE_SLOTS unset a machine has half its cores in slots."""
+        n = max(1, (os.cpu_count() or 1) // 2)
+        held = [self.hold(i) for i in range(n)]
+        proc, err = self.start("a", "true", {})
+        want = f"gate.py: all {n} gate slots on this machine are busy; waiting"
+        self.ok(
+            "the wait line counts half the cores",
+            self.wait_for(lambda: want in err.read_text()),
+            err.read_text(),
+        )
+        for f in held:
+            f.close()
+        self.ok("the gate runs once released", proc.wait(WAIT_S) == 0, err.read_text())
+        self.ok(
+            "its log ends exit=0", lines(self.pd / "lanes/a-gate.log")[-1] == "exit=0"
+        )
+
+    def test_holder_named(self) -> None:
+        """A slot's lock names its gate's log; a waiting gate prints that log."""
+        env = {"DSP_GATE_SLOTS": "1"}
+        a, _ = self.start("a", "sleep 3", env)
+        log_a = self.pd / "lanes/a-gate.log"
+        line = re.compile(rf"log={re.escape(str(log_a))} pid={a.pid} started=\S+Z\n")
+        lock = self.slots / "0.lock"
+        self.ok(
+            "the lock line names A's log and pid",
+            self.wait_for(lambda: bool(line.fullmatch(self.text(lock)))),
+            self.text(lock),
+        )
+        b, err = self.start("b", "true", env)
+        self.ok(
+            "B's wait line names A's log",
+            self.wait_for(lambda: f"busy ({log_a}); waiting" in self.text(err)),
+            self.text(err),
+        )
+        self.ok("A ends, then B", a.wait(WAIT_S) == 0 and b.wait(WAIT_S) == 0)
+        self.ok(
+            "its log ends exit=0", lines(self.pd / "lanes/b-gate.log")[-1] == "exit=0"
+        )
+
+    def test_unreadable_lock_line(self) -> None:
+        """A lock line with no log is left out of the wait line, never fatal."""
+        held = self.hold(0, "garbage")
+        b, err = self.start("b", "true", {"DSP_GATE_SLOTS": "1"})
+        want = "gate.py: all 1 gate slots on this machine are busy; waiting\n"
+        self.ok(
+            "the plain wait line",
+            self.wait_for(lambda: want in err.read_text()),
+            err.read_text(),
+        )
+        time.sleep(1)
+        log = self.pd / "lanes/b-gate.log"
+        self.ok("it still waits", "exit=" not in log.read_text(), log.read_text())
+        held.close()
+        self.ok("it runs once released", b.wait(WAIT_S) == 0, err.read_text())
 
 
 class GateNoLock(support.Sandbox):

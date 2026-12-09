@@ -21,9 +21,11 @@ One argument after `--` runs as `bash -c <argument>` (a compound gate:
 The machine is the user's: the command runs at `nice -n 19` (and `ionice -c3` where it
 exists), with Cargo, CMake and pytest-xdist's `auto` held to half the cores unless the
 environment sets them, and in one of DSP_GATE_SLOTS gate slots shared by every route on
-this machine (default: a core in eight). It waits for a free slot for up to
-DSP_GATE_WAIT_MIN minutes (default 30), then runs anyway: a hung gate never holds the
-others (failure-modes F100).
+this machine (default: half the cores). A held slot's lock file in
+~/.claude/dsp-routes/gate-slots/ holds `log=<log> pid=<gate.py pid> started=<UTC>`, and
+a waiting gate names those logs. It waits for a free slot for up to DSP_GATE_WAIT_MIN
+minutes (default 30), then runs anyway: a hung gate never holds the others
+(failure-modes F100).
 
 Why a runner: leads and agents hand-wrote that log, piped the gate through `tail` (the
 log then lost its `exit=` line) and edited a red log green (failure-modes F97, F31). The
@@ -36,6 +38,7 @@ import contextlib
 import datetime as dt
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -86,28 +89,45 @@ def _env_int(name: str, default: int, least: int = 1) -> int:
     return int(raw) if raw.isdigit() and int(raw) >= least else default
 
 
+def _holder(lock: pathlib.Path) -> str | None:
+    """Return the log a busy slot's lock line names, None when it cannot be read."""
+    try:
+        m = re.match(r"log=(.*?) pid=\d+", lock.read_text(errors="replace"))
+    except OSError:
+        return None
+    return m[1] if m else None
+
+
 @contextlib.contextmanager
-def slot() -> Generator[int | None]:
+def slot(log: pathlib.Path) -> Generator[int | None]:
     """Hold one of the machine's gate slots while the gate runs; its index, or None.
 
-    None when there are no slots here or the wait ran out.
+    None when there are no slots here or the wait ran out. A held slot's lock file
+    holds `log=<log> pid=<pid> started=<UTC>`, which a waiting gate prints.
     """
     if fcntl is None:
         yield None
         return
-    n = _env_int("DSP_GATE_SLOTS", max(1, (os.cpu_count() or 1) // 8))
+    n = _env_int("DSP_GATE_SLOTS", max(1, (os.cpu_count() or 1) // 2))
     deadline = time.monotonic() + 60 * _env_int("DSP_GATE_WAIT_MIN", 30, least=0)
     SLOTS.mkdir(parents=True, exist_ok=True)
     told = False
     while True:
+        busy: list[pathlib.Path] = []
         for i in range(n):
-            f = (SLOTS / f"{i}.lock").open("a")
+            lock = SLOTS / f"{i}.lock"
+            f = lock.open("a")
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 f.close()
+                busy.append(lock)
                 continue
             try:
+                _ = f.truncate(0)
+                now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                _ = f.write(f"log={log} pid={os.getpid()} started={now}\n")
+                f.flush()
                 yield i
             finally:
                 f.close()  # closing the file releases the lock
@@ -117,8 +137,10 @@ def slot() -> Generator[int | None]:
             yield None
             return
         if not told:
+            logs = [h for lock in busy if (h := _holder(lock))]
+            held = f" ({', '.join(logs)})" if logs else ""
             print(
-                f"gate.py: all {n} gate slots on this machine are busy; waiting",
+                f"gate.py: all {n} gate slots on this machine are busy{held}; waiting",
                 file=sys.stderr,
             )
             told = True
@@ -175,7 +197,7 @@ def main() -> int:
         _ = out.write(f"cmd={shown}\n")
         out.flush()
         with (
-            slot(),
+            slot(log),
             subprocess.Popen(
                 run, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
             ) as proc,
