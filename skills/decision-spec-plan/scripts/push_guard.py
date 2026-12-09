@@ -63,9 +63,10 @@ x.sh`, `source x`, three files deep), a file fed to a shell, and a git alias rea
 what it runs — each in the repository its `cd`s and `-C`s reach (shell_cmd.py reads the
 command as bash does: a pipeline's `cd` stays in its subshell, a `cd` that fails skips
 only its `&&` chain). A push is checked only when it is the whole command: one `git push
-…` with static words, perhaps after `cd <path> &&`, with no assignment (`HOME=<dir>`;
-a `DSP_SKIP_*` bypass aside), wrapper (`env -i`, `nohup`) or git option before `push`,
-no `--receive-pack` or `--exec`, and no input redirect; its output
+…` with static words, perhaps after `cd <path> &&` or as `git -C <path> push`, with no
+assignment (`HOME=<dir>`; a `DSP_SKIP_*` bypass aside), wrapper (`env -i`, `nohup`) or
+other git option before `push`, no `--receive-pack` or `--exec`, and no input redirect;
+its output
 may go to a file a static word names (`2>&1`, `>f`), never one that decides how git
 checks it (its hooks, config, repository or this guard), and through one pipeline of
 `tail`, `head`, `grep`, `rg`, `wc` or a bare `cat`.
@@ -2161,9 +2162,10 @@ def lone_push(command: str, found: Sequence[Event]) -> bool:
 
     Each a simple command with no wrapper or glob and static words, no assignment but
     a bypass the user is asked for (`DSP_SKIP_REVIEW=1`), and no other word (a `for`
-    loop, a `{ }` group, `!`); git with no option before `push`, and none naming the
-    program it runs for the remote (`--receive-pack`, `--exec`, or a prefix of one:
-    git takes abbreviations). Its output may go to a file a static word names (`2>&1`,
+    loop, a `{ }` group, `!`); git with no option before `push` but `-C <path>`, its
+    repository checked as `cd <path> && git push` is, and none naming the program it
+    runs for the remote (`--receive-pack`, `--exec`, or a prefix of one: git takes
+    abbreviations). Its output may go to a file a static word names (`2>&1`,
     `>f`, `&>f`) and through one pipeline of read-only filters (FILTERS); it reads no
     input redirect. Only such a push is checked: anything beside it (an editor it
     runs, git config, a loop variable) may change what it sends or the hooks git runs
@@ -2188,8 +2190,13 @@ def lone_push(command: str, found: Sequence[Event]) -> bool:
             pass
         case _:
             return False
+    # each `-C <path>` git is given: never `-C ''`, which leaves git where it is
+    i = 1
+    while argv[i : i + 1] == ["-C"] and re.match(r"[^-]", [*argv, ""][i + 1]):
+        i += 2
     if (
-        argv[:2] != ["git", "push"]
+        argv[:1] != ["git"]
+        or argv[i : i + 1] != ["push"]
         or not all(c.after in ("|", "|&") and _filter(c) for c in cmds[lead + 1 :])
         or _top_words(command)
         != [
@@ -2198,7 +2205,7 @@ def lone_push(command: str, found: Sequence[Event]) -> bool:
         or not _output_only(command, cd=bool(lead))
     ):
         return False
-    heads = [a.split("=", 1)[0] for a in argv[2:]]
+    heads = [a.split("=", 1)[0] for a in argv[i + 1 :]]
     return not any(
         h.startswith("--") and h != "--" and n.startswith(h)
         for h in heads
@@ -2494,9 +2501,13 @@ class _Walk:
                     self._opaque(c)
                 else:
                     self._command(c)
-        self.state.dir = self.stack[0][0]
+        self.state.dir = shell = self.stack[0][0]
         for p in self.pushes:
             p.lone, p.writes = self.lone, self.writes
+            if p.dash_c and p.writes:
+                # the shell opens a redirect's file where it runs, not in git's `-C`
+                p.lone = p.lone and shell is not None
+                p.writes = [str(pathlib.Path(shell or "", _home(t))) for t in p.writes]
         return self.pushes
 
     def _pushing(self, command: str, found: Sequence[Event], cwd: str | None) -> bool:

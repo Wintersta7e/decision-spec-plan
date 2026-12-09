@@ -296,7 +296,7 @@ class GuardGateLogs(support.Route):
         )
         _ = g(2, repo, "DSP_X=1 git push origin main")
         _ = g(2, repo, "MY_GIT_X=1 true; git push origin main")
-        _ = g(2, OUTSIDE, f"git -C {repo} push origin main")
+        _ = g(2, OUTSIDE, f"git -C {repo} --no-pager push origin main")
         # from outside the route's repository, a held form may still push it
         _ = g(2, OUTSIDE, f"git --git-dir={repo}/.git push origin main")
         _ = g(2, OUTSIDE, "git -c core.x=1 push origin main")
@@ -398,8 +398,10 @@ class GuardGateLogs(support.Route):
             self.ok(f"{cmd}: named as beside", grep(r.out, "beside other"), r.out)
         _ = g(0, repo, "git push origin main")
         _ = g(0, OUTSIDE, f"cd {repo} && git push origin main")
-        # git's `-C` is an option before push: the hold names the `cd` that is checked
-        r = g(HELD, OUTSIDE, f"git -C {repo} push origin main")
+        # git's `-C` alone is checked as the `cd` is; beside other commands, the hold
+        # names the `cd` form
+        _ = g(0, OUTSIDE, f"git -C {repo} push origin main")
+        r = g(HELD, OUTSIDE, f"git status && git -C {repo} push origin main")
         self.ok("-C: the fix named", "`cd <repo> && git push <remote>" in r.out, r.out)
         # its output to a file or through read-only filters changes nothing it sends
         _ = g(0, repo, "git push origin main 2>&1 | tail -2")
@@ -1525,6 +1527,66 @@ class PushWordFlow(support.Route):
         _ = self.guard(HELD, self.R, "P='a.b=c push origin main *'; git -c $P")
         for cmd in pushing:
             self.pushes(cmd)
+
+    def test_dash_c_push(self) -> None:
+        """AC-P14-3-26: a lone `git -C <dir> push` is checked as `cd <dir> && git push`.
+
+        Its repository needs the gate log a push from there needs, in the guard and in
+        git's own pre-push hook. A computed path, an empty one, another git option or a
+        program for the remote leaves it held; a redirect's file is opened where the
+        shell runs, not in git's `-C`.
+        """
+        repo, sub = self.R, self.R / "dc"
+        sub.mkdir(exist_ok=True)
+        self.addCleanup(self.rm, sub)
+        lone = f"git -C {repo} push origin main"
+        r = self.guard(HELD, OUTSIDE, lone)
+        self.ok("no log: the gate named", grep(r.out, "no gate log under"), r.out)
+        log = self.write(self.P / "lanes/wave1-int-gate.log", GREEN.format(self.MAIN))
+        self.addCleanup(self.rm, log)
+        for cwd, cmd in (
+            (OUTSIDE, lone),
+            (OUTSIDE, f"git -C {self.T} -C repo push origin main"),
+            (repo, "git -C dc push origin main 2>&1 | tail -2"),
+            (OUTSIDE, f"cd {repo} && git -C dc push origin main"),
+        ):
+            _ = self.guard(0, cwd, cmd)
+        for cwd, cmd in (
+            (OUTSIDE, f'D={repo}; git -C "$D" push origin main'),
+            (repo, 'git -C "$D" push origin main'),
+            (repo, "git -C '' push origin main"),
+            (OUTSIDE, f"git -C {repo} -c a.b=c push origin main"),
+            (OUTSIDE, f"git -C {repo} --git-dir={repo}/.git push origin main"),
+            (OUTSIDE, f"git -C {repo} --work-tree={repo} push origin main"),
+            (OUTSIDE, f"git -C {repo} push --receive-pack=x origin main"),
+            (OUTSIDE, f"git -C {repo} push --rec=x origin main"),
+            (repo, "git -C dc push origin main >.git/hooks/pre-push"),
+        ):
+            _ = self.guard(HELD, cwd, cmd)
+        # git's pre-push hook, the shim, checks the same push when git runs it
+        hooks = self.T / "dash-c-hooks"
+        hooks.mkdir(exist_ok=True)
+        _ = self.git("config", "--global", "core.hooksPath", hooks)
+        self.addCleanup(
+            self.git, "config", "--global", "core.hooksPath", self.T / "no-hooks"
+        )
+        r = self.py(
+            RS, self.P, "--phase", "1", "--repo", repo, "--install-pre-push",
+            merge=True,
+        )  # fmt: skip
+        self.ok("the shim is installed", r.code == 0, r.out)
+        claude = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s1"}
+        push = ("-C", repo, "push", "-q", "origin", "main")
+        bare = ("-C", self.BARE, "rev-parse", "-q", "--verify", "main")
+        _ = self.git("-C", self.BARE, "update-ref", "-d", "refs/heads/main")
+        self.rm(log)
+        r = self.git(*push, check=False, env=claude, cwd=OUTSIDE, merge=True)
+        self.ok("no log: git's hook holds it", r.code != 0, r.out)
+        self.ok("nothing sent", self.git(*bare, check=False).code != 0)
+        _ = self.write(log, GREEN.format(self.MAIN))
+        r = self.git(*push, check=False, env=claude, cwd=OUTSIDE, merge=True)
+        self.ok("with the log: git's hook passes it", r.code == 0, r.out)
+        self.ok("main sent", self.git(*bare).strip() == self.MAIN)
 
     def test_values_set_unseen(self) -> None:
         """A variable set where the walk cannot read its value is not read as before.
