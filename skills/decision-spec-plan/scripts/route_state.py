@@ -51,9 +51,7 @@ the report into the lead's context, with the skill's files changed since the ses
 read them (F78), and after a compaction or a resume (SessionStart) the whole report and
 what to re-read. Re-run with --activate at each phase and in each new lead session;
 --end ends the route: it removes the marker and every session's registry entry that
-names it, and prints each. An other route on this account is named with when its lead
-was last active, within 48 h; older ones are counted in one line. When the session's
-transcript lacks a record shape
+names it, and prints each. When the session's transcript lacks a record shape
 the hooks read (Claude Code changed its format), it prints a line naming the checks that
 are off: each lets every call through on a shape it cannot find. `--ci-harness <label>`
 names a suite CI runs that the local full gate does not; push_guard.py then also wants,
