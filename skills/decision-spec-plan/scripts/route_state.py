@@ -122,8 +122,16 @@ for the lead and agents alike, and refuses outward actions inside a route agent
 (`references/gates.md`, F81). A lead's outward action that a live grant from the
 user's own words covers exactly (`--grant`) is not asked: a line names the grant, each
 use is logged, and the user's own ask rules still apply. The report lists the grants in
-force with their uses. It refuses a hand-written gate
-log (`lanes/*gate*.log`)
+force with their uses. An Agent call whose effort, its own or else the lead's latest,
+is not high gets a line naming it, never a hold. The lead's `npm`, `make setup`,
+`./setup*` or gate.py run in the route repository's main checkout gets a line: a
+task's build or setup belongs to an `exec-` group in a lane worktree. The lead's
+first message to an `exec-` agent since it returned gets a line: a next task, fix
+round or ruling goes to a fresh agent (F46). A resumed session no route registered,
+in a repository with a route's marker, is told its planning dir and its `--activate`
+command; after the lead's `--end`, its next prompt is told once that review fixes on
+the route's change re-activate the route and go to an `exec-` group. It refuses a
+hand-written gate log (`lanes/*gate*.log`)
 to the lead and its agents alike: Write or Edit on one, `sed -i` on one,
 `echo`/`printf`/heredoc text or a literal `exit=<n>` redirected into one (F97). A check
 that fails lets the call through, except a safety check whose git passes the deadline:

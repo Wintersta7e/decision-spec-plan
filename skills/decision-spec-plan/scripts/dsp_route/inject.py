@@ -10,10 +10,13 @@ import hashlib
 import json
 import pathlib
 import re
+import shlex
 from collections.abc import Mapping
 
 from .common import (
+    REGISTRY,
     RETURNS,
+    SCRIPT,
     SKILL,
     SKILL_DIR,
     RegistryEntry,
@@ -22,12 +25,14 @@ from .common import (
     as_dict,
     as_list,
     budgets,
+    git,
+    load_json,
     route_args,
     update_marker,
     write_atomic,
 )
 from .spending import spend
-from .transcript import leads, skill_loaded
+from .transcript import leads, read_records, skill_loaded, tool_uses
 
 # answers taking the recommended option: past 9 of the last 10, the asks stopped
 # informing anyone (F89)
@@ -143,6 +148,79 @@ def unloaded(event: Mapping[str, object]) -> str | None:
         "first (one lead did 43 minutes of work before loading it). Route the task the "
         "user named, never the skill's nearest stage (`references/tasks.md`)."
     )
+
+
+def reattach(event: Mapping[str, object]) -> str | None:
+    """Return the line pointing a resumed session no route registered at its route.
+
+    A resume keeps its session id, so a resumed session with no registry entry is one
+    the route never registered: each route marker in the git common dir of the event's
+    cwd (a gate-only one is no route) gives its planning dir and its `--activate`
+    command. Outside a repository, nothing (a known limit).
+    """
+    cwd = event.get("cwd")
+    session = str(event.get("session_id") or "")
+    if event.get("source") != "resume" or not cwd or not session:
+        return None
+    if (REGISTRY / f"{session}.json").exists():
+        return None
+    where = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    rc, common = git(str(cwd), *where)
+    if rc or not common:
+        return None
+    lines: list[str] = []
+    for marker in sorted(pathlib.Path(common).glob("dsp-route-*.json")):
+        m = load_json(marker)
+        args = [str(a) for a in as_list(m.get("args")) or []]
+        if m.get("gate_only") or not args:
+            continue
+        command = shlex.join(["python3", str(SCRIPT), *args, "--activate"])
+        lines.append(
+            "route_state.py (hook): this repository has a decision-spec-plan route on "
+            f"{args[0]}, and this session is not registered with it. To lead it, "
+            f"re-activate it first: `{command}`."
+        )
+    return "\n".join(lines) or None
+
+
+AFTER_END = (
+    "Review fixes on the route's change re-activate the route (--activate) and go to "
+    "an exec- group."
+)
+END_CALL = re.compile(r"\broute_state\.py\b.*\s--end\b")
+
+
+def _ends(record: Mapping[str, object]) -> bool:
+    """Return whether a record holds a Bash call that ends a route (`--end`)."""
+    return any(
+        END_CALL.search(str((as_dict(b.get("input")) or {}).get("command") or ""))
+        for b in tool_uses(record)
+        if b.get("name") == "Bash"
+    )
+
+
+def after_end(event: Mapping[str, object]) -> str | None:
+    """Return AFTER_END for the first prompt after the session's `--end`, else None.
+
+    The session's transcript holds its `route_state.py … --end` call and no hook
+    context attachment holding the line after it: the host records each line a hook
+    adds, so the line comes once an `--end`.
+    """
+    session = str(event.get("session_id") or "")
+    if (REGISTRY / f"{session}.json").exists():
+        return None
+    path = pathlib.Path(str(event.get("transcript_path") or ""))
+    # every prompt of every session comes here: most hold no `--end` at all
+    if not path.is_file() or b"--end" not in path.read_bytes():
+        return None
+    ended = told = False
+    for r in read_records(path):
+        attachment = as_dict(r.get("attachment")) or {}
+        if _ends(r):
+            ended, told = True, False
+        elif attachment.get("type") == "hook_additional_context":
+            told = told or (ended and AFTER_END in json.dumps(attachment))
+    return AFTER_END if ended and not told else None
 
 
 def _taken(asked: Mapping[str, object], answers: Mapping[str, object]) -> list[bool]:

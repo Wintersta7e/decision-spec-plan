@@ -456,6 +456,11 @@ DISCIPLINE: dict[str, str] = {
     "keep": "it only adds compaction instructions",
     "record_ask": "it only numbers a user message",
     "unloaded": "it only names the unloaded skill",
+    "returned_recipient": "it only names a message to a group that returned",
+    "_effort": "a dispatch's effort is only named, never held",
+    "setup": "it only names a setup step the lead runs itself",
+    "reattach": "it only re-attaches a resumed lead's route",
+    "after_end": "it only guides the lead after the route ended",
 }
 HUNTER = "ahunt-x-0123456789abcdef"
 EXECUTOR = "aexec-x-0123456789abcdef"
