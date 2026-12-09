@@ -9,6 +9,7 @@ exactly as before.
 
 import json
 import os
+import shutil
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -278,6 +279,33 @@ class NearPush(support.Route):
             ("a GIT_TRACE=1 prefix", [], {}, f"GIT_TRACE=1 git push {lit} main", None),
         ]
         return rows
+
+    def test_near_push_keeps_review(self) -> None:
+        """AC-P14-4-13: a near push skips the gate proof, never the review."""
+
+        def review_off(m: support.Marker) -> None:
+            _ = cast("dict[str, object]", cast("object", m)).pop("review", None)
+
+        self.addCleanup(self.edit_marker, review_off)
+        self.addCleanup(shutil.rmtree, self.P / "reviews", ignore_errors=True)
+        r = self.activate_route("--review", "on")
+        self.ok("--review on", r.code == 0, r.out)
+        one = self.rev(self.R, "main~1")
+        tracking = "refs/remotes/origin/main"
+        _ = self.git("-C", self.R, "update-ref", tracking, one)
+        self.addCleanup(self.git, "-C", self.R, "update-ref", "-d", tracking)
+        r = self.pre_push("origin", "http://localhost:9/r.git")
+        self.ok(
+            "unreviewed: held for its review, no gate-log hold",
+            r.code != 0 and "not reviewed:" in r.out and "a gate log" not in r.out,
+            r.out,
+        )
+        verdict = f"reviewed={one} base={one} blocking=0\n"
+        _ = self.write(self.P / "reviews/w2-verdict.md", verdict)
+        stamp = f"delta={one}..{self.MAIN}\n"
+        _ = self.write(self.P / "reviews/w2/fixreg-r1.md", stamp)
+        r = self.pre_push("origin", "http://localhost:9/r.git")
+        self.ok("reviewed and stamped: passes", r.code == 0, r.out)
 
     def test_near_far_side(self) -> None:
         """AC-P14-3-28: a far, rewritten, proxied or unread host keeps the gate hold."""

@@ -580,10 +580,11 @@ class GateRulings(support.Route):
         r = self.rule("--review", "on")
         first = self.mk().get("review")
         self.ok(
-            "--review on writes when and the verdicts already there",
+            "--review on writes when, the verdicts already there, and by the user",
             r.code == 0
             and isinstance(first, dict)
-            and set(cast("dict[str, object]", first)) == {"at", "prior"},
+            and set(cast("dict[str, object]", first)) == {"at", "prior", "by"}
+            and cast("dict[str, object]", first)["by"] == "user",
             f"{r.out}\n{first}",
         )
         for what, rung, phase in (

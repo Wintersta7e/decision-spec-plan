@@ -39,6 +39,7 @@ from .common import (
     one_output,
     parse_json,
     route_args,
+    update_marker,
 )
 
 if TYPE_CHECKING:
@@ -238,8 +239,28 @@ def _record_round(event: Mapping[str, object], entry: RegistryEntry, seat: str) 
         _ = checked(gate_dispatch, event, entry)
     if LAST_DECISION.get() is None and (cyc := rounds.event_cycle(event, entry)):
         rounds.record_round(planning, cyc, stem, seat)
+        _review_on(entry, seat)
         if line := rounds.round_line(planning, cyc):
             emit("PreToolUse", line)
+
+
+def _review_on(entry: RegistryEntry, seat: str) -> None:
+    """Turn the review hold on at a route's first review dispatch, as by the dispatch.
+
+    A marker with the review or the sins keeps its own. Called once the rounds file's
+    lock is let go: the marker's lock is never taken inside another.
+    """
+    from .transcript import now  # noqa: PLC0415 — the rounds' check loads it anyway
+
+    def change(m: dict[str, object]) -> int:
+        if "review" in m or "sins" in m:
+            return 1  # nothing to write
+        reviews = pathlib.Path(entry["planning_dir"], "reviews").glob("*-verdict.md")
+        prior = sorted(p.name for p in reviews)
+        m["review"] = {"at": now(), "prior": prior, "by": "dispatch", "agent": seat}
+        return 0
+
+    _ = update_marker(pathlib.Path(entry["marker"]), change)
 
 
 def _outward_hold(event: Mapping[str, object], entry: RegistryEntry) -> int | None:

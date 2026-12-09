@@ -11,7 +11,7 @@ import json
 import re
 import shutil
 import unittest
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -72,6 +72,12 @@ class SinsReview(support.Route):
             "".join(f"# pre-push review\n{line}\n" for line in lines),
         )
 
+    def delta(self, start: str, end: str, stem: str = "w2") -> None:
+        """A seat's fix-regression report under stem's folder: line 1 its stamp."""
+        _ = self.write(
+            self.P / f"reviews/{stem}/fixreg-r1.md", f"delta={start}..{end}\n"
+        )
+
     def test_sins_verdict(self) -> None:
         """A --sins on route's gated push needs a verdict covering what it sends."""
         self.announces_sins()
@@ -118,12 +124,13 @@ class SinsReview(support.Route):
         _ = self.guard(0, repo, "git push origin HEAD:main")
         self.verdict(f"reviewed={main[:12]} base={one[:12]} blocking=0")
         _ = self.guard(2, repo, "git push origin main")
-        # a fix committed after the review: covered only when listed on after=
+        # a fix committed after the review: covered only by a seat's delta= stamp
         self.verdict(f"reviewed={rev} base={main} blocking=0")
         _ = self.guard(2, repo, "git push origin rel")
-        self.verdict(f"reviewed={rev} base={main} blocking=0", f"after={fix}")
+        self.delta(rev, fix)
         _ = self.guard(0, repo, "git push origin rel")
-        self.verdict(f"reviewed={main} base={one} blocking=0", f"after={rev},{fix}")
+        self.verdict(f"reviewed={main} base={one} blocking=0")
+        self.delta(main, fix)
         _ = self.guard(0, repo, "git push origin rel")
         _ = self.git(
             "-C", repo, "worktree", "add", "-q", "--detach", root / "dw", "rel"
@@ -135,9 +142,10 @@ class SinsReview(support.Route):
         # the remote's tip behind the base: commits older than the base would go out
         # unreviewed
         _ = self.git("-C", repo, "update-ref", "refs/remotes/origin/rel", one)
-        self.verdict(f"reviewed={rev} base={one} blocking=0", f"after={fix}")
+        self.delta(rev, fix)
+        self.verdict(f"reviewed={rev} base={one} blocking=0")
         _ = self.guard(0, repo, "git push origin rel")
-        self.verdict(f"reviewed={rev} base={main} blocking=0", f"after={fix}")
+        self.verdict(f"reviewed={rev} base={main} blocking=0")
         _ = self.guard(2, repo, "git push origin rel")
         _ = self.guard(2, repo, "git push origin rel:rel")
         _ = self.guard(0, repo, "git push origin rel:other")
@@ -146,7 +154,7 @@ class SinsReview(support.Route):
         # refs; a remote with no tracking refs (a URL) is never known to hold it
         self.verdict(f"reviewed={fix} base={rev} blocking=0")
         _ = self.guard(2, repo, "git push origin rel")
-        self.verdict(f"reviewed={rev} base={main} blocking=0", f"after={fix}")
+        self.verdict(f"reviewed={rev} base={main} blocking=0")
         _ = self.guard(2, repo, f"git push {root}/elsewhere.git rel")
         _ = self.guard(0, repo, "git push 'origin' \"rel:other2\"")
 
@@ -347,8 +355,8 @@ class PairReview(support.Route):
         """AC-P13-4-14: a rebased head passes its gate as G's, never G's review.
 
         With the pair and, separately, the sins on: a verdict on G holds C, naming the
-        review the marker asks; an `after=` listing C's commits still holds (G is no
-        ancestor of C); a verdict on C passes.
+        review the marker asks; a `delta=` stamp covering C's commits still holds (G is
+        no ancestor of C); a verdict on C passes.
         """
         self.ok(
             f"the not-reviewed template is {NOT_REVIEWED_LEN} characters",
@@ -365,8 +373,7 @@ class PairReview(support.Route):
             line = NOT_REVIEWED.format(src=ref, sha12=c[:12], G12=g[:12], kind=kind)
             _ = self.verdict(f"reviewed={g} base={self.MAIN} blocking=0")
             self.pushes(ref, c, passes=False, rx=re.escape(line))
-            after = f"after={self.rev(self.R, f'{c}~1')} {c}"
-            _ = self.verdict(f"reviewed={g} base={self.MAIN} blocking=0", after)
+            _ = self.write(self.P / "reviews/w2/fixreg-r1.md", f"delta={m}..{c}\n")
             self.pushes(ref, c, passes=False, rx=re.escape(line))
             _ = self.verdict(f"reviewed={c} base={m} blocking=0")
             self.pushes(ref, c, passes=True)
@@ -595,12 +602,16 @@ class PairReview(support.Route):
         self.ok("no sins: a no-op, exit 0", r.code == 0 and "sins" not in self.mk())
 
     def test_unrouted_verdict_holds_nothing(self) -> None:
-        """AC-P13-4-24: with no review asked, a verdict's fix ids hold no push."""
+        """AC-P13-4-24: with no review asked, a verdict's fix ids hold no push.
+
+        [p14] delta= stamps replace after=.
+        """
         one = self.rev(self.R, "main~1")
         _ = self.git("-C", self.R, "update-ref", "refs/remotes/origin/main", one)
         self.gated(self.MAIN, "main")
-        _ = self.verdict(
-            f"reviewed={self.MAIN} base={one} blocking=1", f"after={'f' * 40}"
+        _ = self.verdict(f"reviewed={self.MAIN} base={one} blocking=1")
+        _ = self.write(
+            self.P / "reviews/w2/fixreg-r1.md", f"delta={'e' * 40}..{'f' * 40}\n"
         )
         self.pushes("refs/heads/main", self.MAIN, passes=True, theirs=one)
 
@@ -715,6 +726,114 @@ class CiHarness(support.Route):
             r.out,
         )
         self.rm(repo / ".github")
+
+
+CLAUDE = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s1", "GIT_TERMINAL_PROMPT": "0"}
+
+
+class DeltaStamps(support.Route):
+    """A fix after the review is covered only by a seat-written `delta=` stamp.
+
+    Real pushes from R to a bare origin under tmp_path, through git's own hook.
+    """
+
+    cases: ClassVar["itertools.count[int]"] = itertools.count()
+
+    @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        """A bare origin holding main, R's hook installed, git's hooks path global."""
+        super().setUpClass()
+        cls.ORIGIN: Path = cls.T / "origin.git"
+        _ = cls.git("init", "-q", "--bare", "-b", "main", cls.ORIGIN)
+        _ = cls.git("-C", cls.ORIGIN, "fetch", "-q", cls.R, "main:main")
+        _ = cls.git("-C", cls.R, "remote", "add", "origin", cls.ORIGIN)
+        _ = cls.git("-C", cls.R, "fetch", "-q", "origin")
+        hooks = cls.T / "delta-hooks"
+        hooks.mkdir()
+        _ = cls.git("config", "--global", "core.hooksPath", hooks)
+        r = cls.py(
+            RS, cls.P, "--phase", "1", "--repo", cls.R, "--install-pre-push",
+            merge=True,
+        )  # fmt: skip
+        assert r.code == 0, r.out
+
+    def branch(self, length: int) -> tuple[str, list[str]]:
+        """A new branch of length commits on main, gated at its tip; its name, SHAs."""
+        name, tree = f"d{next(self.cases)}", self.rev(self.R, "main^{tree}")
+        shas = [self.MAIN]
+        for i in range(length):
+            msg = f"{name} {i}"
+            shas.append(
+                self.git("-C", self.R, "commit-tree", tree, "-p", shas[-1], "-m", msg)
+            )
+        _ = self.git("-C", self.R, "update-ref", f"refs/heads/{name}", shas[-1])
+        _ = self.write(
+            self.P / f"lanes/{name}-gate.log", f"sha={shas[-1]} dirty=0\nexit=0\n"
+        )
+        return name, shas[1:]
+
+    def push(self, name: str, *, passes: bool, rx: str = "") -> None:
+        """A real push of name to origin passes or holds, rx (re.search) printed."""
+        r = self.git(
+            "-C",
+            self.R,
+            "push",
+            "-q",
+            "origin",
+            name,
+            check=False,
+            env=CLAUDE,
+            merge=True,
+        )
+        there = (
+            self.git(
+                "-C", self.ORIGIN, "rev-parse", "-q", "--verify", name, check=False
+            ).code
+            == 0
+        )
+        self.ok(
+            f"{name} {'passes' if passes else 'holds'}"
+            + (f", printing /{rx}/" if rx else ""),
+            (r.code == 0) == passes == there and (not rx or re.search(rx, r.out)),
+            f"exit {r.code}: {r.out[:1500]}",
+        )
+
+    def test_fix_needs_delta_stamp(self) -> None:
+        """AC-P14-4-12: a fix after reviewed= passes only inside a seat's stamp."""
+        pair: dict[str, object] = {
+            "review": {"at": "2026-01-01T00:00:00Z", "prior": []}
+        }
+        sins: dict[str, object] = {"sins": "on"}
+
+        def ask(given: dict[str, object]) -> Callable[[support.Marker], None]:
+            def change(m: support.Marker) -> None:
+                marker = cast("dict[str, object]", cast("object", m))
+                for k in ("review", "sins"):
+                    _ = marker.pop(k, None)
+                marker.update(given)
+
+            return change
+
+        self.addCleanup(self.edit_marker, ask({}))
+        for given in (pair, sins):
+            self.edit_marker(ask(given))
+            shutil.rmtree(self.P / "reviews", ignore_errors=True)
+            name, shas = self.branch(31)
+            rev, fix = shas[-2], shas[-1]
+            stamp = f"reviewed={rev} base={self.MAIN} blocking=0"
+            # a review of 30 commits, then a fix
+            verdict = self.write(self.P / "reviews/w2-verdict.md", stamp + "\n")
+            self.push(name, passes=False, rx=f"{fix[:12]}.*delta=|delta=.*{fix[:12]}")
+            _ = verdict.write_text(f"{stamp}\ndelta={rev}..{fix}\n")
+            self.push(name, passes=False)
+            _ = verdict.write_text(f"{stamp}\nafter={fix}\n")
+            self.push(name, passes=False)
+            reports = self.P / "reviews/w2"
+            _ = self.write(reports / "fixreg-r1.md", f"delta={self.MAIN}..{fix}\n")
+            self.push(name, passes=False)  # 31 commits: over the slice limit
+            _ = self.write(reports / "fixreg-r1.md", f"delta={rev}..{fix}\n")
+            self.push(name, passes=True)
 
 
 if __name__ == "__main__":
