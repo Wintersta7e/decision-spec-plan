@@ -434,6 +434,43 @@ class RoundCap(Capped):
             out,
         )
 
+    def test_verdict_stamp_count(self) -> None:
+        """The hold reads the blocking count from a verdict's one-line stamp."""
+        _ = self.rounds_at(3, "rev-a")
+        stamp = f"reviewed={'a' * 40} base={'b' * 40} blocking=3\n"
+        verdict = self.write(
+            self.P / "reviews/p1-push3-verdict.md", stamp + "# Seven-sins verdict\n"
+        )
+        self.touch(verdict, 2)
+        _ = self.new_head()
+        reason = _reason(self.hook(DENIED, self.review("rev-a", "p1-push4")))
+        self.ok(
+            "the hold names the stamp's count",
+            f"{verdict}: blocking=3" in reason,
+            reason,
+        )
+
+    def test_verdict_read_in_linear_time(self) -> None:
+        """A verdict line of many key=value words without a count holds at once."""
+        _ = self.rounds_at(3, "rev-a")
+        verdict = self.verdict("p1-push3", 1)
+        _ = self.new_head()
+        event = self.review("rev-a", "p1-push4")
+        t0 = time.monotonic()
+        _ = self.hook(DENIED, event)
+        bound = 10 * (time.monotonic() - t0) + 2
+        _ = self.write(verdict, " ".join(["a=b=c"] * 40) + "\n")
+        self.touch(verdict, 2)
+        try:
+            r = self.py(RS, "--hook", input=event + "\n", merge=True, timeout=bound)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the hold took over {bound:.1f} s on a verdict without a count")
+        self.ok(
+            "the hold says the count is unread",
+            f"{verdict}: blocking=?" in _reason(r.out),
+            r.out,
+        )
+
     def test_same_head_after_verdict(self) -> None:
         """AC-P14-4-4: past its verdict, a dispatch at a round's HEAD is a new round."""
         _ = self.rounds_at(3, "rev-a")
