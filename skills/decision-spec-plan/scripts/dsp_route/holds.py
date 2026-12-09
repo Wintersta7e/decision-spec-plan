@@ -479,9 +479,13 @@ def _round_held(
         for rnd in reversed(mine):
             verdict = reviews / f"{rnd.get('stem')}-verdict.md"
             if verdict.is_file():
-                text = verdict.read_text(errors="replace")
-                b = re.search(r"(?m)^blocking=(\S*)", text)
-                return f"{verdict}: blocking={b[1] if b else '?'}"
+                # the stamp is a line of the first 10: reviewed=<sha> base=<sha>
+                # blocking=<n>; one pattern without nesting reads agent-written text
+                with verdict.open(errors="replace") as lines:
+                    for _, ln in zip(range(10), lines, strict=False):
+                        if b := re.search(r"(?:^|[ \t])blocking=(\S*)", ln):
+                            return f"{verdict}: blocking={b[1]}"
+                return f"{verdict}: blocking=?"
         return "no verdict yet"
 
     def reports() -> str:
