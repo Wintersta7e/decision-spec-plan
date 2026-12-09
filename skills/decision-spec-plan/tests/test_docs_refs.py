@@ -5,6 +5,7 @@ Each test reads a shipped text and checks the phrases that name the current beha
 are there and the superseded ones are gone.
 """
 
+import re
 import unittest
 
 import support
@@ -105,6 +106,70 @@ BRIEF_ANCHORS = {
     "references/briefs/plan-brief.md": ("Group digest", "`[doc]`"),
     "references/worked-example.md": ("digest",),
 }
+# gates.md's push gate: the delta stamps, the near-host push, `-C`, what the Bash hook
+# reads of a runner and a program body
+GATES_PUSH = (
+    "`delta=` stamps",
+    "a near-host push skips the gate proof, never the review",
+    "`git -C <dir> push`",
+    "`RUNNER_READS`",
+    "`'pu'+'sh'`",
+    "`@(push)`",
+    *("a directory change the guard cannot read", '`read D < f; cd "$D"`'),
+    "a relative program or a relative `PATH` entry",
+)
+GATES_PUSH_OLD = "a push is checked only as a command of its own"
+# gates.md's Hooks rows, each found by a phrase of its hold cell: what its hold cell
+# and its limit cell name
+GATES_ROWS = (
+    (
+        "A Stage 5 wave's dispatches wait",
+        ("budget grant", "`standing`", "claim verifier"),
+        (),
+    ),
+    (
+        "While a route is active, an outward action asks the user",
+        ("the user's own words",),
+        (
+            *("builds its command in a variable runs", "`spawns.py`", "`invoke.run`"),
+            *("port forward", "`-K` config", "literal loopback head"),
+            *("top-level `name=$N`", "GNU `sed`'s `e` command", "denylist"),
+            *("unmeasured wording", "a grant pass is no `allow`"),
+            *("`Host` aliases compare as written", "counts passes"),
+            *("`wslinfo --networking-mode`", "network share", "`--max-redirs`"),
+            *("forged", "written back by hand", "`python3 -I <file>`"),
+        ),
+    ),
+    (
+        "4th review round",
+        ("`--review more`", "`--review rethink`"),
+        (
+            *("`reviews/p<P>-push<n>`", "renamed seat", "moves no tracking ref"),
+            *("stem `?`", "clarifying question", "claim verifier"),
+            "never for its meaning",
+        ),
+    ),
+    (
+        "`stalled=`",
+        ("`DSP_GATE_STALL_MIN`",),
+        (
+            *("more often than every", "reads as silence", "next doubling"),
+            *("orphans", "truncates the log"),
+        ),
+    ),
+    ("lead's own writes", (), ("piped into a shell",)),
+    (
+        "planned on moved",
+        (),
+        ("a semantic conflict in a file outside the route's files",),
+    ),
+)
+GATES_OLD = (
+    "an interpreter body that starts a process — runs",
+    "every 9 minutes",
+    "`zsh -c`",
+    "`dash -c`",
+)
 
 
 def closing_block(text: str) -> str:
@@ -119,6 +184,23 @@ def closing_block(text: str) -> str:
             break
         block.append(ln.removeprefix(">").strip())
     return " ".join(block)
+
+
+def section(text: str, heading: str) -> str:
+    """The body of a `## <heading>` section, up to the next `## ` heading."""
+    start = text.find(f"## {heading}\n")
+    if start < 0:
+        return ""
+    end = text.find("\n## ", start + 1)
+    return text[start : end if end >= 0 else len(text)]
+
+
+def hook_rows(text: str) -> list[tuple[str, str]]:
+    """gates.md's Hooks table: each body row's hold and limit cells, blanks folded."""
+    lines = section(text, "Hooks on the lead and its agents").splitlines()
+    rows = [ln for ln in lines if ln.startswith("| ")][1:]
+    cells = [[flat(c) for c in re.split(r"(?<!\\)\|", r)[1:-1]] for r in rows]
+    return [(c[0], c[1]) for c in cells if len(c) > 1]
 
 
 class ReferenceTexts(support.Sandbox):
@@ -265,6 +347,28 @@ class ReferenceTexts(support.Sandbox):
             f"{DIGEST_MAX} lines" in row,
             row,
         )
+
+    def test_gates_states_what_ships(self) -> None:
+        """AC-P14-4-33: gates.md states the push gate, the round cap and the holds."""
+        text = (PLUGIN / "references/gates.md").read_text(encoding="utf-8")
+        push = flat(section(text, "The push gate"))
+        for said in GATES_PUSH:
+            with self.subTest(row="push gate", anchor=said):
+                self.ok(f"the push gate names {said!r}", said in push)
+        self.ok("the push gate's old rule is gone", GATES_PUSH_OLD not in push)
+        rows = hook_rows(text)
+        print(f"{len(rows)} hook rows read")  # noqa: T201
+        self.ok("hook rows read", len(rows) > 0)
+        for key, holds, limits in GATES_ROWS:
+            found = [r for r in rows if key in r[0]]
+            self.ok(f"one row holds {key!r}", len(found) == 1, found)
+            hold, limit = found[0] if len(found) == 1 else ("", "")
+            for cell, anchors in ((hold, holds), (limit, limits)):
+                for said in anchors:
+                    with self.subTest(row=key, anchor=said):
+                        self.ok(f"{key!r} row names {said!r}", said in cell)
+        for old in GATES_OLD:
+            self.ok(f"gates.md drops {old!r}", old not in flat(text))
 
 
 if __name__ == "__main__":
