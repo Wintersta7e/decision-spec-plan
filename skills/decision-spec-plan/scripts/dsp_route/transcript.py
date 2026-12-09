@@ -593,12 +593,18 @@ def _blocks_text(content: object) -> str:
 def _budget_answer(result: Mapping[str, object], estimate: float, label: str) -> bool:
     """Return whether an AskUserQuestion result answers the budget's figure.
 
-    A question that names "budget" or the record's label, and whose text or answer
-    names the figure: a design question's answer that happens to name a number
-    covers nothing (F74).
+    A question that names "budget" or the record's label, in its text or its header,
+    and whose text or answer names the figure: a design question's answer that happens
+    to name a number covers nothing (F74).
     """
+    headers = {
+        str(q.get("question") or ""): str(q.get("header") or "")
+        for item in as_list(result.get("questions")) or []
+        if (q := as_dict(item)) is not None
+    }
     for question, answer in (as_dict(result.get("answers")) or {}).items():
-        if ("budget" in question.lower() or (label and label in question)) and (
+        named = f"{question} {headers.get(question, '')}"
+        if ("budget" in named.lower() or (label and label in named)) and (
             names_figure(f"{question} {answer}", estimate)
         ):
             return True
@@ -698,6 +704,43 @@ def user_sources(session: str, *, whole: bool = False) -> list[Source]:
     return words
 
 
+# the words of the user's that name each base choice, word-bounded
+BASE_CHOICES = {
+    "pin": re.compile(r"\bpin\b", re.IGNORECASE),
+    "catch-up": re.compile(r"\bcatch[ -]up\b", re.IGNORECASE),
+    "merge": re.compile(r"\bmerge\b", re.IGNORECASE),
+}
+
+
+def names_choice(text: str, choice: str) -> bool:
+    """Return whether text names the base choice (pin, catch-up or merge)."""
+    rx = BASE_CHOICES.get(choice)
+    return rx is not None and rx.search(text) is not None
+
+
+def turn_results(session: str) -> list[str]:
+    """Return the text of each tool_result in the session's current turn.
+
+    The turn as user_sources reads it: the records after the newest `end_turn`; none
+    without a UUID-shaped session id that names exactly one transcript.
+    """
+    texts: list[str] = []
+    if not SESSION_ID.fullmatch(session):
+        return texts
+    paths = list(PROJECTS.glob(f"*/{glob.escape(session)}.jsonl"))
+    for path in paths if len(paths) == 1 else ():
+        for r in read_records(path):
+            message = as_dict(r.get("message")) or {}
+            if (
+                r.get("type") == "assistant"
+                and message.get("stop_reason") == "end_turn"
+            ):
+                texts = []
+            elif text := result_text(r):
+                texts.append(text)
+    return texts
+
+
 def user_words(session: str) -> list[tuple[str, str]]:
     """Return (text, timestamp) of each of the user's own words in the current turn.
 
@@ -767,6 +810,30 @@ def finished_spans(
     ended with no tool call pending.
     """
     spans: list[tuple[str, float]] = []
+    for agent, first, last in _finished(paths, want):
+        start, end = epoch(first), epoch(last)
+        if start is not None and end is not None:
+            spans.append((agent, (end - start) / 60))
+    return spans
+
+
+def first_finished(paths: Iterable[pathlib.Path], prefix: str) -> str | None:
+    """Return when the first agent named `prefix`… of these lead transcripts finished.
+
+    Finished as finished_spans reads it; None while none has.
+    """
+    ends = [last for _, _, last in _finished(paths, lambda a: a.startswith(prefix))]
+    return min(ends) if ends else None
+
+
+def _finished(
+    paths: Iterable[pathlib.Path], want: Callable[[str], bool]
+) -> Iterator[tuple[str, str, str]]:
+    """Yield (name, first, last) stamps of each finished agent of these transcripts.
+
+    Each agent whose name `want` accepts: its first record's stamp and that of its last
+    turn, when that turn ended with no tool call pending.
+    """
     for path in paths:
         for meta in (path.parent / path.stem / "subagents").glob("agent-*.meta.json"):
             agent = str(load_json(meta).get("name") or "")
@@ -786,10 +853,13 @@ def finished_spans(
                         if message.get("stop_reason") == "end_turn"
                         else None
                     )
-            start, end = epoch(first), epoch(last)
-            if start is not None and end is not None:
-                spans.append((agent, (end - start) / 60))
-    return spans
+            if (
+                isinstance(first, str)
+                and isinstance(last, str)
+                and epoch(first) is not None
+                and epoch(last) is not None
+            ):
+                yield agent, first, last
 
 
 def ended_run(paths: Iterable[pathlib.Path], name: str) -> tuple[str, str] | None:

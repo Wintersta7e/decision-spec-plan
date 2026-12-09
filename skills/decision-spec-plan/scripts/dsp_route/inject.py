@@ -120,10 +120,10 @@ def grants_lines(
 
     a, used = route_args(marker), None
     found = budgets(a.planning_dir, marker, a.phase)
-    if found and any(g.get("kind") == "budget" for g in grants.live(marker)):
-        used = spend(leads(event, path), found[0]["at"], a.phase) / 1e6
+    if found and grants.budget_grant(marker):
+        used = spend(leads(event, path), found[0]["at"], found[0]["phase"]) / 1e6
     run = str(marker.get("run") or "")
-    return grants.grants_line(marker, used, grants.uses(path, run))
+    return grants.grants_line(marker, used, grants.uses(path, run), found)
 
 
 def unloaded(event: Mapping[str, object]) -> str | None:

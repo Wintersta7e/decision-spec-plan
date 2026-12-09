@@ -599,34 +599,97 @@ def scope_text(g: Mapping[str, object]) -> str | None:
     return f"{verb}{target}"
 
 
-def _budget_row(g: Mapping[str, object], spend: float | None) -> str:
-    """Return a budget grant's report line: its ceiling and the route's spend (M)."""
-    ceiling, basis = g.get("ceiling"), g.get("basis")
-    if isinstance(ceiling, (int, float)):
-        line = f"{g.get('id')} budget ceiling {ceiling:g}M"
-    elif isinstance(basis, (int, float)):
-        line = (
-            f"{g.get('id')} budget ceiling {basis * common.SLACK:g}M standing "
-            f"×{common.SLACK:g} of {basis:g}M"
-        )
+def budget_grant(marker: Mapping[str, object]) -> dict[str, object] | None:
+    """Return the marker's live budget grant, else None (one a route)."""
+    found = [g for g in live(marker) if g.get("kind") == "budget"]
+    return found[-1] if found else None
+
+
+def _basis(grant: Mapping[str, object], found: Sequence[common.Budget]) -> float | None:
+    """Return a standing grant's basis: the estimate it was granted on, else None.
+
+    The latest record made by the grant's time; None without one, since a record
+    written later, of any figure, would set the ceiling the user granted. Computed at
+    each read, never written. The stamps are transcript.now's, which compare as strings.
+    """
+    at = str(grant.get("at") or "")
+    before = [b for b in found if b["at"] <= at]
+    return float(before[-1]["estimate"]) if before else None
+
+
+def ceiling(
+    grant: Mapping[str, object], found: Sequence[common.Budget]
+) -> float | None:
+    """Return a budget grant's ceiling in M, None while a standing one has no basis.
+
+    A figure grant's own ceiling; a standing grant's basis × SLACK (_basis).
+    """
+    figure = grant.get("ceiling")
+    if isinstance(figure, (int, float)):
+        return float(figure)
+    basis = _basis(grant, found)
+    return None if basis is None else basis * common.SLACK
+
+
+def pending_line(
+    marker: Mapping[str, object], found: Sequence[common.Budget]
+) -> float | None:
+    """Return the spend line (M) an unanswered latest record holds past, else None.
+
+    The live budget grant's ceiling, else the line the latest earlier answered record
+    set (common.answered_line): the user's last answer stands until the spend passes
+    it. None when the latest record is answered or no earlier one is.
+    """
+    if not found or found[-1].get("answered"):
+        return None
+    prior = next((r for r in reversed(found[:-1]) if r.get("answered")), None)
+    if prior is None:
+        return None
+    g = budget_grant(marker)
+    top = ceiling(g, found) if g else None
+    return top if top is not None else common.answered_line(prior)
+
+
+def _budget_row(
+    g: Mapping[str, object], spend: float | None, found: Sequence[common.Budget]
+) -> str:
+    """Return a budget grant's report line: ceiling, spend (M), a record past it.
+
+    A record above the ceiling is named while it is the latest: the user's new words
+    are the lead's to record.
+    """
+    top, basis = ceiling(g, found), _basis(g, found)
+    line = f"{g.get('id')} budget ceiling "
+    if top is None:
+        line += f"standing ×{common.SLACK:g}"
+    elif g.get("standing") is True and basis is not None:
+        line += f"{top:g}M standing ×{common.SLACK:g} of {basis:g}M"
     else:
-        line = f"{g.get('id')} budget ceiling standing ×{common.SLACK:g}"
-    return line if spend is None else f"{line} — spend {spend:.1f}M"
+        line += f"{top:g}M"
+    if spend is not None:
+        line += f" — spend {spend:.1f}M"
+    if top is not None and found and found[-1]["estimate"] > top:
+        line += f" — exceeded by {found[-1]['label']} {found[-1]['estimate']:g}M"
+    return line
 
 
 def grants_line(
-    marker: Mapping[str, object], spend: float | None, uses: Mapping[str, int]
+    marker: Mapping[str, object],
+    spend: float | None,
+    uses: Mapping[str, int],
+    found: Sequence[common.Budget] = (),
 ) -> list[str]:
     """Return the report's lines of the grants in force, one per live grant.
 
     An outward grant: its scope, repositories, the user's quote, when they said it,
-    and its logged passes (uses); a budget grant: its ceiling and the route's spend in
-    M (None: not known to the caller). A dropped or replaced grant is in force no more.
+    and its logged passes (uses); a budget grant: its ceiling over the phase's records
+    (found) and the route's spend in M (None: not known to the caller). A dropped or
+    replaced grant is in force no more.
     """
     lines: list[str] = []
     for g in live(marker):
         if g.get("kind") == "budget":
-            lines.append(_budget_row(g, spend))
+            lines.append(_budget_row(g, spend, found))
             continue
         repos = ", ".join(map(str, common.as_list(g.get("repos")) or []))
         said = str(g.get("said") or "")[:16]

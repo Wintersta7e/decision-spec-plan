@@ -67,6 +67,10 @@ PLAN_ID = re.compile(r"p\d+-\d+[a-z]?(?=-|$)")
 # session in the marker, both were asked again after a lead moved to another machine
 # (F74).
 BUDGETS = "route-budget.json"
+# The phase of a route-wide budget record: it counts every phase while it stands
+ROUTE_WIDE = "all"
+# what a budget question holds for its answer to count (transcript._budget_answer)
+ASKED_HOLDS = 'the figure, and "Budget" or the label in its header'
 # How long a reader waits before reading a missing marker once more: on drvfs a reader
 # of an os.replace'd file saw it briefly missing (1 FileNotFoundError and 2 OSError in
 # about 8,100 reads), and a missed read there splits a live run.
@@ -89,6 +93,18 @@ class Budget(TypedDict):
     base: NotRequired[str]
     moved: NotRequired[list[str]]
     answered: NotRequired[str]
+    # the figure the user answered, on a record that kept that answer; absent on a
+    # record the user answered (and on any written before kept answers)
+    kept_from: NotRequired[float]
+
+
+def answered_line(b: Budget) -> float:
+    """Return the spend line (M) an answered record sets: its figure × SLACK.
+
+    A kept record's figure is never above the one the user answered, so a chain of
+    kept re-records cannot raise the line past what the user agreed to.
+    """
+    return min(b["estimate"], b.get("kept_from", b["estimate"])) * SLACK
 
 
 class PreviousRoute(TypedDict):
@@ -317,12 +333,15 @@ def budgets(
 ) -> list[Budget]:
     """Return the phase's recorded budgets, oldest first.
 
-    The planning dir's, else a marker's from before they moved there.
+    The planning dir's, else a marker's from before they moved there. While a
+    route-wide record (phase ROUTE_WIDE) stands, the route-wide records only: the user
+    priced the route as a whole, and a phase's own figure waits behind it.
     """
     found = _budget_list(
         load_json(pathlib.Path(planning_dir) / BUDGETS).get("budgets")
     ) or _budget_list(marker.get("budgets", []))
-    return [b for b in found if b.get("phase") == phase]
+    wide = [b for b in found if b.get("phase") == ROUTE_WIDE]
+    return wide or [b for b in found if b.get("phase") == phase]
 
 
 def save_budget(
