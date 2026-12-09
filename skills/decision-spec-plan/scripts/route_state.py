@@ -23,7 +23,7 @@ Usage:
     route_state.py <planning-dir> --phase P [--repo DIR] [--main BRANCH]
         [--sections 38-48 | 38-] [--spec-dir DIR] [--all]
         [--activate [--rung S|M|L] [--ci-harness LABEL] [--sins on|off]
-            [--review on|off]
+            [--review on|off|more|rethink]
             [--gate-rule KIND[:ARG] --quote WORDS | --gate-unrule GR<n>
              | --grant outward|budget SCOPE --quote WORDS | --grant-drop G<n>]]
     route_state.py <planning-dir> --phase P [--repo DIR] --install-pre-push
@@ -222,10 +222,6 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         ap.error("--end takes no --activate")
     if a.gate_rule and a.gate_unrule:
         ap.error("--gate-rule takes no --gate-unrule")
-    if a.gate_rule and not a.quote:
-        ap.error("--gate-rule needs --quote with the user's words")
-    if a.quote and not (a.gate_rule or a.grant or a.review == "off" or a.sins == "off"):
-        ap.error("--quote goes with --gate-rule, --grant, --review off or --sins off")
     if a.gate_rule and not RULING.fullmatch(a.gate_rule):
         ap.error(
             f"--gate-rule {a.gate_rule}: give skip:<check>, final:<check>, ungated or "
@@ -233,7 +229,22 @@ def usage_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
         )
     if a.gate_unrule and not re.fullmatch(r"GR\d+", a.gate_unrule):
         ap.error(f"--gate-unrule {a.gate_unrule}: give a ruling's id, GR<n>")
+    quote_errors(ap, a)
     grant_errors(ap, a)
+
+
+def quote_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:
+    """Exit 2 through ap on --quote given to no ruling, or a ruling given none."""
+    if a.gate_rule and not a.quote:
+        ap.error("--gate-rule needs --quote with the user's words")
+    answer = a.review in {"off", "more", "rethink"}
+    if a.quote and not (a.gate_rule or a.grant or answer or a.sins == "off"):
+        ap.error(
+            "--quote goes with --gate-rule, --grant, --review off|more|rethink or "
+            "--sins off"
+        )
+    if a.review in {"more", "rethink"} and not a.quote:
+        ap.error(f"--review {a.review} needs --quote with the user's words")
 
 
 def grant_errors(ap: argparse.ArgumentParser, a: RouteArgs) -> None:

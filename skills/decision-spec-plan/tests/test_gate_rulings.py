@@ -362,7 +362,11 @@ class GateRulings(support.Route):
     # --- AC-P13-4-3
 
     def test_selected_answer_counts(self) -> None:
-        """AC-P13-4-3: the answer the user selected counts; no session refuses."""
+        """AC-P13-4-3: the answer the user selected counts; no session refuses.
+
+        [p14] a selected answer counts only in a known result form; --review
+        more|rethink use the same check.
+        """
         q = question("Ruff?", [("Skip ruff for this route", "a"), ("Keep ruff", "b")])
         answer = answered(-50, q, "Skip ruff for this route")
         self.lead(ended(-100), typed(-80, "go"), asked(-60, q), answer)
