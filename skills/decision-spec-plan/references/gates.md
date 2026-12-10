@@ -77,8 +77,12 @@ relative program or a relative `PATH` entry would run from there; `read D < f; c
 status` runs. A git value (`git $P`, `-c $P`, `-C $D`) is read only on
 a line of plain assignments, external programs and `cd`, `echo`, `true`, `false`, `:`, `pwd`,
 `test`, `printf` without `-v` or `git`, with no arithmetic, `[[`, special `${…}`, subscript,
-substitution or compound command; elsewhere — a builtin, `if`, `$(mktemp -d)`, `{fd}>`, `&>`,
-`set -e`, a line that names `IFS` or declares a nameref — the git command holds. `$_` and `$PWD`
+substitution or compound command outside quoted text and quoted heredocs; elsewhere — a
+builtin, `if`, `$(mktemp -d)`, `{fd}>`, `&>`, `set -e`, a line that names `IFS` or declares a
+nameref — the git command holds. A plain `cd` the line runs first runs before anything can set
+a value, so it reads the hook's `HOME` and variables on any line (`cd ~/p && X=$(date) && …`
+runs where `~/p` is); one after a part that may set them does not, nor one with a redirect
+or inside a function, loop, `{ }`, `( )`, `if` or `case`. `$_` and `$PWD`
 are never read (`git -C "$PWD" push` holds), and an unquoted git word before the subcommand
 whose value is unknown, unset or a glob holds (`git -c $UNSET status`). Known limit: a value
 holding an extended glob (`@(push)`) is read as one word, which bash under `extglob` may match
