@@ -1820,6 +1820,21 @@ class PushWordFlow(support.Route):
             for wrap in wraps:
                 _ = self.guard(HELD, self.R, wrap.format(row))
 
+    def test_home_cd_body_is_data(self) -> None:
+        """A body after a first `cd ~` that only edits files is data, push text or not.
+
+        The `cd` goes where HOME says on a line with a substitution too, so the body
+        is read there: a string naming a push runs, a body that runs one holds.
+        """
+        edit = (
+            "import pathlib\np = pathlib.Path('notes.md')\n"
+            "p.write_text(p.read_text().replace('git push origin main', '`x`'))"
+        )
+        run = "import subprocess; subprocess.run(['git','push','origin','main'])"
+        head = "cd ~ && X=$(date) && python3 -I - <<'E'\n"
+        _ = self.guard(0, self.R, f"{head}{edit}\nE")
+        _ = self.guard(HELD, self.R, f"{head}{run}\nE")
+
     def test_stdin_bodies(self) -> None:
         """AC-P14-3-22: a program an interpreter reads on stdin that pushes is held.
 
