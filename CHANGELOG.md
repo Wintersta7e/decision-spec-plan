@@ -1,5 +1,48 @@
 # Changelog
 
+## [1.9.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.8.0...v1.9.0) (2026-12-09)
+
+
+### Features
+
+* **activate:** print the skill's allow rules and drop other routes ([fe21939](https://github.com/Wintersta7e/decision-spec-plan/commit/fe21939dbc6a1ae447703de1d366b7a75aa68c33))
+* **dsp_route,grants:** name a hold's source and its outward action ([e1f8311](https://github.com/Wintersta7e/decision-spec-plan/commit/e1f831188c628f70eba44bd51564f1fd5918d168))
+* **dsp_route:** count review messages and hold seats by role ([78edc75](https://github.com/Wintersta7e/decision-spec-plan/commit/78edc752e4d6fdff033c05650ed476e481caad98))
+* **dsp_route:** read interpreter bodies and let inert ones run ([13ddc17](https://github.com/Wintersta7e/decision-spec-plan/commit/13ddc179fa42fe4f3183f9975a5a0800400a6780))
+* **dsp_route:** record review rounds and ask the user before a fourth ([35e1d32](https://github.com/Wintersta7e/decision-spec-plan/commit/35e1d322bdb61029cd4bb440f73a21a29c70ba26))
+* **gate,dsp_route:** report a silent gate and stop it cleanly ([b894b54](https://github.com/Wintersta7e/decision-spec-plan/commit/b894b5493ace896c56b3a32ed0f0c8091af5c596))
+* **gate:** default to half the cores and name busy slots' logs ([8e93639](https://github.com/Wintersta7e/decision-spec-plan/commit/8e936395384ce57f80e865ecdda9cdc0a445986d))
+* **grants,route-state,hook:** lift an ask the user's words granted ([36de43b](https://github.com/Wintersta7e/decision-spec-plan/commit/36de43b18e093f7afc29e8b7af756074ee1c5363))
+* **holds,budget:** narrow the budget hold to what the user answered ([3388579](https://github.com/Wintersta7e/decision-spec-plan/commit/338857946fd3634b27f4b272f0278a8e7693dfda))
+* **hook:** name a low effort, a spent group and a resumed lead ([9c8fa88](https://github.com/Wintersta7e/decision-spec-plan/commit/9c8fa889691d4a7cc22833dba627b7f31b2764a0))
+* **plan-lint,route-state,usage-report:** group by digest and prose ([efbd0c8](https://github.com/Wintersta7e/decision-spec-plan/commit/efbd0c888b94b0ec0308c72de08402ab4b9055e0))
+* **push-guard,dsp_route:** need seat-written delta stamps for fixes ([856db34](https://github.com/Wintersta7e/decision-spec-plan/commit/856db347eb3fba7722f58738e8acaeb7bb6d4b43))
+* **push-guard:** name the grant that covers every pushed ref ([f067d75](https://github.com/Wintersta7e/decision-spec-plan/commit/f067d75e0588c0280371998a2d2efba37da1b424))
+* **push-guard:** narrow the gate proof for a push to a near host ([02eb08f](https://github.com/Wintersta7e/decision-spec-plan/commit/02eb08f5a64a3520dd065ddbb792b898a2aefeaa))
+* **route-state:** answer the round cap with more or rethink ([5be78a6](https://github.com/Wintersta7e/decision-spec-plan/commit/5be78a61699b10408f38e6e63eb0ec60189bbd5a))
+* **scope-check:** fail an ask a decision parked without the user ([288a61d](https://github.com/Wintersta7e/decision-spec-plan/commit/288a61dc9a744ebe3e59c22e837bacb28a64714c))
+
+
+### Bug Fixes
+
+* **dsp_route,shell_cmd:** narrow the outward holds on near reads ([791e510](https://github.com/Wintersta7e/decision-spec-plan/commit/791e510a7f950a648b82f8276e0ff9406d026d9f))
+* **dsp_route:** lock every route-marker write ([348d10d](https://github.com/Wintersta7e/decision-spec-plan/commit/348d10d1e61ad128ec097300b72197ac05f5c429))
+* **dsp_route:** narrow the rulings hold to entries naming the agent ([990fce4](https://github.com/Wintersta7e/decision-spec-plan/commit/990fce47ee5014cbef5c2d9db4bbee3f1e368015))
+* **dsp_route:** read a shell-run list as the sh -c line it runs ([31d0c48](https://github.com/Wintersta7e/decision-spec-plan/commit/31d0c486d37641bffa7d3aa0fc48dd019f6606bc))
+* **dsp_route:** read a verdict's blocking count from its stamp ([c6a1da8](https://github.com/Wintersta7e/decision-spec-plan/commit/c6a1da8b0f59468c42694933edd987549d921ba2))
+* **monitor:** stop cleanly when stopped while the URL is shown ([4474b09](https://github.com/Wintersta7e/decision-spec-plan/commit/4474b09d6da275b02c1a09836ae40509174259ae))
+* **outward:** keep asking a named workflow, run or job ([7a3cfc9](https://github.com/Wintersta7e/decision-spec-plan/commit/7a3cfc9a5e5aefe87d85df5433641e946e3fa82d))
+* **push-guard:** hold a push a runner or interpreter body runs unread ([df01571](https://github.com/Wintersta7e/decision-spec-plan/commit/df01571a66cc2c9a8bb7f2ab7e5c6507376cd472))
+* **push-guard:** hold pushes hidden in shell values, narrow two holds ([20b936d](https://github.com/Wintersta7e/decision-spec-plan/commit/20b936d87610a21600a27fc6ca10370874980a93))
+* **push-guard:** narrow the git -C hold to a plain push check ([960fec5](https://github.com/Wintersta7e/decision-spec-plan/commit/960fec5faac8b4b1a836581eb5193fca83b3ef62))
+* **push-guard:** narrow the push-word hold to text that can run ([d4be3ec](https://github.com/Wintersta7e/decision-spec-plan/commit/d4be3ec6be078c3d4bd5d33f6ec4e6252ed72efc))
+* **report,route-state:** read a lane only from the route's own facts ([9fe9e2d](https://github.com/Wintersta7e/decision-spec-plan/commit/9fe9e2d9b8b4473aa17720caba0e332a240078c4))
+* **report,scope-check:** narrow the base hold to moves the route shares ([0ec51da](https://github.com/Wintersta7e/decision-spec-plan/commit/0ec51da3f44d3b76461a21ddac5f0b8ae403d1bc))
+* **report:** flag a route handoff past 12 KB, not 40 ([ed3a906](https://github.com/Wintersta7e/decision-spec-plan/commit/ed3a906debcfe67b69ec83598e2c219336e85499))
+* **route-state:** name the handoff size the report flags ([da193af](https://github.com/Wintersta7e/decision-spec-plan/commit/da193af38e22b743843faf5446bd7eeff1e4d4ba))
+* **shell_cmd,push_guard:** count lead-edit writes only in shell code ([5de6c2a](https://github.com/Wintersta7e/decision-spec-plan/commit/5de6c2ab5c5b9da045fbf08da220e5fafca84d74))
+* **transcript:** count only the host's answer forms as the user's words ([10f3525](https://github.com/Wintersta7e/decision-spec-plan/commit/10f3525fcbaf7fb7a8acfaedfc932f36a4bc97b1))
+
 ## [1.8.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.7.0...v1.8.0) (2026-12-01)
 
 
