@@ -2726,7 +2726,7 @@ class _Walk:
         config_env = self.seen.config_env or self.seen.git_env
         lost = False
         out: list[tuple[Cmd, str, bool, bool, list[str]]] = []
-        for kind, c in found:
+        for i, (kind, c) in enumerate(found):
             if kind == "open":
                 stack.append((stack[-1][0], dict(stack[-1][1])))
                 continue
@@ -2749,10 +2749,17 @@ class _Walk:
             run = "lost" if lost else self._dispatch(c, here)
             if run == "cd":
                 to = next((w for w in c.words[1:] if w.text not in ("-L", "-P")), None)
+                # read as _cd reads a plain `cd` the command runs first
+                fresh = i == 0 and self.plain
                 new = (
                     None
                     if to is None or to.text in ("-", "--")
-                    else value_of(to, env, ifs=self.seen.ifs)
+                    else value_of(
+                        to,
+                        env,
+                        ifs=odd_ifs(env) if fresh else self.seen.ifs,
+                        fresh=fresh,
+                    )
                 )
                 new = new and cd(here, new, self.made)
                 lost = new in (None, MISSING_DIR)
