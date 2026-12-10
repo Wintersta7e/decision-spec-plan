@@ -5,12 +5,10 @@ A grant is matched on a concrete repository: the canonical `host[:port]/path` of
 URL, with no scheme, user, default port or `.git`; a local path names no repository.
 """
 
-import tomllib
 from typing import cast
 
 import support
 
-PYPROJECT = support.PLUGIN.parents[1] / "pyproject.toml"
 VERB_COUNT = 18  # the closed set of outward verbs
 
 # (url, canonical form): one row per URL syntax git reads
@@ -68,10 +66,7 @@ class Layers(support.Sandbox):
 
     def test_layer(self) -> None:
         """Grants sits alone between the activate… and commands… layers; TID253."""
-        tool = cast(
-            "dict[str, dict[str, object]]",
-            tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"],
-        )
+        tool = support.pyproject_tool(self)
         contracts = cast("list[dict[str, object]]", tool["importlinter"]["contracts"])
         layers = next(
             cast("list[str]", c["layers"])

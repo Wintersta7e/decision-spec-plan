@@ -12,7 +12,6 @@ import re
 import shutil
 import tempfile
 import time
-import tomllib
 import unittest
 from typing import TYPE_CHECKING, ClassVar, cast
 from unittest import mock
@@ -1832,9 +1831,7 @@ class PushWordFlow(support.Route):
             and re.search(r"python|node", ast.unparse(n.value))
         ]
         self.ok("no module pattern naming an interpreter", not tables, tables)
-        pyproject = support.PLUGIN.parents[1] / "pyproject.toml"
-        text = pyproject.read_text(encoding="utf-8")
-        tool_table = cast("dict[str, dict[str, object]]", tomllib.loads(text)["tool"])
+        tool_table = support.pyproject_tool(self)
         contracts = cast(
             "list[dict[str, object]]", tool_table["importlinter"]["contracts"]
         )
@@ -1851,7 +1848,7 @@ class PushWordFlow(support.Route):
             self.skipTest("lint-imports is not on PATH; the arch gate runs it")
         r = self.run_(
             [tool, "--no-cache"],
-            cwd=pyproject.parent,
+            cwd=support.PYPROJECT.parent,
             env={"PYTHONPATH": str(support.SCRIPTS)},
             merge=True,
         )
