@@ -7,9 +7,9 @@ export COVERAGE_FILE ?= $(or $(TMPDIR),/tmp)/dsp-coverage$(subst /,-,$(CURDIR))/
 # branch coverage measured 93.74% on 3c70cb6, 94.40% on b1678a6 (2026-11-11); only ever raised
 COV_MIN := 94
 
-.PHONY: check static fmt lint types arch deps dead workflows test cov
+.PHONY: check static fmt lint types arch deps dead workflows test cov installed
 
-check: static cov
+check: static cov installed
 
 static: fmt lint types arch deps dead workflows
 
@@ -45,3 +45,8 @@ cov:
 	coverage run -m pytest
 	coverage combine -q
 	coverage report --fail-under=$(COV_MIN)
+
+# the suite as an installed plugin runs it: no pyproject.toml, no repo around it; a fresh
+# private temp dir, so no other user can plant a file the suite would run
+installed:
+	d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && cp -R "$(SKILL)" "$$d"/ && cd "$$d" && python3 -m pytest -q -p no:cacheprovider "$(notdir $(SKILL))/tests"
