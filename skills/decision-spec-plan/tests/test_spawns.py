@@ -9,7 +9,6 @@ reading. The commit and config checks read the spawn calls of a body too.
 import ast
 import re
 import shlex
-import tomllib
 from typing import cast
 
 import shell_cmd
@@ -17,7 +16,6 @@ import support
 from dsp_route import commands, spawns
 from dsp_route.spawns import Spawned
 
-PYPROJECT = support.PLUGIN.parents[1] / "pyproject.toml"
 GH = "gh release create v1"
 GH_LIST = "['gh','release','create','v1']"
 DATA = Spawned("data")
@@ -458,10 +456,7 @@ class Shape(support.Sandbox):
 
     def test_layer(self) -> None:
         """Spawns is alone in a layer below commands and above common; imports none."""
-        tool = cast(
-            "dict[str, dict[str, object]]",
-            tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"],
-        )
+        tool = support.pyproject_tool(self)
         contracts = cast("list[dict[str, object]]", tool["importlinter"]["contracts"])
         layers = next(
             cast("list[str]", c["layers"])

@@ -14,7 +14,6 @@ import re
 import shutil
 import subprocess
 import time
-import tomllib
 from pathlib import Path
 from typing import cast
 
@@ -26,7 +25,6 @@ from test_gate_rulings import REFUSED, SID, asked, ended, question, stamp, typed
 from test_route_budget import teammate_idle
 from test_route_grants import answer_line
 
-PYPROJECT = support.PLUGIN.parents[1] / "pyproject.toml"
 HEADS = 5  # the HEADs the parallel records go to, two seats each
 CAP = 3  # the rounds a cycle has before the user is asked
 DENIED = "deny:review round 4 on main"
@@ -178,10 +176,7 @@ class ReviewRounds(Rounds):
         self.touch(verdict, -200)
         got_stem = rounds.review_dispatch(message, planning)
         self.ok("a message to an open round's seat: none", got_stem is None, got_stem)
-        tool = cast(
-            "dict[str, dict[str, object]]",
-            tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"],
-        )
+        tool = support.pyproject_tool(self)
         contracts = cast("list[dict[str, object]]", tool["importlinter"]["contracts"])
         layers = next(
             cast("list[str]", c["layers"])

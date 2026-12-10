@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
@@ -52,6 +53,8 @@ from dsp_route.common import RegistryEntry, route_slug
 TESTS = Path(__file__).resolve().parent
 PLUGIN = TESTS.parent
 SCRIPTS = PLUGIN / "scripts"
+# at the repo root: an installed copy ships the plugin folder alone, without it
+PYPROJECT = PLUGIN.parents[1] / "pyproject.toml"
 RS = SCRIPTS / "route_state.py"
 GUARD = SCRIPTS / "push_guard.py"
 PY = sys.executable
@@ -112,6 +115,14 @@ def jline(obj: object) -> str:
 def jstr(text: str) -> str:
     """A string as `jq -Rs . <<<"$text"` quotes it: the here-string adds a newline."""
     return json.dumps(text + "\n", ensure_ascii=False)
+
+
+def pyproject_tool(case: unittest.TestCase) -> dict[str, dict[str, object]]:
+    """The repo's `pyproject.toml` [tool] table; skips `case` in an installed copy."""
+    if not PYPROJECT.is_file():
+        case.skipTest("no pyproject.toml: an installed copy ships the plugin alone")
+    text = PYPROJECT.read_text(encoding="utf-8")
+    return cast("dict[str, dict[str, object]]", tomllib.loads(text)["tool"])
 
 
 def ts(offset: float) -> str:
