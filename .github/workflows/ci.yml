@@ -52,6 +52,24 @@ jobs:
       - name: Hook and checker suite, random order, branch coverage gate
         run: make cov
 
+  installed:
+    name: installed-copy suite
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: pip install -r requirements-dev.txt
+      - name: The suite from the plugin folder alone, outside the repo
+        run: make installed
+
   secrets:
     name: secret scan
     runs-on: ubuntu-latest
@@ -85,7 +103,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [static, tests, secrets, advisories]
+    needs: [static, tests, installed, secrets, advisories]
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 5

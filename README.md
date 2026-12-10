@@ -386,15 +386,17 @@ evidence for that rule is in this log.
 
 ```
 pip install -r requirements-dev.txt   # the pinned tools; the plugin itself needs none
-make check                            # make static, then make cov
+make check                            # make static, make cov, then make installed
 make static                           # format, lint, types, architecture, dependencies, dead code, workflows
 make cov                              # the suite under branch coverage, failing below its floor
+make installed                        # the suite from a temp copy of the plugin folder alone, as installed
 python3 -m pytest skills/decision-spec-plan/tests   # the suite alone; tests the copy it sits in
 ```
 
 The suite builds throwaway repositories and points `HOME` at a temp directory, so it never touches
-your projects or your Claude configuration. On every push and pull request CI runs `make static` on
-Python 3.12 and `make cov` on 3.11 and 3.12, plus a secret scan and a dependency-advisory scan.
+your projects or your Claude configuration. On every push and pull request CI runs `make static` and
+`make installed` on Python 3.12 and `make cov` on 3.11 and 3.12, plus a secret scan and a
+dependency-advisory scan.
 Releases are cut from the Conventional Commits history, so each one's version and changelog follow
 the commits it carries.
 
