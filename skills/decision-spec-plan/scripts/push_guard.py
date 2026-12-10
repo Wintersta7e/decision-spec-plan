@@ -1592,15 +1592,16 @@ def split_command(ws: Sequence[Word], env: Env, *, ifs: bool) -> list[Word]:
     return out + [resolved(w, env, ifs=ifs) for w in rest]
 
 
-def value_of(word: Word, env: Env, *, ifs: bool) -> str | None:
+def value_of(word: Word, env: Env, *, ifs: bool, fresh: bool = False) -> str | None:
     """Return word's value, None when bash may split, glob or drop it.
 
     An unquoted expansion whose value is empty or holds a blank or glob character;
     None as well for a word that reads a variable or `~` while one may be set where
-    the walk cannot see it (ifs: written_unseen), or whose text may (_known).
+    the walk cannot see it (ifs: written_unseen), or whose text may (_known; fresh as
+    it takes it).
     """
     unseen = ifs and _names(word) != []
-    value = word.expand(env) if _known(word) and not unseen else None
+    value = word.expand(env) if _known(word, fresh=fresh) and not unseen else None
     if (
         value is not None
         and not word.static
@@ -1628,12 +1629,14 @@ def _names(word: Word) -> list[str] | None:
     return names
 
 
-def _known(word: Word) -> bool:
+def _known(word: Word, *, fresh: bool = False) -> bool:
     """Whether the walk knows each variable word reads (values_known).
 
     Read from the text the word was scanned from; `~` reads HOME, and `~user` is not
     known; nor is `$_`, which every command sets to its last word, or `$PWD`, which
-    each `cd` sets. A word built from a value has no such text and keeps its reading.
+    each `cd` sets. A word built from a value has no such text and keeps its reading;
+    a fresh one, of the part the command runs first, reads the hook's values whatever
+    the text does after it.
     """
     if word.source is None:
         return True
@@ -1641,7 +1644,7 @@ def _known(word: Word) -> bool:
     return names == [] or (
         names is not None
         and not {"_", "PWD"} & set(names)
-        and values_known(word.source)
+        and (fresh or values_known(word.source))
     )
 
 
@@ -1747,17 +1750,17 @@ SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "\n"})
 def values_known(text: str) -> bool:
     """Whether text's variables, IFS included, hold only what its assignments give.
 
-    Only when no part of it can rewrite one: the text names no IFS and holds no
-    REWRITES, each part is a plain `NAME=word` or a simple command that sets no
-    variable (_quiet), and each redirect is one that names none (_quiet_redirect). A
-    list of the commands that write a variable never closes: on a line of any other
-    shape every value is unknown.
+    Only when no part of it can rewrite one: the text names no IFS, its shell code
+    (_code) holds no REWRITES, each part is a plain `NAME=word` or a simple command that
+    sets no variable (_quiet), and each redirect is one that names none
+    (_quiet_redirect). A list of the commands that write a variable never closes: on a
+    line of any other shape every value is unknown.
     """
     if re.search(r"\bIFS\b", " ".join([text, *(w.text for w in words(text))])):
         return False
-    if REWRITES.search(text):
-        return False
     tokens: list[Token] = [*scan(text)[0], ";"]
+    if REWRITES.search(_code(tokens)):
+        return False
     pairs = list(itertools.pairwise(tokens))
     if not all(
         isinstance(to, Word) and _quiet_redirect(op, to)
@@ -1777,6 +1780,28 @@ def values_known(text: str) -> bool:
         else:
             part = []
     return True
+
+
+def _code(tokens: Iterable[Token]) -> str:
+    """Return the text of tokens bash reads as code, where a REWRITES match can write.
+
+    Each word's unquoted text and expansions, an array's elements' too, and the body of
+    a heredoc that expands; operators joined with nothing between, as `((` is scanned
+    as two. Quoted text and a quoted heredoc's body are data.
+    """
+    out: list[str] = []
+    for t in tokens:
+        if not isinstance(t, Word):
+            out.append(t)
+            continue
+        out.extend(
+            "".join(s for kind, s in w.parts if kind != "q")
+            for w in [t, *(t.array or [])]
+        )
+        if t.heredoc is not None and t.expands:
+            out.append(t.heredoc)
+        out.append(" ")
+    return "".join(out)
 
 
 def _quiet(part: Sequence[Word]) -> bool:
@@ -1833,7 +1858,29 @@ def written_unseen(command: str, env: Env) -> bool:
     When the command's values are not known (values_known), or the hook's own IFS is
     not the default.
     """
-    return not values_known(command) or env.get("IFS", " \t\n") != " \t\n"
+    return not values_known(command) or odd_ifs(env)
+
+
+def odd_ifs(env: Env) -> bool:
+    """Whether env's IFS is set to other than bash's default."""
+    return env.get("IFS", " \t\n") != " \t\n"
+
+
+def plain_first(command: str, found: Sequence[Event]) -> bool:
+    """Whether found's first event is a plain simple command command's text starts with.
+
+    Its words are all the text holds up to the first list or pipe operator, so no
+    function, loop, group, subshell, `if` or `case` holds it: a body may run after any
+    later part, a loop again. It has no assignment, wrapper or redirect of its own.
+    """
+    c = found[0][1] if found else None
+    if not isinstance(c, Cmd) or c.assigns or c.via or c.redirects:
+        return False
+    head = itertools.takewhile(
+        lambda t: isinstance(t, Word) or t not in SEPARATORS, scan(command)[0]
+    )
+    spans = [(t.start, t.end) if isinstance(t, Word) else None for t in head]
+    return spans == [(w.start, w.end) for w in c.words]
 
 
 def _unquoted(word: Word) -> bool:
@@ -2523,6 +2570,10 @@ class _Walk:
         # each shell's directory, its variables, and (dir,) where a `cd` that failed
         # left it
         self.stack: list[Frame] = [(cwd, self.state.env, None)]
+        # whether the command's first part is a plain top-level one (plain_first), and
+        # whether the part walked is it: nothing ran before it that could write a value
+        self.plain: bool = depth == 0 and plain_first(command, self.found)
+        self.fresh: bool = False
         # a child walk (a script, a runner's words, a spawned line) keeps its parent's
         self.pushing: bool = self.state.pushing or self._pushing(
             command, self.found, cwd
@@ -2531,7 +2582,8 @@ class _Walk:
 
     def walk(self) -> list[Push]:
         """Return each push the command runs; the state records where it ends."""
-        for kind, c in self.found:
+        for i, (kind, c) in enumerate(self.found):
+            self.fresh = i == 0 and self.plain
             if kind == "open":
                 here, env, failed = self.stack[-1]
                 self.stack.append((here, dict(env), failed))
@@ -2863,18 +2915,20 @@ class _Walk:
             self.pushes.append(Push(dir=here, form="a script the command computes"))
         return inner.dir if sourced and text is not None else here
 
-    def _hidden(self, word: Word, env: Env) -> bool:
+    def _hidden(self, word: Word, env: Env, *, fresh: bool = False) -> bool:
         """Whether word reads a value the walk would know but for a write it cannot see.
 
-        While any variable may be set unseen (Seen.ifs), or one word reads is set by a
+        While any variable may be set unseen (Seen.ifs; for a fresh word, of the part
+        the command runs first, only the hook's own IFS), or one word reads is set by a
         builtin or the like (_known); `~` reads HOME. Not one whose value the walk
         cannot compute anyway: each name it reads holds a command's output (`X=$(ls);
         $X`).
         """
         names = _names(word)
+        ifs = odd_ifs(env) if fresh else self.seen.ifs
         return (
             names != []
-            and (self.seen.ifs or not _known(word))
+            and (ifs or not _known(word, fresh=fresh))
             and (names is None or any(env.get(n, "") is not None for n in names))
         )
 
@@ -3082,18 +3136,22 @@ class _Walk:
             (w for w in cmd.words[1:] if w.text not in ("-L", "-P", "--")), None
         )
         moved_to: bool | None = True  # whether the `cd` succeeds; None: it may not have
+        # a plain `cd` the command runs first runs before any part can write a value:
+        # only the hook's own IFS may differ
+        fresh = self.fresh
+        ifs = odd_ifs(env) if fresh else self.seen.ifs
         # OLDPWD or HOME, or the value target reads, may be set where the walk cannot
         # see it: any directory
-        unseen = self.seen.ifs if target is None else self._hidden(target, env)
+        unseen = ifs if target is None else self._hidden(target, env, fresh=fresh)
         if target is not None and target.text == "-":
             # where the last `cd` left; None before any
-            new = None if self.seen.ifs else env.get("OLDPWD")
-            unseen = self.seen.ifs
+            new = None if ifs else env.get("OLDPWD")
+            unseen = ifs
         else:
             to = (
-                (None if self.seen.ifs else env.get("HOME"))
+                (None if ifs else env.get("HOME"))
                 if target is None
-                else value_of(target, env, ifs=self.seen.ifs)
+                else value_of(target, env, ifs=ifs, fresh=fresh)
             )
             unseen = unseen and to is None
             new = cd(here, to, self.made)

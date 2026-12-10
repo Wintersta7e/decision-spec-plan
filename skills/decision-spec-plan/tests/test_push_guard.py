@@ -1754,6 +1754,72 @@ class PushWordFlow(support.Route):
         ):
             _ = self.guard(0, self.R, cmd)
 
+    def test_home_cd_reads_home(self) -> None:
+        """A `cd ~` that runs first goes where HOME says, whatever the line does next.
+
+        Nothing has run yet that could write HOME or IFS, so a later substitution, loop
+        or backtick leaves the directory known; quoted text is data. A `cd ~` after a
+        part that may write HOME, or with a prefix or loop that sets it, still holds.
+        """
+        for cmd in (
+            "cd ~/p && X=$(date) && echo $X",
+            "cd $HOME/p && X=$(date) && echo $X",
+            "cd ~/p && for f in a b; do echo $f; done",
+            "cd ~/p && echo `date`",
+            "cd ~/p && python3 - <<'E'\nprint('`x`')\nE",
+            "true; cd ~/p && echo '`date`' 'a((b' && ls",
+        ):
+            _ = self.guard(0, self.R, cmd)
+        for cmd in self.HOME_HELD:
+            _ = self.guard(HELD, self.R, cmd)
+
+    HOME_HELD: ClassVar[tuple[str, ...]] = (
+        "read HOME < f; cd ~ && bash ship.sh",
+        "cd ~ && read HOME < f; cd ~ && bash ship.sh",
+        'eval "$S"; cd ~ && bash ship.sh',
+        "X=`date`; cd ~ && bash ship.sh",
+        "cat <<E\n`date`\nE\ncd ~ && bash ship.sh",
+        "for HOME in a; do cd ~ && bash ship.sh; done",
+        "HOME=$(cat f) cd ~ && bash ship.sh",
+        'true; echo "$((HOME=1))"; cd ~ && bash ship.sh',
+        "A=($((HOME=1))); cd ~ && bash ship.sh",
+        "cat <<E\n$((HOME=1))\nE\ncd ~ && bash ship.sh",
+        "true; (( HOME=1 )); cd ~ && bash ship.sh",
+    )
+
+    def test_home_cd_wrapped_holds(self) -> None:
+        """Only a plain top-level `cd` the line runs first reads the hook's HOME.
+
+        A `cd` in a function body runs when the function is called, after what the line
+        does before; one in a loop, group, subshell or `if` may run again or after a
+        part that writes HOME; one with a redirect of its own may expand it first. Each
+        such row holds, alone and wrapped in each compound command.
+        """
+        rows = (
+            *self.HOME_HELD,
+            "function f { cd ~ && bash ship.sh; }; read HOME < f; f",
+            "f() { cd ~ && bash ship.sh; }; read HOME < f; f",
+            "for i in 1 2; do cd ~ && bash ship.sh; read HOME < f; done",
+            "while :; do cd ~ && bash ship.sh; read HOME < f; done",
+            "{ cd ~; read HOME < f; cd ~ && bash ship.sh; }",
+            "cd ~ <<E && bash ship.sh\n$((HOME=1))\nE",
+            "cd ~ 2>${HOME:=x} && bash ship.sh",
+            'cd ~ < "$(read HOME < f)" && bash ship.sh',
+        )
+        wraps = (
+            "{}",
+            "function f {{ {}\n}}; f",
+            "f() {{ {}\n}}; f",
+            "for i in 1 2; do {}\ndone",
+            "while :; do {}\ndone",
+            "{{ {}\n}}",
+            "( {}\n)",
+            "if :; then {}\nfi",
+        )
+        for row in rows:
+            for wrap in wraps:
+                _ = self.guard(HELD, self.R, wrap.format(row))
+
     def test_stdin_bodies(self) -> None:
         """AC-P14-3-22: a program an interpreter reads on stdin that pushes is held.
 
