@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.9.1](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.9.0...v1.9.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **push-guard:** read a body after a first cd ~ as data ([af4c129](https://github.com/Wintersta7e/decision-spec-plan/commit/af4c1298575815377844229301a928a84ad06b03))
+* **push-guard:** read a first cd's HOME whatever the line does next ([140b7b5](https://github.com/Wintersta7e/decision-spec-plan/commit/140b7b53b0534513e13a6fc49dc5b358e75a30d3))
+
 ## [1.9.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.8.0...v1.9.0) (2026-12-09)
 
 
