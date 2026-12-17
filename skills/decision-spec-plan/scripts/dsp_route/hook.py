@@ -15,7 +15,7 @@ import pathlib
 import sys
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from . import common
 from .common import (
@@ -277,44 +277,73 @@ def _outward_hold(event: Mapping[str, object], entry: RegistryEntry) -> int | No
     held = checked(outward, event, entry)
     if held is None or held.state != "outward":
         return None
-    if not event.get("agent_id") and checked(_granted, event, entry, held):
-        return None
+    if not event.get("agent_id"):
+        # "" covered; a raise (checked's None) asks the held part, never passes it
+        ask = checked(_granted, event, entry, held)
+        if ask == "":
+            return None
+        held = ask or held
     return _outward(event, held.kind, held.part, held.reason)
 
 
-def _granted(event: Mapping[str, object], entry: RegistryEntry, held: "Held") -> bool:
-    """Return whether a live grant covers the held part, telling and logging its use.
+# the class a held part's text names, by the verb of its uncovered action
+VERB_KINDS = {"delete-ref": "O3", "http-write": "O4"}
 
-    With no live grant no action is read: reading one runs git. Each covering grant is
-    checked again against its session's transcript (activate.grant_stands), once a run
-    and never kept: the marker is a plain file, and a grant written into it by hand
-    never passed `--grant`. No permission decision is printed, so the user's own ask
-    rules still apply to the call.
+
+def _granted(
+    event: Mapping[str, object], entry: RegistryEntry, held: "Held"
+) -> "Held | Literal['']":
+    """Return "" when live grants cover every outward part, else the part to ask.
+
+    Covered: one line names each part with its grants and the user's words, and each
+    action's use is logged. Else the first part whose action is not read or not
+    covered, or whose grant does not stand, is asked: held itself when it is the held
+    part or names no action, else its excerpt with the class of its verb (VERB_KINDS,
+    else O1). With no live grant no action is read: reading one runs git. Each covering
+    grant is checked again against its session's transcript (activate.grant_stands),
+    once a run and never kept: the marker is a plain file, and a grant written into it
+    by hand never passed `--grant`. No permission decision is printed, so the user's
+    own ask rules still apply to the call.
     """
     from . import grants
     from .activate import grant_stands
-    from .outward import bash_call, held_action
+    from .outward import bash_call, held_actions
 
     path = pathlib.Path(str(entry.get("marker") or ""))
     marker = common.read_marker(path) or {}
     if not grants.live(marker):
-        return False
+        return held
     cwd = bash_call(event)[1]
-    action = held_action(held, cwd)
-    ids = grants.covered([action], marker)
-    if action is None or ids is None:
-        return False
-    covering = [g for g in grants.live(marker) if g.get("id") in ids]
-    if not all(grant_stands(g, marker, path, cwd or ".") for g in covering):
-        return False
-    quotes = [str(g.get("quote")) for g in covering]
+    rows = held_actions(held, cwd)
+    if rows is None:
+        return held
+    live = grants.live(marker)
+    told: dict[str, list[str]] = {}
+    for excerpt, action in rows:
+        ids = grants.covered([action], marker) if action else None
+        covering = [g for g in live if g.get("id") in (ids or [])]
+        if not ids or not all(
+            grant_stands(g, marker, path, cwd or ".") for g in covering
+        ):
+            if action is None or excerpt == held.part:
+                return held
+            kind = VERB_KINDS.get(action.verb, "O1")
+            return held._replace(kind=kind, part=excerpt, reason="")
+        named = told.setdefault(excerpt, [])
+        named += [i for i in ids if i not in named]
+    ids = list(dict.fromkeys(i for found in told.values() for i in found))
+    quotes = [str(g.get("quote")) for g in live if g.get("id") in ids]
+    parts = ", ".join(f"`{p}` is granted by {', '.join(i)}" for p, i in told.items())
     emit(
         "PreToolUse",
-        f"route_state.py (hook): `{held.part}` is granted by {', '.join(ids)} "
-        f'("{"; ".join(quotes)}") — no ask; the user\'s own ask rules still apply',
+        f'route_state.py (hook): {parts} ("{"; ".join(quotes)}") — no ask; the '
+        "user's own ask rules still apply",
     )
-    grants.record_use(path, str(marker.get("run") or ""), ids, action)
-    return True
+    run = str(marker.get("run") or "")
+    for _, action in rows:  # one use line per act, naming the grants that cover it
+        if action is not None:
+            grants.record_use(path, run, grants.covered([action], marker) or [], action)
+    return ""
 
 
 def _review(event: Mapping[str, object], entry: RegistryEntry) -> int | None:
@@ -420,16 +449,23 @@ def _pre_tool_use(
         ):
             return deny(held)
     if event.get("tool_name") == "Bash":
-        from .holds import setup_line
-
-        def setup() -> str | None:
-            """Return setup_line for the repository the marker's route names."""
-            route = route_args(load_json(pathlib.Path(entry["marker"])))
-            return setup_line(event, route.repo or route.planning_dir)
-
-        if line := checked(setup):
-            emit("PreToolUse", line)
+        _lead_bash_lines(event, entry)
     return _lead_dispatch(event, session, entry)
+
+
+def _lead_bash_lines(event: Mapping[str, object], entry: RegistryEntry) -> None:
+    """Emit the lines on the lead's Bash call: its setup line, then its wait line."""
+    from .holds import setup_line, wait_line
+
+    def setup() -> str | None:
+        """Return setup_line for the repository the marker's route names."""
+        route = route_args(load_json(pathlib.Path(entry["marker"])))
+        return setup_line(event, route.repo or route.planning_dir)
+
+    if line := checked(setup):
+        emit("PreToolUse", line)
+    if line := checked(wait_line, event):
+        emit("PreToolUse", line)
 
 
 def _agent_pre_tool_use(

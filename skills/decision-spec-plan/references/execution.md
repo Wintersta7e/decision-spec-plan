@@ -290,6 +290,28 @@ line newer than its start: read the line's `running=` and the log's last line, t
 step known to run long — or stop the gate with `kill <pid>`, its `pid=` field, and treat the gate
 as red with the reason named; never stop it on the line alone.
 
+**While a job or an agent runs.** Once your gate, a CI watch or any long run is in the
+background, or your agents are dispatched, no turn ends or waits while work the route can do
+remains. Independent work is an item of this route that needs neither the running job's result
+nor an awaited answer, shares no file with the running job or a running agent, raises no new ask
+of the user, dispatches no `exec-` group past the granted budget and starts no CPU-heavy process
+here. Take it in this order: a returned agent's work to rule; the next ready item's harvest,
+preflight or plan review by read-only agents; a ready lane ("Offer every unblocked lane at once",
+above); the planning files; a parked item, dispatched as a group. Never, beside a running job: a
+build, suite, benchmark, mutation or fuzz run, install or container build of your own
+(`failure-modes` F68, F100); an edit, commit or checkout in a tree a running gate reads
+(`gate.py` records `sha=` and `dirty=` once, at its start) or in a file a running agent writes; a
+watch beyond the one wait loop; a rerun of a gate that passed on that SHA; debugging the plugin —
+a hold you think false goes to your ask queue while the other lanes run, never debugged inside a
+route on another project. With nothing left, end the turn naming what you wait on and what wakes
+it. The hook's lines say where work belongs: a resumed session no route registered, in a
+repository with a route's marker, is told the route and its `--activate` command; after `--end`,
+the next prompt is told once that review fixes on the route's change re-activate the route and go
+to an `exec-` group; your `npm`, `make setup` or `./setup*` run in the main checkout, or your
+foreground `gate.py` run on it (its `--repo`, else the directory it runs in), is told that
+execution belongs to an `exec-` group in a lane worktree; and each call you run in the background
+is told to take the route's next independent item until it ends.
+
 **Below L, a review the user asks for may be the pre-push pair** (`prompts.md`, the pre-push pair) in place of the
 seven sins below — the user picks. It never runs unasked. When the request names neither, ask once:
 "Review with the pre-push pair (two seats, ≈2M) or the full seven sins?" The hook turns the push hold on at the
@@ -337,10 +359,19 @@ first-proposed fix that would have crashed at every launch (`failure-modes` F70)
 closed, a release: ask for each when it happens, unless the user's own words granted it — an
 earlier answer authorizes only what its option named. Record a grant before you act on it:
 `route_state.py <planning-dir> --phase <P> --activate --grant outward <scope> --quote '<their
-words>'`, scope `[<remote>:]<verb>[,<verb>…]<target>` (`@<ref>`, `!<n>`, `#<n>`), or
-`--grant budget <F>M|standing` for spend (above); it lasts until `--end`, and `--grant-drop G<n>`
-drops one the user withdraws. When `--grant` refuses the quote, ask the user one question that
-proposes the grant and record it from their answer. The hook lets the lead's outward action that
+words>'`, or `--grant budget <F>M|standing` for spend (above), in the grammar `--help` prints:
+`outward [<remote>:]<verb>[,<verb>…]<target>[,<target>…]: @<ref-or-glob> for push,
+force-push, tag-push, delete-ref, ci-run, release, mr-create; !<n>, #<n> (kept as !<n>) or
+@<branch-or-glob> for mr-edit, mr-comment, mr-approve, mr-merge, mr-close; #<n> or
+@<branch-or-glob> for issue-edit, issue-comment, issue-close; none for issue-create; one @<path>
+for api-write, one @<host[:port]>/<path> for http-write; a list holds targets of one sigil;
+spaces around a comma are ignored. budget <F>M, <F> (read as <F>M) or standing.` A grant lasts
+until `--end`, and `--grant-drop G<n>` drops one the user withdraws. A pull request has two
+names, `!<n>` and `@<branch>`, and no forge read ties them: a grant on one does not cover the
+other. When `--grant` refuses the quote, ask the question `--grant` prints, as the last
+paragraph of your message, and run `--grant` again with their whole reply as the quote. A bare
+yes to that one yes/no question grants exactly the steps it names; a reply that narrows or adds a
+word, or a doubt word anywhere in your message, grants nothing by the reply. The hook lets the lead's outward action that
 a live grant covers exactly through with a line naming the grant, and logs each use; the report
 lists the grants with their uses. A push's verbs are `push`, `force-push` and `tag-push` — a
 remote ref delete is `delete-ref`, never a push grant's — and on a push that passed its checks
@@ -358,15 +389,9 @@ PRs with `--delete-branch`, unasked, 16 minutes after the user's last answer (`f
 
 **The user's "stop asking" hands you every call that is neither budget nor outward**: you rule
 each one yourself. It never licenses `--end`, a guard bypass or the lead doing a group's work; a
-guard in the target's own tooling stays the user's call; and no turn ends or waits while work the
-route can do remains: when one item blocks, start the next independent item's harvest; at a phase end with
-the next phase's work already named, start its next stage; a hold you think false goes to your
-ask queue while the other lanes run — never debug the plugin inside a route on another project.
-The hook's lines say where work belongs: a resumed session no route registered, in a repository
-with a route's marker, is told the route and its `--activate` command; after `--end`, the next
-prompt is told once that review fixes on the route's change re-activate the route and go to an
-`exec-` group; the lead's `npm`, `make setup`, `./setup*` or `gate.py` run in the main checkout
-is told that execution belongs to an `exec-` group in a lane worktree.
+guard in the target's own tooling stays the user's call. When one item blocks, start the next
+independent item (**While a job or an agent runs**, above); at a phase end with the next phase's
+work already named, start its next stage.
 
 **CI**, after you push (an outward action — yours and the user's): one background blocking watch
 (`gh run watch <run-id> --exit-status`, or the CI's equivalent) — one notification, no polling loop;

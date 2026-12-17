@@ -75,6 +75,17 @@ ASKED_HOLDS = 'the figure, and "Budget" or the label in its header'
 # of an os.replace'd file saw it briefly missing (1 FileNotFoundError and 2 OSError in
 # about 8,100 reads), and a missed read there splits a live run.
 ABSENT_RETRY_S = 0.02
+# A grant scope's grammar, one text: `--grant`'s help and its refusal carry it whole
+# (grants.SCOPE_GRAMMAR names it beside the parser, which this module cannot import).
+SCOPE_GRAMMAR = (
+    "outward [<remote>:]<verb>[,<verb>…]<target>[,<target>…]: @<ref-or-glob> for push, "
+    "force-push, tag-push, delete-ref, ci-run, release, mr-create; !<n>, #<n> (kept as "
+    "!<n>) or @<branch-or-glob> for mr-edit, mr-comment, mr-approve, mr-merge, "
+    "mr-close; #<n> or @<branch-or-glob> for issue-edit, issue-comment, issue-close; "
+    "none for issue-create; one @<path> for api-write, one @<host[:port]>/<path> for "
+    "http-write; a list holds targets of one sigil; spaces around a comma are ignored. "
+    "budget <F>M, <F> (read as <F>M) or standing."
+)
 
 StrPath = str | os.PathLike[str]
 T = TypeVar("T")
@@ -622,9 +633,9 @@ def parser(description: str | None = None) -> argparse.ArgumentParser:
         nargs=2,
         metavar=("KIND", "SCOPE"),
         help="with --activate and --quote: record what the user's own words grant the "
-        "route — KIND outward with SCOPE [<remote>:]<verb>[,<verb>…]<target> (@<ref>, "
-        "!<n>, #<n>; the remote defaults to the repository's only one), or KIND "
-        "budget with SCOPE <F>M or standing. Kept until --end",
+        "route, KIND then SCOPE: "
+        + SCOPE_GRAMMAR
+        + " The remote defaults to the repository's only one. Kept until --end",
     )
     _ = ap.add_argument(
         "--grant-drop",

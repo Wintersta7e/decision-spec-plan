@@ -11,12 +11,13 @@ import json
 import os
 import re
 import time
+import unicodedata
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple, cast
 
-from . import common
+from . import common, transcript
 
 
 class Action(NamedTuple):
@@ -128,30 +129,247 @@ VERB_WORDS: dict[str, re.Pattern[str]] = {
         "ci-run": _both(
             "run|rerun|retry|trigger", r"\b(?:CI|pipelines?|workflows?|jobs?)\b"
         ),
-        "release": r"\b(?:release|publish)\b",
+        "release": r"\b(?:release|publish)\b|" + _both("cut", r"\bv?\d+(?:\.\d+)+"),
         "api-write": _both("post|put|patch|delete|call", r"\b(?:api|endpoint)\b"),
         "http-write": r"\b(?:post|put|patch|upload|send)\b",
         "budget": r"\b(?:budget|costs?|spend|tokens|ceiling|cap|limit)\b",
     }.items()
 }
-# A sentence that opens with one of these is an order to act.
-ACTIONS = re.compile(
+# Each verb's step in the lead's question (ask_text), its targets written after it.
+# Each opens with an action word (ACTIONS), so the question splits there into steps,
+# and matches its VERB_WORDS.
+STEP_WORDS: dict[str, str] = {
+    "push": "push to branch",
+    "force-push": "force-push branch",
+    "tag-push": "push tag",
+    "delete-ref": "delete ref",
+    "mr-create": "open a pull request from branch",
+    "mr-edit": "edit pull request",
+    "mr-comment": "comment on pull request",
+    "mr-approve": "approve pull request",
+    "mr-merge": "merge pull request",
+    "mr-close": "close pull request",
+    "issue-create": "open an issue",
+    "issue-edit": "edit issue",
+    "issue-comment": "comment on issue",
+    "issue-close": "close issue",
+    "ci-run": "run the CI on branch",
+    "release": "publish release",
+    "api-write": "call the API at",
+    "http-write": "send a request to",
+    "budget": "set the budget to",
+}
+_ACTION = (
     r"(?:force[- ]push|push|tag|delete|remove|create|open|raise|update|edit|change"
     r"|assign|comment|reply|resolve|approve|merge|close|reopen|run|rerun|retry"
-    r"|trigger|release|publish|post|put|patch|upload|send|call)\b",
+    r"|trigger|release|publish|post|put|patch|upload|send|call|cut)"
+)
+# A sentence that opens with one of these is an order to act.
+ACTIONS = re.compile(rf"{_ACTION}\b", re.IGNORECASE)
+# A word that opens with an action, inflected too (`pushes`, `merged`): its stem.
+ACTION_STEM = re.compile(_ACTION, re.IGNORECASE)
+# Where a typed step ends: `,` `;` `and` `then` `, then` `and then`, only where an
+# action word (ACTIONS) follows, so "close PRs #211, #212 and #214" is one step.
+STEP_SPLIT = re.compile(
+    r"\s*(?:,\s*(?:and\s+)?then\b|\band\s+then\b|\bthen\b|\band\b|,|;)\s*"
+    rf"(?={ACTIONS.pattern})",
     re.IGNORECASE,
 )
+# Where a clause of a quote unit may end (_clauses): the joint kept for a rejoin.
+CLAUSE_SPLIT = re.compile(r"([,;:]|\b(?:but|and|while|though)\b)", re.IGNORECASE)
+# A finite or copular verb: after an action word, it makes that word a subject.
+STATEMENT: tuple[str, ...] = (
+    "is", "are", "was", "were", "will", "would", "stays", "remains", "goes", "needs",
+    "has", "have", "can", "should", "must", "may", "gets",
+)  # fmt: skip
+# The words a later clause of an order may open with before its action.
+JOINED = re.compile(r"^(?:(?:then|and|also|now|please)\b[\s,]*)*", re.IGNORECASE)
 # Doubt anywhere in the source record refuses it; `*` ends a word stem.
 CUES: tuple[str, ...] = (
     "not", "n't", "never", "no", "nor", "none", "nothing", "without", "wait", "hold",
-    "stop", "pause", "later", "yet", "until", "unless", "before", "instead", "if I",
-    "when I", "after I", "once I", "ask me", "check with me", "let me", "nicht",
-    "kein*", "nie", "warte*", "später", "erst", "bevor",
+    "held", "waiting", "stop", "pause", "later", "yet", "until", "unless", "before",
+    "instead", "if", "when", "after", "once", "ask me", "check with me", "let me",
+    "skip", "except", "denied", "rejected", "revoked", "pending", "await*",
+    "require*", "need*", "refuse*", "withdrawn", "dont", "cannot", "can't", "won't",
+    "nope", "nein", "nicht", "kein*", "nie", "warte*", "später", "erst", "bevor",
 )  # fmt: skip
+# An approval is a phrase, never the bare word: "still needs your approval" is none.
 PERMISSIONS: tuple[str, ...] = (
     "you can", "you may", "go ahead", "go", "ok", "okay", "feel free", "allowed",
-    "approved", "please", "do it", "ja", "darfst", "mach",
+    "approved", "approval granted", "approval is granted", "you have my approval",
+    "with my approval", "please", "do it", "proceed", "ja", "darfst", "mach",
 )  # fmt: skip
+# "approval[ for <step words>] [is ]granted" closing its unit permits too (rule 3):
+# the gap holds only GAP_WORDS, action words and the scope's targets (_approval).
+APPROVAL_GRANTED = re.compile(
+    r"\bapproval(?:\s+for\s+(?P<gap>.+?))?\s+(?:is\s+)?granted[\s.;!]*$",
+    re.IGNORECASE,
+)
+GAP_WORDS: frozenset[str] = frozenset((
+    "+", ",", "and", "the", "to", "branch", "branches", "tag", "tags", "ref", "refs",
+    "pr", "prs", "mr", "mrs", "pull", "merge", "request", "requests", "issue",
+    "issues", "release", "budget",
+))  # fmt: skip
+# A yes: a sentence that opens with a run of these or PERMISSIONS, then an action
+# (ACTIONS), is an order to act.
+AFFIRM: tuple[str, ...] = (
+    "yes", "yep", "yeah", "yup", "y", "sure", "sounds good", "fine", "agreed",
+)  # fmt: skip
+# The lead's question a bare yes may answer, the whole last paragraph of its text:
+# `Can I <step>[, <step>]*[,] [and <step>] [for this route]?` (check_reply).
+ASK = re.compile(r"Can I (?P<body>[^?]+?)(?: for this route)?\?", re.IGNORECASE)
+# Doubt anywhere in the lead's text or the selected option's description: a choice,
+# an exception or a condition.
+QUESTION_CUES: tuple[str, ...] = (
+    *CUES, "or", "either", "rather", "but", "provided", "assuming", "as soon as",
+    "tomorrow",
+)  # fmt: skip
+# The selected option's description refuses on these too: it declines or narrows.
+OPTION_CUES: tuple[str, ...] = (
+    *QUESTION_CUES, "declin*", "reject*", "deny*", "deni*", "cancel*", "abort*",
+    "discard*", "skip*", "local*", "only", "just", "stays",
+)  # fmt: skip
+# A kind of thing a description's next word names (_unasked): `branch develop`.
+KINDS: frozenset[str] = frozenset((
+    "branch", "branches", "tag", "tags", "ref", "refs", "remote", "pr", "prs", "mr",
+    "mrs", "request", "requests", "issue", "issues",
+))  # fmt: skip
+# A bare yes, the only reply the reply rule reads: case, a trailing `.` or `!` and a
+# trailing ` (Recommended)` ignored. Any other word: rules 1-5 alone decide.
+REPLIES: frozenset[str] = frozenset((
+    "yes", "y", "ok", "okay", "sure", "proceed", "go ahead", "do it", "yes please",
+    "yes, all of it", "ja",
+))  # fmt: skip
+# Each verb's step in the lead's question: its head, then its targets (STEP_TARGETS)
+# and, but on budget and http-write, the step's own remote (`to`/`on [remote] <r>`).
+# A request's or issue's `of branch` head takes branches, its bare head items.
+_PRS = r"(?:pull requests?|PRs?|MRs?|merge requests?)"
+_OF = r"(?P<of> of branch(?:es)?)?"
+STEP_HEADS: dict[str, str] = {
+    "push": r"push to branch(?:es)?|push branch(?:es)?|push",
+    "force-push": r"force[- ]push(?: branch(?:es)?)?",
+    "tag-push": r"push tags?",
+    "delete-ref": r"(?:delete|remove) (?:refs?|branch(?:es)?|tags?)",
+    "mr-create": rf"(?:open|create|raise) an? {_PRS} from branch",
+    "mr-edit": rf"(?:edit|update) {_PRS}{_OF}",
+    "mr-comment": rf"comment on {_PRS}{_OF}",
+    "mr-approve": rf"approve {_PRS}{_OF}",
+    "mr-merge": rf"merge {_PRS}{_OF}",
+    "mr-close": rf"close {_PRS}{_OF}",
+    "issue-create": r"(?:open|create|raise) an issue",
+    "issue-edit": rf"(?:edit|update) issues?{_OF}",
+    "issue-comment": rf"comment on issues?{_OF}",
+    "issue-close": rf"close issues?{_OF}",
+    "ci-run": r"(?:run|rerun|trigger) the CI on branch(?:es)?",
+    "release": r"(?:publish|cut) release|publish|release",
+    "api-write": r"call the API at",
+    "http-write": r"send a request to",
+    "budget": r"set the budget to",
+}
+# A step's words that name no target: its action, a kind of thing, a pronoun, a filler.
+UNNAMING: frozenset[str] = frozenset(
+    [
+        "pr",
+        "prs",
+        "mr",
+        "mrs",
+        "merge",
+        "request",
+        "requests",
+        "pull",
+        "issue",
+        "issues",
+        "branch",
+        "branches",
+        "tag",
+        "tags",
+        "ref",
+        "refs",
+        "ci",
+        "pipeline",
+        "pipelines",
+        "workflow",
+        "workflows",
+        "job",
+        "jobs",
+        "api",
+        "endpoint",
+        "force",
+        "it",
+        "its",
+        "them",
+        "their",
+        "they",
+        "this",
+        "that",
+        "these",
+        "those",
+        "the",
+        "a",
+        "an",
+        "both",
+        "all",
+        "each",
+        "every",
+        "any",
+        "my",
+        "your",
+        "our",
+        "me",
+        "you",
+        "us",
+        "of",
+        "on",
+        "to",
+        "for",
+        "with",
+        "from",
+        "into",
+        "in",
+        "at",
+        "by",
+        "now",
+        "then",
+        "also",
+        "too",
+        "again",
+        "here",
+        "there",
+    ]
+)
+# A step's target or remote word: no word that names nothing (UNNAMING), no `onto`,
+# `remote` or `and`; `,` and spaces end it.
+_WORD = (
+    r"(?!(?:"
+    + "|".join(re.escape(w) for w in sorted(UNNAMING | {"onto", "remote", "and"}))
+    + r")(?=[\s,]|$))[^\s,]+"
+)
+# A step of the lead's question as it reads (_read): its head (STEP_HEADS), its
+# targets joined by `,` `and` `, and`, then its own remote.
+STEP_READ: dict[str, re.Pattern[str]] = {
+    verb: re.compile(
+        rf"(?:{head})(?: (?P<targets>{_WORD}(?:(?:,| and|, and) {_WORD})*))?"
+        + (
+            ""
+            if verb in ("budget", "http-write")
+            else rf"(?: (?:to|on) (?:remote )?(?P<remote>{_WORD}))?"
+        ),
+        re.IGNORECASE,
+    )
+    for verb, head in STEP_HEADS.items()
+}
+REPLY_TOKEN = re.compile(r"[\w./#!-]+")
+# a sentence's leading run of AFFIRM and PERMISSIONS words or a "granted", `,` `!` `.`
+# between
+LEAD = re.compile(
+    r"(?:(?:"
+    + "|".join(
+        re.escape(w)
+        for w in sorted((*AFFIRM, *PERMISSIONS, "granted"), key=len, reverse=True)
+    )
+    + r")\b[\s,!.]*)+",
+    re.IGNORECASE,
+)
 # A glob target needs a set of targets in words: one word of each, in one sentence.
 CLASS_WORDS: tuple[tuple[str, ...], tuple[str, ...]] = (
     ("any", "every", "each", "all"),
@@ -170,9 +388,20 @@ PATH_VERBS = frozenset({"api-write", "http-write"})
 GLOB = re.compile(r"[*?\[]")
 ITEM = re.compile(r"[!#](\d+)")
 FIGURE = re.compile(r"\d+(?:\.\d+)?M")
-SENTENCE_END = re.compile(r"(?<=[.!?;])|\n")
+# Two splits: rule 1 cuts a quote coarsely (QUOTE_END) so it never ends inside a word,
+# the rest read finely (SENTENCE_END) so two steps' verbs never share a sentence.
+QUOTE_END = re.compile(r"(?<=[.!?;])(?=\s|$)|\n")
+# after `!?;` always, after `.` unless a digit follows or it joins letters (a host
+# `far.example.net`): `2.2.2` is one word, `no push;merge #5` two sentences
+SENTENCE_END = re.compile(
+    r"(?<=[!?;])|(?<=\.)(?!\d)(?:(?<![A-Za-z-]\.)|(?![A-Za-z]))|\n"
+)
 SHORTEST_HEAD = 2  # a glob's literal head: one character reaches nearly every ref
-BUDGET_SCOPE = "a budget scope is <F>M or standing"
+BUDGET_SCOPE = "a budget scope is <F>M, <F> or standing"
+SCOPE_GRAMMAR = common.SCOPE_GRAMMAR
+# a comma that opens another target: one a sigil follows, spaces around it ignored
+TARGET_COMMA = re.compile(r"\s*,\s*(?=[@!#])")
+BUDGET_FIGURE = re.compile(r"\d+(?:\.\d+)?")
 # an http-write target: `<host[:port]>[/<path>]`
 HOST_TARGET = re.compile(
     r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)"
@@ -183,11 +412,24 @@ DOT_SEGMENT = re.compile(r"(?:^|/|%2f)(?:\.|%2e){1,2}(?:/|%2f|$)", re.IGNORECASE
 REF_NAME = "a ref target is a branch or tag name, refs/heads/<b> or refs/tags/<t>"
 
 
+# The cue word "n't": bound to its verb ("don't"), or with its apostrophe dropped
+# after a verb that contracts so ("dont", "isnt"), never a word that only ends in nt.
+NEGATION = (
+    r"n't\b|\b(?:ai|are|ca|could|did|do|does|had|has|have|is|might|must|need|sha|"
+    r"should|was|were|wo|would)nt\b"
+)
+# Marks typed for an apostrophe: typographic, modifier, fullwidth, prime, grave, acute.
+APOSTROPHES = str.maketrans(
+    dict.fromkeys("\u2018\u2019\u02bc\uff07\u2032\u0060\u00b4", "'")
+)
+
+
 def _words(words: tuple[str, ...]) -> re.Pattern[str]:
     """Return a pattern that finds any of words, word-bounded, in any case."""
     parts = [
-        # a contraction's n't is bound to its verb: "don't" holds it
-        ("" if w.startswith("n'") else r"\b")
+        NEGATION
+        if w == "n't"
+        else r"\b"
         + re.escape(w).replace(r"\*", r"\w*")
         + ("" if w.endswith("*") else r"\b")
         for w in words
@@ -195,19 +437,69 @@ def _words(words: tuple[str, ...]) -> re.Pattern[str]:
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
+def _cue(words: tuple[str, ...], text: str) -> re.Match[str] | None:
+    """Return the first of words (_words) in text, its apostrophes read as `'`.
+
+    The marks are mapped before NFKC, which splits an acute into a space and an
+    accent, and after it, which may make a prime: smart punctuation keeps a no.
+    """
+    plain = unicodedata.normalize("NFKC", text.translate(APOSTROPHES))
+    return _words(words).search(plain.translate(APOSTROPHES))
+
+
 def sentences(text: str) -> list[str]:
-    """Return text's sentences: split after `.` `!` `?` `;` or at a newline."""
+    """Return text's sentences, split at a newline or a stop (SENTENCE_END).
+
+    So a version `2.2.2` or a host `far.example.net` stays one word of one sentence; a
+    stop with no space after it still ends one. The fine split: pairing, doubt, orders.
+    """
     return [s.strip() for s in SENTENCE_END.split(text) if s.strip()]
 
 
+def _quote_units(text: str) -> list[str]:
+    """Return text cut at a newline or a stop before whitespace or the end (QUOTE_END).
+
+    The coarse split, rule 1's only: a quoted run never ends inside a word (`api.v2.`).
+    """
+    return [s.strip() for s in QUOTE_END.split(text) if s.strip()]
+
+
 class Scope(NamedTuple):
-    """What a grant names: its kind, verbs, remote and target as typed."""
+    """What a grant names: its kind, verbs, remote and targets as typed."""
 
     kind: str  # "outward" or "budget"
     verbs: tuple[str, ...]  # ("budget",) for a budget
     remote: str | None  # a named remote; None: the route repository's only one
-    target: str | None  # "@<ref>", "!<n>", "#<n>"; a budget's "<F>M" or "standing"
-    tag: bool = False  # the target was typed `@refs/tags/<t>`: a tag for rule 5
+    # each "@<ref>", "!<n>", "#<n>"; a budget's "<F>M" or "standing"; () for none
+    targets: tuple[str, ...]
+    tag: bool = False  # an `@` target was typed `@refs/tags/<t>`: a tag for rule 5
+
+    @property
+    def target(self) -> str | None:
+        """Return the one target, or None for none or a list of them."""
+        return self.targets[0] if len(self.targets) == 1 else None
+
+
+def mr_item(verb: str, item: str | None) -> str | None:
+    """Return item with `#<n>` read as `!<n>` on a PR verb, else item unchanged.
+
+    One name per request: a grant stores and compares `!<n>` however it was typed.
+    """
+    if item and verb.startswith("mr-") and item.startswith("#"):
+        return f"!{item[1:]}"
+    return item
+
+
+def pairs(scope: Scope) -> list[tuple[str, str]]:
+    """Return scope's (verb, target) pairs, verb-major, a PR item read as `!<n>`.
+
+    A verb without a target (issue-create) pairs with "".
+    """
+    return [
+        (verb, mr_item(verb, target) or "")
+        for verb in scope.verbs
+        for target in scope.targets or ("",)
+    ]
 
 
 def _ref_target(target: str) -> tuple[str, bool] | str:
@@ -255,14 +547,16 @@ def _target_error(verb: str, target: str | None, remote: str | None) -> str | No
 def parse_scope(kind: str, scope: str) -> Scope | str:
     """Return the Scope that scope names, or why it names none.
 
-    budget: `<F>M` or `standing`. outward: `[<remote>:]<verb>[,<verb>…]<target>`; the
-    text before the first `:` is a remote only when it holds no `@`, as a host:port
-    target of http-write does. A ref target is stored by its real name (_ref_target);
-    a write's path names its own destination, so api-write and http-write go alone.
+    The grammar is SCOPE_GRAMMAR. budget: `<F>M`, `<F>` read as `<F>M`, or
+    `standing`. outward: the text before the first `:` is a remote only when it holds
+    no `@`, as a host:port target of http-write does. A ref target is stored by its
+    real name (_ref_target); a write's path names its own destination, so api-write and
+    http-write go alone.
     """
     if kind == "budget":
+        scope = f"{scope}M" if BUDGET_FIGURE.fullmatch(scope) else scope
         known = scope == "standing" or FIGURE.fullmatch(scope)
-        return Scope("budget", ("budget",), None, scope) if known else BUDGET_SCOPE
+        return Scope("budget", ("budget",), None, (scope,)) if known else BUDGET_SCOPE
     if kind != "outward":
         return "the kind is outward or budget"
     remote: str | None = None
@@ -275,24 +569,58 @@ def parse_scope(kind: str, scope: str) -> Scope | str:
 
 
 def _outward_scope(remote: str | None, scope: str) -> Scope | str:
-    """Return the outward Scope of `<verb>[,<verb>…]<target>`, or why it names none."""
+    """Return the outward Scope of `<verb>[,<verb>…]<target>[,<target>…]`, or why none.
+
+    Spaces around a comma are ignored; every verb is checked with every target.
+    """
     at = next((i for i, c in enumerate(scope) if c in "@!#"), len(scope))
-    verbs, target = tuple(scope[:at].split(",")), scope[at:] or None
+    verbs = tuple(v.strip() for v in scope[:at].split(","))
+    rest = scope[at:].strip()
+    typed = tuple(TARGET_COMMA.split(rest)) if rest else ()
     for verb in verbs:
         if verb not in VERBS:
             return f"unknown verb {verb!r}; the verbs are {', '.join(sorted(VERBS))}"
     if PATH_VERBS & set(verbs) and len(verbs) > 1:
         return "api-write and http-write are each granted alone: a path is no ref"
-    tag = False
-    if target and target.startswith("@") and not PATH_VERBS & set(verbs):
-        read = _ref_target(target)
-        if isinstance(read, str):
-            return read
-        target, tag = read
+    read = _targets(verbs, typed)
+    if isinstance(read, str):
+        return read
+    targets, tag = read
     for verb in verbs:
-        if error := _target_error(verb, target, remote):
-            return error
-    return Scope("outward", verbs, remote, target, tag)
+        for target in targets or (None,):
+            if error := _target_error(verb, target, remote):
+                return error
+    return Scope("outward", verbs, remote, targets, tag)
+
+
+def _targets(
+    verbs: tuple[str, ...], typed: tuple[str, ...]
+) -> tuple[tuple[str, ...], bool] | str:
+    """Return the typed targets, each ref by its real name, and whether one is a tag.
+
+    Or why they name none: a write's path is its one destination, a list holds
+    targets of one sigil, and `!<n>` names a pull request, never an issue.
+    """
+    path = PATH_VERBS & set(verbs)
+    if path and len(typed) > 1:
+        return f"{min(path)} takes one target: its path is the destination"
+    issue = next((v for v in verbs if v.startswith("issue-")), None)
+    if issue and any(t.startswith("!") for t in typed):
+        return f"{issue} takes #<n> or @<branch>"
+    if len({t[0] for t in typed}) > 1:
+        return "a target list holds targets of one sigil: @, ! or #"
+    targets: list[str] = []
+    tag = False
+    for target in typed:
+        if target.startswith("@") and not path:
+            read = _ref_target(target)
+            if isinstance(read, str):
+                return read
+            targets.append(read[0])
+            tag = tag or read[1]
+        else:
+            targets.append(target)
+    return tuple(targets), tag
 
 
 def _flat(text: str) -> str:
@@ -301,11 +629,11 @@ def _flat(text: str) -> str:
 
 
 def _whole_sentences(quote: str, record: str) -> bool:
-    """Return whether quote is the record or a run of its whole sentences."""
+    """Return whether quote is the record or a run of its whole units (_quote_units)."""
     want = _flat(quote)
     if want and want == _flat(record):
         return True
-    parts = sentences(record)
+    parts = _quote_units(record)
     return bool(want) and any(
         _flat(" ".join(parts[i:j])) == want
         for i in range(len(parts))
@@ -317,6 +645,137 @@ def _names(quote: str, word: str) -> bool:
     """Return whether quote names word (a branch, remote or number) on its own."""
     found = re.search(rf"(?<![\w/-]){re.escape(word)}(?![\w/-])", quote, re.IGNORECASE)
     return found is not None
+
+
+def _names_tag(quote: str, tag: str) -> bool:
+    """Return whether quote names tag on its own, a `v` before a version optional.
+
+    A shorter version is no name of a longer one: `2.2` is not named by `2.2.2`.
+    """
+    core = tag[1:] if re.fullmatch(r"[vV]\d.*", tag) else tag
+    found = re.search(
+        rf"(?<![\w/.-])v?{re.escape(core)}(?![\w/-]|\.\w)", quote, re.IGNORECASE
+    )
+    return found is not None
+
+
+def _orders(sentence: str) -> bool:
+    """Return whether sentence opens with an action, perhaps after a yes (LEAD).
+
+    An action word a statement verb follows (_declared) is none.
+    """
+    lead = LEAD.match(sentence)
+    found = ACTIONS.match(sentence, lead.end() if lead else 0) is not None
+    return found and not _declared(sentence)
+
+
+def _declared(text: str) -> bool:
+    """Return whether a statement verb (STATEMENT) follows text's first action word.
+
+    The action word is then a statement's subject, not an order or a permitted step:
+    "Release v1.10.0 is for the next sprint."
+    """
+    action = re.search(rf"\b{ACTIONS.pattern}", text, re.IGNORECASE)
+    return (
+        action is not None and _words(STATEMENT).search(text, action.end()) is not None
+    )
+
+
+def _approval(unit: str, scope: Scope) -> bool:
+    """Return whether unit closes on `approval[ for <gap>] [is ]granted`.
+
+    Each gap word (APPROVAL_GRANTED) is a GAP_WORDS word, an action word (ACTIONS),
+    one of scope's targets or its remote: in "approval for release v1.2.0 will be
+    granted tomorrow" nothing is granted yet.
+    """
+    m = APPROVAL_GRANTED.search(unit)
+    if m is None:
+        return False
+    names = {t.removeprefix("@").casefold() for t in scope.targets}
+    names |= {f"#{t[1:]}" for t in scope.targets if ITEM.fullmatch(t)}
+    names |= {scope.remote.casefold()} if scope.remote else set()
+    return all(
+        w.casefold() in GAP_WORDS | names or ACTIONS.fullmatch(w)
+        for w in cast("list[str]", re.findall(r"[+,]|[^\s+,]+", m["gap"] or ""))
+    )
+
+
+def _allows(text: str, scope: Scope) -> bool:
+    """Return whether text says the lead may act (PERMISSIONS, _approval)."""
+    return bool(_words(PERMISSIONS).search(text) or _approval(text, scope))
+
+
+def _ordered(unit: str) -> bool:
+    """Return whether a sentence of a quote unit is an order to act (_orders)."""
+    return any(_orders(s) for s in sentences(unit))
+
+
+def _permits(unit: str, scope: Scope) -> bool:
+    """Return whether a quote unit permits (_allows) or orders (_ordered) a step."""
+    return _allows(unit, scope) or _ordered(unit)
+
+
+def _clauses(unit: str) -> list[str]:
+    """Return unit's clauses, cut where a clause naming a verb (_names_verb) ends.
+
+    The cut is at `,` `;` `:`, and at `but` `and` `while` `though` where the text
+    after it names a verb too; a clause naming none joins the next, so a leading "Go,"
+    or "With my approval:" sits in the clause after it. `+` cuts nothing: `approval
+    for push + release granted` is one clause.
+    """
+    parts = CLAUSE_SPLIT.split(unit)
+    clauses = [parts[0]]
+    for joint, text in zip(parts[1::2], parts[2::2], strict=True):
+        if _names_verb(clauses[-1]) and (joint in ",;:" or _names_verb(text)):
+            clauses.append(text)
+        else:
+            clauses[-1] += f"{joint}{text}"
+    return [c.strip() for c in clauses if c.strip()]
+
+
+def _names_verb(text: str) -> bool:
+    """Return whether text holds a verb's words (VERB_WORDS) or an action word."""
+    return bool(
+        re.search(rf"\b{ACTIONS.pattern}", text, re.IGNORECASE)
+        or any(p.search(text) for p in VERB_WORDS.values())
+    )
+
+
+def _unpermitted(scope: Scope, quote: str) -> str | None:
+    """Return rule 3's refusal: no unit of quote permits, or none naming a verb does.
+
+    A scope verb counts only in a clause (_clauses) of a unit (_quote_units) that
+    names it and permits or orders it (_clause_permits), so "you have my approval to
+    push feat. The release v1 is ready." and "you may push feat, the release v1 is
+    next" grant no release; a verb no one clause names is permitted by none.
+    """
+    units = _quote_units(quote)
+    if not any(_permits(u, scope) for u in units):
+        return "the quote neither permits nor orders the step"
+    for verb in scope.verbs:
+        if any(VERB_WORDS[verb].search(u) for u in units) and not any(
+            _clause_permits(clauses, i, scope)
+            for clauses in map(_clauses, units)
+            for i, c in enumerate(clauses)
+            if VERB_WORDS[verb].search(c)
+        ):
+            return f"no clause that names {verb} permits or orders it"
+    return None
+
+
+def _clause_permits(clauses: list[str], i: int, scope: Scope) -> bool:
+    """Return whether a unit's clause i permits (_permits) or carries on an order.
+
+    A clause carries on an order when the unit's first clause is one (_ordered) and
+    it opens with an action after `then` `and` `also` `now` `please` (JOINED): "push
+    feat, then cut v2" orders both. A clause whose action word a statement verb
+    follows (_declared) does neither: "Go, release v1 is next week".
+    """
+    rest = JOINED.sub("", clauses[i])
+    return not _declared(clauses[i]) and (
+        _permits(clauses[i], scope)
+        or (i > 0 and _ordered(clauses[0]) and ACTIONS.match(rest) is not None)
+    )
 
 
 def _set_phrase(quote: str) -> bool:
@@ -342,7 +801,7 @@ def _doubt(record: str) -> str | None:
     """Return rule 2's find in the whole record: a question or a CUES word."""
     if "?" in record:
         return "a question"
-    cue = _words(CUES).search(record)
+    cue = _cue(CUES, record)
     return repr(cue[0]) if cue else None
 
 
@@ -403,7 +862,7 @@ def _destination_error(scope: Scope, quote: str, repos: Sequence[str]) -> str | 
 def _named_error(
     scope: Scope, quote: str, main: str, default: str, repos: Sequence[str]
 ) -> str | None:
-    """Return rule 4's refusal: a verb, remote, item, branch or destination left out."""
+    """Return rule 4's refusal: a verb, remote, target or destination left out."""
     parts = sentences(quote)
     for verb in scope.verbs:
         if not any(VERB_WORDS[verb].search(s) for s in parts):
@@ -412,14 +871,121 @@ def _named_error(
         return f"the quote does not name the remote {scope.remote}"
     if error := _destination_error(scope, quote, repos):
         return error
-    target = scope.target or ""
-    if (m := ITEM.fullmatch(target)) and not _names(quote, m[1]):
-        return f"the quote does not name the item {target}"
-    ref = target.removeprefix("@")
-    branches = {b.casefold() for b in (main, default) if b}
-    if ref.casefold() in branches and not _names(quote, ref):
-        return f"the quote does not name the branch {ref}"
+    # a pair proven in any sentence is proven
+    for verb, target in pairs(scope):
+        one = scope._replace(verbs=(verb,), targets=(target,) if target else ())
+        found = [
+            unpaired(one, s, borrowed=False, main=main, default=default, repos=repos)
+            for s in parts
+        ]
+        if found and all(found):
+            return str(found[0]).removeprefix("rule 4: ")
     return None
+
+
+def _steps(text: str) -> list[str]:
+    """Return text's steps: split at a separator an action word follows (STEP_SPLIT)."""
+    return [s for s in STEP_SPLIT.split(text) if s.strip()]
+
+
+def _names_target(step: str, verb: str, target: str) -> bool:
+    """Return whether step names target as verb takes it.
+
+    An item's number, a budget's figure, an http-write's host, an api-write's path, a
+    tag (`v` optional), else the ref or branch.
+    """
+    path = target.removeprefix("@")
+    if m := ITEM.fullmatch(target):
+        return _names(step, m[1])
+    if verb == "budget":  # standing names no figure
+        figure = FIGURE.fullmatch(target)
+        return figure is None or transcript.names_figure(step, float(target[:-1]))
+    if verb == "http-write":
+        host = HOST_TARGET.fullmatch(path)
+        return host is not None and _names_host(step, host["host"], host["port"])
+    if verb == "api-write":
+        return _names_path(step, path)
+    return _names_tag(step, path) if verb in TAG_VERBS else _names(step, path)
+
+
+def _must_pair(
+    verb: str, target: str, branches: set[str], repos: Sequence[str]
+) -> bool:
+    """Return whether typed words must name target with verb (rule 4 requires it).
+
+    An item number, main or the default branch, a tag, a budget figure, an
+    http-write's host, an api-write's path outside the route repo's API. Never a glob:
+    rule 5 reads it.
+    """
+    path = target.removeprefix("@")
+    if ITEM.fullmatch(target) or verb == "http-write":
+        return True
+    if verb == "budget":
+        return FIGURE.fullmatch(target) is not None
+    if verb == "api-write":
+        return not _own_api(path, repos)
+    if verb in TAG_VERBS:
+        return not GLOB.search(path)
+    return path.casefold() in branches
+
+
+def unpaired(  # noqa: PLR0913 — the scope, its words, and the route's refs and repos
+    scope: Scope,
+    text: str,
+    *,
+    borrowed: bool,
+    main: str = "",
+    default: str = "",
+    repos: Sequence[str] = (),
+) -> str | None:
+    """Return rule 4's refusal of the first verb and target text does not pair.
+
+    text splits into steps (_steps); a pair is proven when one step holds the verb's
+    words (VERB_WORDS) and names the target (_names_target). Typed words prove only
+    the pairs rule 4 requires named (_must_pair), refused `rule 4`; borrowed words (the
+    lead's question, refused `rule R`), every pair, a glob target past rule 5 in its
+    own step, and none at all when a step holds a verb but names no target of its own
+    (_unnamed: `delete its branch`, `push and merge feat`). Why: in "merge PR #5 and
+    close PR #6" closing #5 was never asked for.
+    """
+    rule = "rule R" if borrowed else "rule 4"
+    steps = _steps(text)
+    branches = {b.casefold() for b in (main, default) if b}
+    for s in steps if borrowed else ():
+        if verb := _unnamed(s):
+            return f"{rule}: the question does not pair {verb} with a target"
+    protected = [main, default, "main", "master"]
+    for verb, target in pairs(scope):
+        if not (borrowed or (target and _must_pair(verb, target, branches, repos))):
+            continue
+        ref = target.removeprefix("@")
+        glob = borrowed and scope.kind == "outward" and GLOB.search(ref)
+        if not any(
+            VERB_WORDS[verb].search(s)
+            and (not target or _names_target(s, verb, target))
+            and not (glob and _glob_error(scope, ref, s, protected))
+            for s in steps
+        ):
+            return f"{rule}: the words do not pair {verb} with {target or 'its step'}"
+    return None
+
+
+def _unnamed(step: str) -> str | None:
+    """Return a verb step holds that takes a target when no word of it names one.
+
+    Every word is an action (ACTIONS), a kind of thing, a pronoun or a filler
+    (UNNAMING). issue-create takes no target.
+    """
+    held = [v for v, p in VERB_WORDS.items() if v != "issue-create" and p.search(step)]
+    if held and all(w in UNNAMING or ACTIONS.fullmatch(w) for w in _tokens(step)):
+        return held[0]
+    return None
+
+
+def _tokens(text: str) -> list[str]:
+    """Return text's words (REPLY_TOKEN), case-folded, a final `.` or `!` cut."""
+    words = cast("list[str]", REPLY_TOKEN.findall(text))
+    return [w.casefold().rstrip(".!") for w in words]
 
 
 def check_quote(  # noqa: PLR0913 — the quote, its record, and the route's refs and repos
@@ -435,32 +1001,282 @@ def check_quote(  # noqa: PLR0913 — the quote, its record, and the route's ref
 
     The rules, in order, each refusal `rule <n>: <why>`: 1 the quote is the record or
     a run of its whole sentences; 2 the whole record holds no `?` and no CUES word;
-    3 the quote says the lead may (PERMISSIONS) or a sentence opens with an action; 4
-    it names every verb, a named remote, an item number, main or the default branch
-    when the target is one, an http-write's host, and an api-write's path unless it
-    lies under the API of repos (the route repository's canonical push URLs); 5 a
-    glob target needs a set of targets in words, a
-    literal head of SHORTEST_HEAD characters, and matches neither main, the default
-    branch, `main`, `master` nor a tag. A budget figure is the caller's to check. Why:
-    the words of a "no", a question or a neighbouring sentence once recorded the
-    opposite of what the user said.
+    3 a unit of the quote (_quote_units) says the lead may (PERMISSIONS, _approval)
+    or opens a sentence with an action, perhaps after a yes (_orders), and so does a
+    unit naming each scope verb the quote names (_unpermitted); 4 it names every
+    verb, a named remote, an http-write's host and an api-write's path unless it lies
+    under the API of repos (the route repository's canonical push URLs), and pairs
+    each verb with each target it must name (unpaired: an item number, main or the
+    default branch, a tag, a budget figure, a write's destination) in one step; 5 each
+    glob target needs a set of targets in words, a literal head of SHORTEST_HEAD
+    characters, and matches neither main, the default branch, `main`, `master` nor a
+    tag. Why: the words of a "no", a question or a neighbouring sentence once
+    recorded the opposite of what the user said.
     """
     if not _whole_sentences(quote, record_text):
         return "rule 1: the quote is not the user's record or whole sentences of it"
     if doubt := _doubt(record_text):
         return f"rule 2: the user's record holds {doubt}"
-    if not _words(PERMISSIONS).search(quote) and not any(
-        ACTIONS.match(s) for s in sentences(quote)
-    ):
-        return "rule 3: the quote neither permits nor orders the step"
+    if error := _unpermitted(scope, quote):
+        return f"rule 3: {error}"
     if error := _named_error(scope, quote, main, default, repos):
         return f"rule 4: {error}"
-    ref = (scope.target or "").removeprefix("@")
-    if scope.kind == "outward" and GLOB.search(ref):
-        error = _glob_error(scope, ref, quote, [main, default, "main", "master"])
-        if error:
+    for target in scope.targets if scope.kind == "outward" else ():
+        ref = target.removeprefix("@")
+        if GLOB.search(ref) and (
+            error := _glob_error(scope, ref, quote, [main, default, "main", "master"])
+        ):
             return f"rule 5: {error}"
     return None
+
+
+def question(asked: str) -> str | None:
+    """Return the one question asked holds, its whole last paragraph; else None.
+
+    One sentence (sentences) ends in `?`, and it is the whole last paragraph (split at
+    a blank line): a `;` or a newline before it in that paragraph makes it none. An
+    answer's key is its own last paragraph.
+    """
+    found = [s for s in sentences(asked) if s.endswith("?")]
+    last = re.split(r"\n\s*\n", asked.strip())[-1]
+    return found[0] if len(found) == 1 and sentences(last) == found else None
+
+
+def _reply_error(quote: str, record: str) -> str | None:
+    """Return why record is no bare yes (REPLIES), else None; the quote is all of it."""
+    if _flat(quote) != _flat(record):
+        return "the quote is not the whole record"
+    said = " ".join(record.split()).casefold().rstrip(".!")
+    said = said.removesuffix(" (recommended)").rstrip(".!")
+    return None if said in REPLIES else "it is no bare yes"
+
+
+def _read(step: str) -> list[tuple[str, list[str], str | None]]:
+    """Return each (verb, targets, remote) step reads as (STEP_READ); [] for none.
+
+    A request's or issue's `of branch` head takes branches, its bare head items
+    (`#<n>`); issue-create takes no target, every other verb one or more.
+    """
+    step = " ".join(step.split()).strip(" ,")
+    if step.casefold() == "set a standing budget":
+        return [("budget", ["standing"], None)]
+    found: list[tuple[str, list[str], str | None]] = []
+    for verb, pattern in STEP_READ.items():
+        m = pattern.fullmatch(step)
+        if m is None:
+            continue
+        listed = cast("str | None", m["targets"])
+        targets = (
+            re.split(r", and |, | and ", listed, flags=re.IGNORECASE) if listed else []
+        )
+        if bool(targets) is (verb == "issue-create"):
+            continue
+        if "of" in pattern.groupindex and any(
+            (re.fullmatch(r"#\d+", t) is None) is not (m["of"] is not None)
+            for t in targets
+        ):
+            continue
+        remote = (
+            cast("str | None", m["remote"]) if "remote" in pattern.groupindex else None
+        )
+        found.append((verb, targets, remote))
+    return found
+
+
+def _is_target(verb: str, target: str, word: str) -> bool:
+    """Return whether a step's target word is target as verb takes it.
+
+    An item `#<n>`; a budget its equal figure or `standing`; a tag, its `v`
+    optional; an api-write's path, its leading `/` optional; else the very name.
+    """
+    path = target.removeprefix("@")
+    if m := ITEM.fullmatch(target):
+        return word == f"#{m[1]}"
+    if verb == "budget":
+        figures = [FIGURE.fullmatch(w) for w in (word, target)]
+        return word == target or (
+            all(figures) and float(word[:-1]) == float(target[:-1])
+        )
+    if verb in TAG_VERBS and re.fullmatch(r"[vV]?\d.*", path):
+        return re.fullmatch(rf"[vV]?{re.escape(path.lstrip('vV'))}", word) is not None
+    if verb == "api-write":
+        return word.lstrip("/").casefold() == path.lstrip("/").casefold()
+    return word.casefold() == path.casefold()
+
+
+def check_reply(  # noqa: PLR0913 — the quote, its record, the question, refs and repos
+    scope: Scope,
+    quote: str,
+    record: str,
+    asked: str,
+    *,
+    main: str,
+    default: str,
+    repos: Sequence[str] = (),
+    about: str | None = "",
+    others: Sequence[str] = (),
+) -> str | None:
+    """Return why a reply to the lead's text asked grants no scope; None: it does.
+
+    Each refusal `rule R: <why>`: the last paragraph of asked is its one question,
+    `Can I <step>, … [for this route]?` (question, ASK); asked as a whole holds no
+    QUESTION_CUES word; the record is a bare yes (_reply_error; else `rule R: not a
+    reply (<why>)`, and rules 1-5 alone decide); a selected option reads once, no other
+    option (others: their labels) is a bare yes, and its description (about; None:
+    unread) narrows nothing (_option_error); no step names no target of its own
+    (unpaired); the steps join by `,` and `and` only, and each pair of the scope is a
+    step that reads as its verb, the target and the remote that step names, none for
+    none (_read). Why: a bare yes grants only what that one question named, step by
+    step.
+    """
+    m = ASK.fullmatch(question(asked) or "")
+    if m is None:
+        return (
+            "rule R: the lead's text asks no one question `Can I <step>, … "
+            "[for this route]?` as its last paragraph"
+        )
+    if cue := _cue(QUESTION_CUES, asked):
+        return f"rule R: the lead's text holds {cue[0]!r}"
+    if error := _reply_error(quote, record):
+        return f"rule R: not a reply ({error})"
+    body = cast("str", m["body"])
+    if error := _option_error(about, others, body, [main, default, "main", "master"]):
+        return f"rule R: {error}"
+    error = unpaired(
+        scope, body, borrowed=True, main=main, default=default, repos=repos
+    )
+    return error or _unread(scope, body)
+
+
+def _option_error(
+    about: str | None, others: Sequence[str], body: str, protected: Sequence[str]
+) -> str | None:
+    """Return why the selected option makes its yes no bare one, else None.
+
+    about is its description, None when the record does not give it once; others the
+    other options' labels. Refused: an unread option, another option a bare yes too
+    (REPLIES), a description holding an OPTION_CUES word or naming a verb or target
+    the question's steps (body) do not (_unasked). An empty description, or one that
+    only restates the steps, passes.
+    """
+    if about is None:
+        return "the selected option is not read once in the record"
+    if any(_reply_error(o, o) is None for o in others):
+        return "another option of the question is a bare yes too"
+    if cue := _cue(OPTION_CUES, about):
+        return f"the option's text holds {cue[0]!r}"
+    if word := _unasked(about, body, protected):
+        return f"the option's text names {word!r}, which the question does not"
+    return None
+
+
+def _unasked(about: str, body: str, protected: Sequence[str]) -> str | None:
+    """Return a word of about naming a verb or target no step of body names, else None.
+
+    A verb: its words (VERB_WORDS) or a word opening with an action (ACTION_STEM). A
+    target: a word with a digit or a sigil or inner `.` `/` `-`, main or the default
+    branch, or the word that follows an action or a kind of thing (KINDS), fillers
+    (UNNAMING) between. Why: "Grants push of branch develop" answers a question that
+    asked for feature-x.
+    """
+    for pattern in VERB_WORDS.values():
+        if (m := pattern.search(about)) and not pattern.search(body):
+            return m[0]
+    asked = set(_tokens(body))
+    stems = {m[0].casefold() for w in asked if (m := ACTION_STEM.match(w))}
+    names = {p.casefold() for p in protected if p}
+    pointed = False
+    for word in _tokens(about):
+        stem = ACTION_STEM.match(word)
+        pointing = stem is not None or word in KINDS
+        if word in UNNAMING and not pointing:
+            continue
+        if word not in asked and (
+            (stem is not None and stem[0].casefold() not in stems)
+            or re.search(r"\d", word)
+            or (re.search(r"[#!@./-]", word) and re.search(r"[^\W\d_]", word))
+            or word in names
+            or (pointed and not pointing)
+        ):
+            return word
+        pointed = pointing
+    return None
+
+
+def _unread(scope: Scope, body: str) -> str | None:
+    """Return rule R's refusal of a scope pair no step of the question reads as.
+
+    body is the question past `Can I`; its steps (_steps) join by `,` and `and` only,
+    and each pair needs a step that reads (_read) as its verb, the target and the very
+    remote the scope names: a remote another step names is none, and a step naming a
+    remote grants no scope without one (that scope would reach the only remote).
+    """
+    if re.search(r"\bthen\b", body, re.IGNORECASE):
+        return "rule R: the question joins its steps by other than `,` and `and`"
+    read = [r for s in _steps(body) for r in _read(s)]
+    remote = (scope.remote or "").casefold()
+    for verb, target in pairs(scope):
+        if not any(
+            v == verb
+            and (not target or any(_is_target(verb, target, w) for w in words))
+            and (r or "").casefold() == remote
+            for v, words, r in read
+        ):
+            return f"rule R: no step of the question reads {verb} {target}".rstrip()
+    return None
+
+
+def _listed(names: Sequence[str]) -> str:
+    """Return names as words: `a`, `a and b`, `a, b and c`."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _step(scope: Scope, verb: str) -> str:
+    """Return ask_text's step for verb: its STEP_WORDS phrase and its own targets.
+
+    An item is written `#<n>` (a `!` would end the sentence), a request's branch
+    `of branch <b>`, a budget its figure or `a standing budget`.
+    """
+    if verb == "budget" and scope.target == "standing":
+        return "set a standing budget"
+    names = [
+        f"#{t[1:]}" if ITEM.fullmatch(t) else t.removeprefix("@") for t in scope.targets
+    ]
+    if not names:
+        return STEP_WORDS[verb]
+    of = (
+        " of branch"
+        if scope.targets[0].startswith("@") and verb not in (REF_VERBS | PATH_VERBS)
+        else ""
+    )
+    return f"{STEP_WORDS[verb]}{of} {_listed(names)}"
+
+
+def ask_text(scope: Scope) -> str:
+    """Return the one question whose bare yes grants exactly scope (check_reply).
+
+    `Can I <step>, … for this route?` (ASK): one `?`, no QUESTION_CUES word, a step
+    per verb with its own targets written out (_step: never a pronoun, never a list
+    two verbs share) and a named remote in each step, as a remote binds only the step
+    that names it (_unread). Why: the lead asks the very question the reply rule
+    accepts.
+    """
+    on = f" on remote {scope.remote}" if scope.remote else ""
+    steps = [f"{_step(scope, verb)}{on}" for verb in scope.verbs]
+    body = steps[0] if len(steps) == 1 else f"{', '.join(steps[:-1])}, and {steps[-1]}"
+    return f"Can I {body} for this route?"
+
+
+def reply_shaped(text: str) -> bool:
+    """Return whether text reads as a bare reply: a yes, no `?`, no CUES word.
+
+    A yes is an AFFIRM or PERMISSIONS word. It decides nothing: check_reply does.
+    """
+    return (
+        "?" not in text
+        and not _cue(CUES, text)
+        and _words(AFFIRM + PERMISSIONS).search(text) is not None
+    )
 
 
 def unanswered(result_text: str, answers: Mapping[str, object]) -> str | None:
@@ -495,16 +1311,23 @@ def _covers(grant: Mapping[str, object], action: Action) -> bool:
 
     The same verb (no verb implies another), the action's repository among the grant's,
     the same ref (a class grant's pattern matching it, fnmatch.fnmatchcase), the same
-    item. Why exact: a grant reaches only as far as the user's words named it.
+    item: a request's `#<n>` read as `!<n>` on both sides (mr_item, an older grant's
+    form), a class grant's `@<glob>` matching an `@<branch>`. Why exact: a grant
+    reaches only as far as the user's words named it.
     """
     repos = grant.get("repos")
     ref = grant.get("ref")
+    item = grant.get("item")
     if grant.get("verb") != action.verb or not isinstance(repos, list):
         return False
-    if (
-        action.repo not in cast("list[object]", repos)
-        or grant.get("item") != action.item
-    ):
+    if action.repo not in cast("list[object]", repos):
+        return False
+    want = mr_item(action.verb, item) if isinstance(item, str) else item
+    got = mr_item(action.verb, action.item)
+    if grant.get("class") is True and isinstance(want, str) and want.startswith("@"):
+        if not (got and got.startswith("@") and fnmatch.fnmatchcase(got, want)):
+            return False
+    elif want != got:
         return False
     if grant.get("class") is True and isinstance(ref, str) and action.ref is not None:
         return fnmatch.fnmatchcase(action.ref, ref)
@@ -683,19 +1506,31 @@ def grants_line(
 
     An outward grant: its scope, repositories, the user's quote, when they said it,
     and its logged passes (uses); a budget grant: its ceiling over the phase's records
-    (found) and the route's spend in M (None: not known to the caller). A dropped or
-    replaced grant is in force no more.
+    (found) and the route's spend in M (None: not known to the caller). A grant from a
+    reply names the question it answers (`asked_question`). A dropped or replaced grant
+    is in force no more. The last line counts the grants from the user's words and
+    those answering the lead's question (`asked_question` absent or null: the user's
+    words); a report, never a check.
     """
     lines: list[str] = []
-    for g in live(marker):
+    every = live(marker)
+    for g in every:
+        q = g.get("asked_question")
+        answering = f' answering "{q}"' if q else ""
         if g.get("kind") == "budget":
-            lines.append(_budget_row(g, spend, found))
+            lines.append(_budget_row(g, spend, found) + answering)
             continue
         repos = ", ".join(map(str, common.as_list(g.get("repos")) or []))
         said = str(g.get("said") or "")[:16]
         lines.append(
-            f'{g.get("id")} {scope_text(g)} on {repos} — "{g.get("quote")}" '
-            f"({said}Z), used {uses.get(str(g.get('id')), 0)}×"
+            f'{g.get("id")} {scope_text(g)} on {repos} — "{g.get("quote")}"'
+            f"{answering} ({said}Z), used {uses.get(str(g.get('id')), 0)}×"
+        )
+    if every:
+        asked = sum(1 for g in every if g.get("asked_question"))
+        lines.append(
+            f"grants: {len(every) - asked} from the user's words, {asked} answering "
+            "the lead's question"
         )
     return lines
 

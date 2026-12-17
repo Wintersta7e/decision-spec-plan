@@ -53,6 +53,20 @@ LIMITS = (
     "httpie",
     "program file",
 )
+# the readings the checks gained since 1.9.1, each named where its limit stood
+ADDED_READINGS = (
+    "`${…}` operand",
+    "read by neither check",
+    "is read both ways",
+    "unquoted heredoc body",
+    "a quoted heredoc body is data",
+    "a heredoc that expands, fed to a shell",
+    "`trap`",
+    "`mapfile -C`",
+    "evaluates again",
+    "an over-hold",
+    "assembled at run time",
+)
 THROWS = (
     "outward or marker check that throws passes the call, as an unreadable command "
     "does (F81)"
@@ -86,6 +100,33 @@ class GatesRow(unittest.TestCase):
         for name in LIMITS:
             with self.subTest(name=name):
                 assert name in found[0][1]
+
+    def test_added_readings_named(self) -> None:
+        """AC-P15-2-13: the limit cell names each reading added since 1.9.1."""
+        found = [row for row in _rows() if row[0].startswith(HOLD)]
+        assert len(found) == 1, found
+        for phrase in ADDED_READINGS:
+            with self.subTest(phrase=phrase):
+                assert phrase in found[0][1]
+
+    def test_d2_limits(self) -> None:
+        """AC-P15-2-32: the limit cell says when a data body or a function word runs."""
+        found = [row for row in _rows() if row[0].startswith(HOLD)]
+        assert len(found) == 1, found
+        cell = found[0][1]
+        for phrase in (
+            "starts the line",
+            "runs it by path",
+            "absolute paths in the body",
+            "provably never runs it",
+            "before its definition",
+            "stays executable",
+            "past 2048 function-body commands",
+            "past 20000 proof steps",
+        ):
+            with self.subTest(phrase=phrase):
+                assert phrase in cell
+        assert "piped, chained, or behind `cd`" not in cell
 
     def test_gh_row_gone(self) -> None:
         """The row that listed only the `gh` writes it held is replaced."""

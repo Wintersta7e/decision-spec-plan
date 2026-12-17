@@ -278,6 +278,160 @@ class Record(Grants):
             _ = self.git("-C", self.R, "remote", "remove", "upstream")
 
 
+class ScopeRecord(Grants):
+    """A scope's verb and target lists record one entry per verb and target."""
+
+    def test_target_list(self) -> None:
+        """`mr-close!211,!212` records an entry for each item."""
+        prompt = "close PRs #211 and #212"
+        self.lead(ended(-100), typed(-50, prompt))
+        r = self.grant("outward", "mr-close!211,!212", prompt)
+        got = [(g.get("verb"), g.get("item")) for g in self.grants()]
+        want = [("mr-close", "!211"), ("mr-close", "!212")]
+        self.ok("two entries", r.code == 0 and got == want, f"{r.out}\n{got}")
+        self.ok(
+            "each entry's own line",
+            "G1 mr-close!211 on" in r.out and "G2 mr-close!212 on" in r.out,
+            r.out,
+        )
+
+    def test_verb_major(self) -> None:
+        """Verbs times targets, verb-major in the scope's order."""
+        prompt = "close PRs #211 and #212 and comment on PRs #211 and #212"
+        self.lead(ended(-100), typed(-50, prompt))
+        r = self.grant("outward", "mr-close,mr-comment#211,#212", prompt)
+        got = [(g.get("verb"), g.get("item")) for g in self.grants()]
+        want = [
+            ("mr-close", "!211"),
+            ("mr-close", "!212"),
+            ("mr-comment", "!211"),
+            ("mr-comment", "!212"),
+        ]
+        self.ok("four entries", r.code == 0 and got == want, f"{r.out}\n{got}")
+
+    def test_pr_hash_stored_bang(self) -> None:
+        """`mr-close#211` stores the item `!211`: one name per request."""
+        prompt = "close PR #211"
+        self.lead(ended(-100), typed(-50, prompt))
+        r = self.grant("outward", "mr-close#211", prompt)
+        got = [(g.get("verb"), g.get("item")) for g in self.grants()]
+        self.ok("item !211", r.code == 0 and got == [("mr-close", "!211")], r.out)
+
+    def test_prose_scope(self) -> None:
+        """A prose scope exits 2 printing the grammar; the marker byte-identical."""
+        from dsp_route import grants
+
+        prompt = "fix the CI and take care of PRs on remote"
+        self.lead(ended(-100), typed(-50, prompt))
+        self.refused("prose scope", prompt, prompt, grants.SCOPE_GRAMMAR)
+
+
+DELEGATIONS = (
+    "fix the CI and take care of PRs on remote",
+    "take care of PRs on remote as well",
+)
+DELEGATED_SCOPES = (
+    "mr-merge!217",
+    "mr-merge@deps/sweep",
+    "mr-close#211",
+    "push@deps/sweep",
+    "release@v2.2.2",
+    "delete-ref@deps/sweep",
+    "mr-merge@*",
+)
+# (the prompt, scope, the refusal's words)
+TYPED_REFUSED = [
+    ("you can release", "release@v9", "rule 4"),
+    ("merge #5 and skip CI", "mr-merge!5", "rule 2"),
+    ("merge #5 except the docs", "mr-merge!5", "rule 2"),
+]
+
+
+class TypedDeltas(Grants):
+    """A yes before an order grants; doubt, an unnamed tag and delegation do not."""
+
+    def test_yes_before_order(self) -> None:
+        """`yes, push and merge #5` grants `push@feat` and `mr-merge!5`."""
+        prompt = "yes, push and merge #5"
+        self.lead(ended(-100), typed(-50, prompt))
+        for scope in ("push@feat", "mr-merge!5"):
+            r = self.grant("outward", scope, prompt)
+            self.ok(f"{scope} granted", r.code == 0, r.out)
+
+    def refused_asking(self, what: str, scope: str, prompt: str, why: str) -> None:
+        """--grant outward scope from prompt refused naming why, printing its question.
+
+        The question is grants.ask_text(scope), the one a bare yes to grants it.
+        """
+        from dsp_route import grants
+
+        s = grants.parse_scope("outward", scope)
+        assert not isinstance(s, str), s
+        before = self.MK(self.R).read_bytes()
+        r = self.grant("outward", scope, prompt)
+        self.ok(
+            f"{what}: refused, {why}, printing the question",
+            r.code == REFUSED
+            and why in r.out
+            and "nothing was recorded" in r.out
+            and f'"{grants.ask_text(s)}"' in r.out,
+            r.out,
+        )
+        self.ok(
+            f"{what}: the marker byte-identical", self.MK(self.R).read_bytes() == before
+        )
+
+    def test_refused(self) -> None:
+        """An unnamed tag is rule 4; `skip` and `except` are doubt, rule 2."""
+        for prompt, scope, why in TYPED_REFUSED:
+            self.reset(time.time() - 3600)
+            self.lead(ended(-100), typed(-50, prompt))
+            self.refused_asking(f"{scope} ← {prompt!r}", scope, prompt, why)
+
+    def test_delegation_refused(self) -> None:
+        """Each delegation phrase grants none of the scopes it might mean: rule 3."""
+        for prompt in DELEGATIONS:
+            self.lead(ended(-100), typed(-50, prompt))
+            for scope in DELEGATED_SCOPES:
+                self.refused_asking(f"{scope} ← {prompt!r}", scope, prompt, "rule 3")
+
+
+SWEEP = "push and merge the dep sweep PR, then cut the 2.2.2 release"
+# (the prompt, the scopes it still grants): AC-P15-3-25
+NARROWED = [
+    (SWEEP, ("push@deps/sweep", "mr-merge@deps/sweep", "release@v2.2.2")),
+    ("yes, push and merge #5", ("push@feat", "mr-merge!5")),
+]
+
+
+class TypedPairs(Grants):
+    """AC-P15-3-22, AC-P15-3-25: a typed verb grants only its own clause's target."""
+
+    def test_typed_cross_pair(self) -> None:
+        """`merge PR #5 and close PR #6` grants each verb its own item only."""
+        prompt = "merge PR #5 and close PR #6"
+        self.lead(ended(-100), typed(-50, prompt))
+        for scope in ("mr-merge!5", "mr-close!6"):
+            r = self.grant("outward", scope, prompt)
+            self.ok(f"{scope} granted", r.code == 0, r.out)
+        for scope in ("mr-close!5", "mr-merge!6"):
+            self.refused(f"{scope} ← {prompt!r}", scope, prompt, "do not pair")
+
+    def test_narrowing_kept(self) -> None:
+        """What the paired rule leaves granted: its rows, and a budget's ceiling."""
+        for prompt, scopes in NARROWED:
+            self.reset(time.time() - 3600)
+            self.lead(ended(-100), typed(-50, prompt))
+            for scope in scopes:
+                r = self.grant("outward", scope, prompt)
+                self.ok(f"{scope} ← {prompt!r} granted", r.code == 0, r.out)
+        prompt = "Go, 100M, ceiling 125M"
+        self.reset(time.time() - 3600)
+        self.lead(ended(-100), typed(-50, prompt))
+        r = self.grant("budget", "125M", prompt)
+        self.ok("budget 125M granted", r.code == 0, r.out)
+
+
 class Window(Grants):
     """AC-P14-2-7: only words the user said in this run count."""
 
@@ -653,6 +807,27 @@ class HookConsumer(Grants):
             len(self.uses_log().read_text().splitlines()) == 1,
         )
 
+    def test_substitution_never_lone(self) -> None:
+        """AC-P15-2-17: a covered call carrying a substitution bash runs is asked."""
+        self.lead(ended(-100), typed(-50, "merge PR 1"))
+        r = self.grant("outward", "mr-merge!1", "merge PR 1")
+        self.ok("G1 recorded", r.code == 0 and "G1" in r.out, r.out)
+        got, said = decision(self.run_hook("gh pr merge 1"))
+        self.ok(
+            "the plain call: granted by G1, no decision",
+            got is None and "`gh pr merge 1` is granted by G1" in said,
+            said,
+        )
+        rows = [
+            'gh pr merge 1 "${x:-$(true)}"',
+            "gh pr merge 1 <<EOF\n$(true)\nEOF",
+            "trap 'gh pr merge 1' EXIT",
+        ]
+        for command in rows:
+            got, said = decision(self.run_hook(command))
+            self.ok(f"asked: {command}", got == "ask", said)
+        self.ok(f"{len(rows)} rows", rows)
+
     def test_remote_replaced(self) -> None:
         """AC-P14-2-9: the sole remote's URL replaced, the same call is asked."""
         self.comment_grant()
@@ -835,6 +1010,10 @@ TELL = (
     " Grants in force: G1; if this message withdraws or changes one, run --grant-drop "
     "G<n> or a new --grant before acting."
 )
+REPLY_TELL = (
+    " If it answers your question naming outward steps or a budget, record them with "
+    '--grant … --quote "<the whole reply>".'
+)
 
 
 class Reports(Grants):
@@ -906,3 +1085,12 @@ class Reports(Grants):
         _ = self.grant("outward", "mr-comment!3", "comment on PR 3")
         out = self.prompted("carry on")
         self.ok("a live grant: the tell ends the line", out.endswith(TELL), out)
+
+    def test_reply_nudge(self) -> None:
+        """AC-P15-3-17: a bare reply gets the reply tell; one with doubt gets none."""
+        out = self.prompted("proceed")
+        self.ok("proceed: the reply tell", out.endswith(REPLY_TELL), out)
+        out = self.prompted("no, wait")
+        self.ok("no, wait: no tell", "answers your question" not in out, out)
+        out = self.prompted("you can push feat-x")
+        self.ok("a nudged permission: no reply tell", "answers your" not in out, out)

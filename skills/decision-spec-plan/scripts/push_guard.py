@@ -165,8 +165,10 @@ from shell_cmd import (
     Opaque,
     Redirect,
     Token,
+    TooManyReadingsError,
     Word,
     events,
+    flat_texts,
     git_args,
     git_options,
     literal,
@@ -833,6 +835,28 @@ def active_route() -> str | None:
     return gates[0] if gates else None
 
 
+def session_route(session: str) -> str | None:
+    """Return the marker of the session's own registered route, while it is a file."""
+    try:
+        mine = _json_object((REGISTRY / f"{session}.json").read_text()).get("marker")
+    except (OSError, ValueError):
+        return None
+    return mine if isinstance(mine, str) and mine and _is_file(mine) else None
+
+
+def live_routes() -> int:
+    """Return how many registered routes have their marker, else how many gates."""
+    n = 0
+    for f in REGISTRY.glob("*.json"):
+        try:
+            marker = _json_object(f.read_text(errors="replace")).get("marker")
+        except ValueError:
+            continue
+        if isinstance(marker, str) and marker and _is_file(marker):
+            n += 1
+    return n or len(common.gate_markers())
+
+
 def route_marker(repo: StrPath, session: str) -> str | None:
     """Return the pushing session's route when it runs in repo, else the newest there.
 
@@ -841,16 +865,8 @@ def route_marker(repo: StrPath, session: str) -> str | None:
     common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if not common:
         return None
-    try:
-        mine = _json_object((REGISTRY / f"{session}.json").read_text()).get("marker")
-    except (OSError, ValueError):
-        mine = None
-    if (
-        isinstance(mine, str)
-        and mine
-        and _is_file(mine)
-        and str(pathlib.Path(mine).parent) == common
-    ):
+    mine = session_route(session)
+    if mine and str(pathlib.Path(mine).parent) == common:
         return mine
     found = sorted(
         pathlib.Path(common).glob("dsp-route*.json"), key=lambda p: p.stat().st_mtime
@@ -2262,9 +2278,9 @@ def lone_push(command: str, found: Sequence[Event]) -> bool:
     repository checked as `cd <path> && git push` is, and none naming the program it
     runs for the remote (`--receive-pack`, `--exec`, or a prefix of one: git takes
     abbreviations). Its output may go to a file a static word names (`2>&1`,
-    `>f`, `&>f`) and through one pipeline of read-only filters (FILTERS); it reads no
-    input redirect. Only such a push is checked: anything beside it (an editor it
-    runs, git config, a loop variable) may change what it sends or the hooks git runs
+    `>f`, `&>f`) and through one pipeline of read-only filters (PIPE_FILTERS); it
+    reads no input redirect. Only such a push is checked: anything beside it (an editor
+    it runs, git config, a loop variable) may change what it sends or the hooks git runs
     without naming them.
     """
     cmds = [c for _, c in found if isinstance(c, Cmd)]
@@ -2309,16 +2325,18 @@ def lone_push(command: str, found: Sequence[Event]) -> bool:
     )
 
 
-# Filters a lone push's output may be piped through: they read only their stdin or
-# the files they name, write only their stdout, and run no program.
-FILTERS = {"tail", "head", "grep", "rg", "cat", "wc"}
 # ripgrep's options that run a program on each file it searches (`-z` as well)
 RG_PROGRAMS = ("--pre", "--search-zip")
 
 
 def _filter(c: Cmd) -> bool:
-    """Whether c is a read-only filter of a push's output, with no assignment."""
-    if c.assigns or c.argv[0] not in FILTERS:
+    """Whether c is a read-only filter of a push's output, with no assignment.
+
+    The filters are commands.PIPE_FILTERS, imported only when a push is piped.
+    """
+    from dsp_route import commands  # noqa: PLC0415 — only a piped push pays it
+
+    if c.assigns or c.argv[0] not in commands.PIPE_FILTERS:
         return False
     rest = c.argv[1:]
     if c.argv[0] == "cat":
@@ -2810,25 +2828,23 @@ class _Walk:
         data: dict[int, bool] = {}
         owners: dict[int, list[bool]] = {}
         bodies: list[tuple[int, int]] = []
+        # per pipeline, the furthest place a part read so far (all later) is not data
+        worst: dict[int, int] = {}
         for k in range(len(parts) - 1, -1, -1):
             c, _, itself, _, _ = parts[k]
             ws = [*c.words, *(w for _, w in c.redirects)]
             hits = [where.get((w.source, w.start, w.end)) for w in ws]
             if any(h is None for h in hits):
                 return set(), [], spawned, run
-            downstream = all(
-                data[m]
-                for m in range(k + 1, len(parts))
-                for p, i in c.at
-                for q, j in parts[m][0].at
-                if p is q and j > i
-            )
+            downstream = all(worst.get(id(p), -1) <= i for p, i in c.at)
             flows = (
                 downstream
                 and not any(n for h in hits if h for _, n in h)
                 and not (unreadable and _writes(c))
             )
             data[k] = flows and itself
+            for q, j in () if data[k] else c.at:
+                worst[id(q)] = max(worst.get(id(q), -1), j)
             for h in hits:
                 for top, _ in h or ():
                     owners.setdefault(top, []).append(data[k])
@@ -3309,9 +3325,41 @@ def walk(
 
     A script file it runs is walked in turn, SCRIPT_DEPTH deep, from the command's
     variables and flags (state); a sourced one shares them, and the directory it ends in
-    (state.dir) is the command's after it.
+    (state.dir) is the command's after it. A command nested deeper than the walk
+    recurses, or holding more extra readings than the scan reads
+    (TooManyReadingsError), is read flat (_flat_push): a push found so is held, as one
+    whose target the guard cannot read.
     """
-    return _Walk(command, cwd, depth, state).walk()
+    try:
+        return _Walk(command, cwd, depth, state).walk()
+    except RecursionError as e:
+        found = _flat_push(command, cwd, readings=isinstance(e, TooManyReadingsError))
+        return [] if found is None else [Push(dir=cwd, form=found)]
+
+
+def _flat_push(command: str, cwd: str | None, *, readings: bool) -> str | None:
+    """Return the hold's text for a push in a command read flat, None for none.
+
+    Each git command commands.flat_commands finds that may push (may_push), or holds a
+    push word anywhere in its words: they come in no known order. Else `git` and a push
+    word anywhere in the line's flat texts, inside longer words too: bash may join them
+    from pieces the words miss (`x=git; $x push`). readings: the line is read flat for
+    holding too many readings, not for its depth; the hold says which.
+    """
+    from dsp_route import commands  # noqa: PLC0415 — only a line this deep pays it
+
+    origin = commands.FLAT_READINGS if readings else commands.FLAT_ORIGIN
+    pushes = ("push", *sorted(PACK_PUSHES))
+    for c in commands.flat_commands(command, origin):
+        if c.name == "git" and (
+            any(w in pushes for w in c.argv) or may_push(c, cwd, config_env=False)
+        ):
+            return f"`{' '.join(c.argv)[:120]}` ({origin})"
+    texts = flat_texts(command)
+    if any("git" in t for t in texts) and any(p in t for p in pushes for t in texts):
+        why = "too many readings" if readings else "nested too deep"
+        return f"`git push` (read flat: {why}; `git` and `push` appear in it)"
+    return None
 
 
 class Ruling(NamedTuple):
@@ -3647,6 +3695,8 @@ class Guard:
         self.blocked: Blocked | None = None  # the route of the push that failed
         # the lone pushes read with no hold on their form, each with its route's marker
         self.lone: list[tuple[str, Push]] = []
+        # the markers of routes another session holds, which a hold does not name
+        self.foreign: set[str] = set()
 
     def failures(self) -> int:
         """Return how many holds the checks found."""
@@ -3745,6 +3795,20 @@ class Guard:
                 ", ".join(route.harness),
             )
 
+    def marker(self, p: Push, *, held: bool) -> str | None:
+        """Return the marker of the route the push answers to, if any.
+
+        A held form may push a route's repository from anywhere (`--git-dir=`,
+        `GIT_DIR=`, `pushd`): this session's route decides, else any active one,
+        recorded in foreign when it is another session's.
+        """
+        marker = route_marker(p.dir, self.session) if p.dir else None
+        if not marker and held:
+            marker = session_route(self.session)
+            if not marker and (marker := active_route()):
+                self.foreign.add(marker)
+        return marker
+
     def check(self, p: Push) -> None:
         """Check one push the command runs, and record the holds it meets.
 
@@ -3755,12 +3819,7 @@ class Guard:
         if p.dir == MISSING_DIR:
             return
         form = _held_form(p)
-        # a held form may push a route's repository from anywhere (`--git-dir=`,
-        # `GIT_DIR=`, `pushd`)
-        marker = (route_marker(p.dir, self.session) if p.dir else None) or (
-            active_route() if form else None
-        )
-        if not marker:
+        if not (marker := self.marker(p, held=bool(form))):
             return
         form = form or _unchecked(p)
         if not form and p.dir and hook_installed(p.dir):
@@ -4110,11 +4169,19 @@ class Guard:
         marker, planning, rung, harness = blocked
         gate_only = common.load_json(pathlib.Path(marker)).get("gate_only") is True
         active = "gate on" if gate_only else "route active"
+        route = f"decision-spec-plan {active}: {marker}"
+        ci, reviewed = f"route: {marker}", f"rung {rung} route: {marker}"
+        if marker in self.foreign:  # another session's route: no path of it is named
+            route = ci = reviewed = (
+                "a decision-spec-plan route is active on this account, not this "
+                f"session's ({live_routes()} live)"
+            )
+            planning = "<planning-dir>"
         out: list[str] = []
         if self.forms:
             out.append(
                 "[push_guard] a push whose target the guard cannot read from the "
-                f"command — BLOCKED (decision-spec-plan {active}: {marker}).\n"
+                f"command — BLOCKED ({route}).\n"
             )
             out += [f"  held: {s}" for s in self.forms]
             # only a push git's own words show is surely a push: a walker form may name
@@ -4134,7 +4201,7 @@ before the push. {rerun}""")
         if self.missing:
             out.append(
                 "[push_guard] `git push` of a commit no full gate has passed — BLOCKED "
-                f"(decision-spec-plan {active}: {marker}).\n"
+                f"({route}).\n"
             )
             out += [f"  not gated: {s}" for s in self.missing]
             out.append(f"""
@@ -4154,7 +4221,7 @@ DSP_SKIP_PUSH_GUARD=1.""")
         if self.no_harness:
             out.append(
                 "[push_guard] `git push` of a commit the CI harness "
-                f"`{harness}` has not passed — BLOCKED (route: {marker}).\n"
+                f"`{harness}` has not passed — BLOCKED ({ci}).\n"
             )
             out += [f"  not passed by the CI harness: {s}" for s in self.no_harness]
             runs = "\n".join(
@@ -4181,7 +4248,7 @@ instruction: DSP_SKIP_PUSH_GUARD=1.""")
         if self.unreviewed:
             out.append(
                 "[push_guard] `git push` of a commit no pre-push review covers — "
-                f"BLOCKED (rung {rung} route: {marker}).\n"
+                f"BLOCKED ({reviewed}).\n"
             )
             out += [f"  not reviewed: {s}" for s in self.unreviewed]
             out.append(f"""

@@ -46,7 +46,6 @@ from .transcript import (
     Source,
     answer_form_line,
     epoch,
-    names_figure,
     now,
     shape_line,
     user_sources,
@@ -477,10 +476,14 @@ def _gate_ruling(
         return 2
 
 
+# The tail of a refusal by rules 2-5 or R: the question grants.ask_text builds.
 GRANT_ASK = (
-    " Ask the user one question that proposes this grant, then record it from their "
-    "answer."
+    " Ask the user this one question as the last paragraph of your message, or as an "
+    'AskUserQuestion with the options Yes and No: "{question}", then run this --grant '
+    "again with --quote set to their whole reply."
 )
+# The tail of a rule-1 refusal whose quote reads as a reply (grants.reply_shaped).
+REPLY_HINT = " Pass the user's whole reply; the question is read from the transcript."
 # what the user pasted or quoted is no word of theirs
 PASTED = re.compile(r"<pasted_content\b.*?(?:</pasted_content>|\Z)", re.DOTALL)
 RULE_1 = "rule 1: the quote is not the user's record or whole sentences of it"
@@ -552,40 +555,54 @@ def _grant_sources(
 
 def _match(
     scope: "grants.Scope", quote: str, sources: list[Source], where: "GrantPlace"
-) -> tuple[Source | None, str]:
-    """Return the first source quote grants scope from, or None and why none does.
+) -> tuple[Source | None, str, str | None]:
+    """Return the first source quote grants scope from, why none does, its question.
 
     The quote is a source or a run of its whole sentences (rule 1), then every rule
     of grants.check_quote holds on that whole source; an answer counts only past
-    grants.unanswered, and a budget figure only when the quote names it.
+    grants.unanswered (rule 4 pairs a budget figure as any target). When rule 3 or 4
+    refuses a source bound to the lead's text (Source.asked), the reply rule
+    (grants.check_reply) may grant it instead, the question returned; its refusal is
+    reported when the source is shaped as a reply, else the rules'.
     """
     from . import grants
 
     why = ""
     for s in sources:
+        text = _own_text(s.text)
         error = grants.check_quote(
             scope,
             quote,
-            _own_text(s.text),
+            text,
             main=where.main,
             default=where.default,
             repos=where.repos,
         )
         if error and error.startswith("rule 1:"):
             continue
+        asked = None
         if s.kind == "answer" and (no := grants.unanswered(s.result, s.answers)):
             error = f"the answer is no word of the user's: {no}"
-        figure = scope.target or ""
-        if (
-            not error
-            and grants.FIGURE.fullmatch(figure)
-            and not names_figure(quote, float(figure[:-1]))
-        ):
-            error = f"rule 4: the quote does not name {figure}"
+        elif error and re.match(r"rule [34]:", error) and s.asked:
+            reply = grants.check_reply(
+                scope,
+                quote,
+                text,
+                s.asked,
+                main=where.main,
+                default=where.default,
+                repos=where.repos,
+                about=s.about,
+                others=s.others,
+            )
+            if reply is None:
+                error, asked = None, grants.question(s.asked)
+            elif not reply.startswith("rule R: not a reply"):
+                error = reply
         if not error:
-            return s, ""
+            return s, "", asked
         why = why or error
-    return None, why or RULE_1
+    return None, why or RULE_1, None
 
 
 class GrantPlace(NamedTuple):
@@ -628,10 +645,21 @@ def _grant_place(scope: "grants.Scope", repo: StrPath, main: str) -> "GrantPlace
     return GrantPlace(sorted({r for r in repos if r}), remote, main, default)
 
 
-def _grant_entries(
-    scope: "grants.Scope", where: GrantPlace, quote: str, said: Source, session: str
+def _grant_entries(  # noqa: PLR0913 — the scope, its place, and the words that grant it
+    scope: "grants.Scope",
+    where: GrantPlace,
+    quote: str,
+    said: Source,
+    session: str,
+    *,
+    asked: str | None = None,
 ) -> list[dict[str, object]]:
-    """Return the marker entries a grant adds: one per verb, or the budget's one."""
+    """Return the marker entries a grant adds: the budget's one, or one per pair.
+
+    A pair is a verb and a target (grants.pairs): each is checked and dropped on its
+    own. asked is the lead's question a reply granted it by (`asked_question`, a report
+    only: grant_stands never reads it), None for the user's own words.
+    """
     from . import grants
 
     told = {
@@ -639,18 +667,19 @@ def _grant_entries(
         "source": said.kind,
         "said": said.at,
         "session": session,
+        "asked_question": asked,
         "at": now(),
         "dropped": None,
         "replaced_by": None,
     }
-    target = scope.target or ""
     if scope.kind == "budget":
-        standing = target == "standing"
-        ceiling = None if standing else float(target[:-1])
+        figure = scope.target or ""
+        standing = figure == "standing"
+        ceiling = None if standing else float(figure[:-1])
         budget = {"ceiling": ceiling, "standing": standing, "basis": None}
         return [{"kind": "budget", **budget, **told}]
     entries: list[dict[str, object]] = []
-    for verb in scope.verbs:
+    for verb, target in grants.pairs(scope):
         ref = target[1:] if verb in grants.REF_VERBS else None
         item = None if verb in grants.REF_VERBS else target or None
         if verb == "api-write":
@@ -727,7 +756,10 @@ def _grant(a: RouteArgs, m: dict[str, object], repo: StrPath, session: str) -> i
 
     The quote must be one of the user's words this run (_grant_sources) and grant
     exactly the scope (grants.check_quote); the scope's remote resolves to git's own
-    push URLs. Refused, nothing is written: the marker's change returns first.
+    push URLs. Refused, nothing is written: the marker's change returns first; a
+    refusal by rules 2-5 or R ends with the one question to ask (GRANT_ASK), a rule-1
+    refusal of a reply-shaped quote with REPLY_HINT. Each recorded line names the
+    question a reply answered and an `mr-*` grant's command forms (_form).
     """
     from . import grants
 
@@ -741,7 +773,8 @@ def _grant(a: RouteArgs, m: dict[str, object], repo: StrPath, session: str) -> i
         return 2
     scope = grants.parse_scope(kind, text)
     if isinstance(scope, str):
-        print(f"{flag}: {scope}; nothing was recorded.")
+        # the grammar, never a guess at what the scope meant
+        print(f"{flag}: {scope}; nothing was recorded.\n{grants.SCOPE_GRAMMAR}")
         return 2
     try:
         with git_deadline(common.HOOK_GIT_SECONDS):
@@ -754,18 +787,37 @@ def _grant(a: RouteArgs, m: dict[str, object], repo: StrPath, session: str) -> i
         print(f"{flag}: {where}; nothing was recorded.")
         return 2
     quote = a.quote or ""
-    said, why = _match(scope, quote, _grant_sources(path, m, session), where)
+    said, why, asked = _match(scope, quote, _grant_sources(path, m, session), where)
     if said is None:
-        ask = GRANT_ASK if re.match(r"rule [2-5]:", why) else ""
+        ask = ""
+        if re.match(r"rule (?:[2-5]|R):", why):
+            ask = GRANT_ASK.format(question=grants.ask_text(scope))
+        elif why.startswith("rule 1:") and grants.reply_shaped(quote):
+            ask = REPLY_HINT
         print(f"{flag}: refused, {why}; nothing was recorded.{ask}")
         return 2
-    added = _add_grants(m, _grant_entries(scope, where, quote, said, session))
-    target, on = scope.target or "", ", ".join(where.repos)
-    for (gid, replaced), verb in zip(added, scope.verbs, strict=True):
+    added = _add_grants(
+        m, _grant_entries(scope, where, quote, said, session, asked=asked)
+    )
+    on = ", ".join(where.repos)
+    answering = f' answering "{asked}"' if asked else ""
+    for (gid, replaced), (verb, target) in zip(added, grants.pairs(scope), strict=True):
         what = f"budget {target}" if kind == "budget" else f"{verb}{target} on {on}"
         tail = f" (replaces {', '.join(replaced)})" if replaced else ""
-        print(f'grant recorded: {gid} {what} — "{quote}"{tail}')
+        print(
+            f'grant recorded: {gid} {what} — "{quote}"{answering}'
+            f"{_form(verb, target)}{tail}"
+        )
     return 0
+
+
+def _form(verb: str, target: str) -> str:
+    """Return which command forms an `mr-*` grant covers, after `; `; else ""."""
+    if not verb.startswith("mr-"):
+        return ""
+    if target.startswith("!"):
+        return f"; covers the number and URL forms of {target} only"
+    return f"; covers the branch form and the bare form on {target[1:]} only"
 
 
 def _grant_drop(a: RouteArgs, m: dict[str, object]) -> int:
@@ -834,7 +886,11 @@ def grant_stands(
         for s in _grant_sources(path, marker, session, whole=True)
         if s.at == g.get("said")
     ]
-    keys = ("kind", "verb", "repos", "remote", "ref", "item", "class")
+    keys = ("kind", "verb", "repos", "remote", "ref", "class")
+    verb = str(g.get("verb"))
+    item = g.get("item")
+    # a PR item compares as `!<n>` on both sides, however an older grant stored it
+    item = grants.mr_item(verb, item) if isinstance(item, str) else item
     for text in _scope_texts(g) if sources else ():
         scope = grants.parse_scope("outward", text)
         if isinstance(scope, str):
@@ -842,9 +898,12 @@ def grant_stands(
         where = _grant_place(scope, repo, a.main or "main")
         if isinstance(where, str):
             continue
-        said, _ = _match(scope, quote, sources, where)
+        said, _, _ = _match(scope, quote, sources, where)
         built = _grant_entries(scope, where, quote, said, session) if said else []
-        if any(all(e.get(k) == g.get(k) for k in keys) for e in built):
+        if any(
+            all(e.get(k) == g.get(k) for k in keys) and e.get("item") == item
+            for e in built
+        ):
             return True
     return False
 

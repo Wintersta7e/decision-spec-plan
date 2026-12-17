@@ -119,7 +119,9 @@ def _grants_tell(entry: RegistryEntry, prompt: str) -> str:
     """Return the tells a user message gets about grants, each after one space.
 
     The grants in force, which the message may withdraw or change; and a nudge when
-    it seems to permit outward steps (grants.nudge), which decides nothing.
+    it seems to permit outward steps (grants.nudge), else when it reads as a bare
+    reply (grants.reply_shaped) that may answer the lead's question; neither decides
+    anything.
     """
     from . import grants
 
@@ -138,6 +140,11 @@ def _grants_tell(entry: RegistryEntry, prompt: str) -> str:
         tell += (
             f" It names {', '.join(verbs)}; if it grants them for the route, record "
             f'--grant outward … --quote "{said}" now.'
+        )
+    elif grants.reply_shaped(prompt):
+        tell += (
+            " If it answers your question naming outward steps or a budget, record "
+            'them with --grant … --quote "<the whole reply>".'
         )
     return tell
 

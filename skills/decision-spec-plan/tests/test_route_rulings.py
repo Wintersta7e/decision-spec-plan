@@ -111,6 +111,16 @@ class ScopedRulings(support.Route):
         name = self.rulings("p1-03-c-rulings.md", OTHER)
         _ = self.hook(HELD.format(name), self.commit("z2"))
 
+    def test_non_tri_commit(self) -> None:
+        """AC-P15-2-30: a commit given to an in-text function holds as a commit does."""
+        self.agent("z5", "exec-p1-03-c", "Go.")
+        name = self.rulings("p1-03-c-rulings.md", OTHER)
+        plain = self.commit("z5")
+        _ = self.hook(HELD.format(name), plain)
+        wrapped = plain.replace("git commit -m x", "f() { :; }; f git commit -m x")
+        self.ok("the call is in the event", wrapped != plain, wrapped)
+        _ = self.hook(HELD.format(name), wrapped)
+
     def test_dispatch_file(self) -> None:
         """A file the dispatch names holds only for an entry naming the agent."""
         self.agent("z3", "exec-p1-03-c", "Rulings: lanes/p1-09-x-rulings.md")

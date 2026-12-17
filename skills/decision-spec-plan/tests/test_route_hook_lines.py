@@ -9,6 +9,8 @@ after `--end` (AC-P14-2-29, -30).
 """
 
 import json
+import os
+from typing import cast
 
 import support
 from support import ev, human, jline, sent, ts
@@ -20,6 +22,9 @@ AFTER_END = (
     "/Review fixes on the route's change re-activate the route \\(--activate\\)/"
 )
 SETUP = "/execution belongs to an exec- group in a lane worktree \\(execution.md\\)/"
+SETUP_TEXT = "execution belongs to an exec- group"
+WAIT = "/this runs in the background and its end wakes you/"
+WAIT_TEXT = "its end wakes you"
 
 
 def turn(offset: float, effort: str = "") -> str:
@@ -80,18 +85,37 @@ class Effort(support.Route):
         _ = self.hook("silent", self.dispatch())
 
 
-class Setup(support.Route):
-    """A build or setup command the lead runs, by where it runs."""
+class Lines(support.Route):
+    """The lead's Bash events, for the lines the hook adds to them."""
 
-    def bash(self, command: str, cwd: object, agent: str = "") -> str:
-        """The PreToolUse event of a Bash command run in cwd, by agent when given."""
+    def bash(
+        self,
+        command: str,
+        cwd: object,
+        agent: str = "",
+        run_in_background: object = None,
+        session: str = "s1",
+    ) -> str:
+        """The PreToolUse event of a Bash command run in cwd, by agent when given.
+
+        run_in_background, when not None, is the tool input's value for that key.
+        """
         who = f',"agent_id":"{agent}"' if agent else ""
+        bg = (
+            ""
+            if run_in_background is None
+            else f',"run_in_background":{json.dumps(run_in_background)}'
+        )
         return ev(
             "PreToolUse",
-            "s1",
-            f'"tool_name":"Bash","tool_input":{{"command":{json.dumps(command)}}},'
+            session,
+            f'"tool_name":"Bash","tool_input":{{"command":{json.dumps(command)}{bg}}},'
             f'"cwd":"{cwd}","transcript_path":"{self.LEAD}"{who}',
         )
+
+
+class Setup(Lines):
+    """A build or setup command the lead runs, by where it runs."""
 
     def test_setup_line(self) -> None:
         """AC-P14-2-28: the main checkout gets it; a lane worktree or agent, none."""
@@ -111,6 +135,78 @@ class Setup(support.Route):
         other = self.init_repo(self.T / "other")
         _ = self.hook("silent", self.bash("npm run setup", other))
         _ = self.hook("silent", self.bash("npm run setup", self.T))
+
+    def test_setup_line_repo(self) -> None:
+        """AC-P15-3-19: gate.py is judged by the directory it gates, in the foreground.
+
+        This replaces the cwd-only test: a gate the lead runs from the main checkout
+        on a lane's worktree is no setup run.
+        """
+        gate = "python3 scripts/gate.py .plan p1-01"
+        for repo in (f"--repo {self.WT}", f"--repo={self.WT}", f"--re {self.WT}"):
+            _ = self.hook("silent", self.bash(f"{gate} {repo} -- make check", self.R))
+        back = os.path.relpath(self.R, self.WT)
+        for repo in (
+            f"--repo {self.R}",
+            f"--repo={back}",
+            f"--repo . --repo {self.R}",
+        ):
+            _ = self.hook(SETUP, self.bash(f"{gate} {repo} -- make check", self.WT))
+        _ = self.hook(SETUP, self.bash(f"{gate} -- make --repo {self.WT}", self.R))
+        for repo in ('--repo "$W"', "--repo $(pwd)", "--repo ~/r", '"$REPO_ARG"'):
+            _ = self.hook("silent", self.bash(f"{gate} {repo} -- make check", self.R))
+        for flag in (False, "true"):
+            _ = self.hook(
+                SETUP,
+                self.bash(f"{gate} -- make check", self.R, run_in_background=flag),
+            )
+        out = self.hook(
+            WAIT, self.bash(f"{gate} -- make check", self.R, run_in_background=True)
+        )
+        self.ok("a background gate gets no setup line", SETUP_TEXT not in out, out)
+        _ = self.hook(SETUP, self.bash("npm run setup", self.R, run_in_background=True))
+
+
+class Wait(Lines):
+    """AC-P15-3-18: the lead's own background call is told what to do until it ends."""
+
+    def test_wait_line(self) -> None:
+        """Only the lead's boolean `run_in_background: true` gets WAIT_LINE."""
+        from dsp_route.holds import WAIT_LINE
+
+        out = self.hook(WAIT, self.bash("sleep 30", self.T, run_in_background=True))
+        data = cast("dict[str, dict[str, str]]", json.loads(out))
+        ctx = data["hookSpecificOutput"]["additionalContext"]
+        self.ok("the whole line, alone", ctx == WAIT_LINE, ctx)
+        _ = self.hook("silent", self.bash("sleep 30", self.T))
+        for flag in (False, "true", 1):
+            _ = self.hook(
+                "silent", self.bash("sleep 30", self.T, run_in_background=flag)
+            )
+        _ = self.hook(
+            "silent", self.bash("sleep 30", self.T, agent="a1", run_in_background=True)
+        )
+        _ = self.hook(
+            "silent",
+            self.bash("sleep 30", self.T, run_in_background=True, session="s9"),
+        )
+
+    def test_held_call_gets_no_wait_line(self) -> None:
+        """A call the outward hold asks carries the decision alone."""
+        out = self.hook(
+            "ask:.", self.bash("gh pr merge 5", self.R, run_in_background=True)
+        )
+        self.ok("no wait line beside a decision", WAIT_TEXT not in out, out)
+
+    def test_one_document(self) -> None:
+        """A background setup run: one JSON document, the setup line then WAIT_LINE."""
+        out = self.hook(
+            WAIT, self.bash("npm run setup", self.R, run_in_background=True)
+        )
+        data = cast("dict[str, dict[str, str]]", json.loads(out))
+        ctx = data["hookSpecificOutput"]["additionalContext"]
+        at = (ctx.find(SETUP_TEXT), ctx.find(WAIT_TEXT))
+        self.ok("setup line first, then WAIT_LINE", -1 < at[0] < at[1], ctx)
 
 
 def idle(offset: float, name: str, **fields: str) -> str:

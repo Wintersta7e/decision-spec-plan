@@ -25,7 +25,11 @@ Every ask follows this: a decision call, a scope question, a budget, a push.
   it delivers every ask; a "done" report opens the same way (`execution.md`, Report; F89).
 - **A publish, a push or an API write is asked by name.** The option names the command and its
   target (`npm publish` of which packages, the remote and branch); a "go" to something else never
-  covers it, and a standing "later" rules it out until the user lifts it. **Why:** one lead
+  covers it, and a standing "later" rules it out until the user lifts it. A grant question, the
+  one `--grant` prints, is the message's one `?` sentence and the whole of its last paragraph: a
+  yes/no `Can I …` with no `or`, `without` or `but`. Its case against goes in the paragraph
+  before it, and a doubt word anywhere in the message (`if`, `after`, `not` …) leaves the yes
+  granting nothing. **Why:** one lead
   published five immutable packages on a bare "go" against the user's "CI and publishing later";
   the re-plan cost 3.9M (F81).
 - **The hook tallies the answers.** If 9 of the last 10 took your recommendation, it says so:

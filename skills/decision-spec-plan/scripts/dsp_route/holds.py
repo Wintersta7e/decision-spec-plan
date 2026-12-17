@@ -8,6 +8,7 @@ hook's own: it runs before any route is read.
 
 import contextlib
 import io
+import itertools
 import pathlib
 import re
 import statistics
@@ -571,6 +572,11 @@ def effort_line(
     )
 
 
+def _runs_gate(c: shell_cmd.Cmd) -> bool:
+    """Return whether a command runs gate.py, as its program or its first argument."""
+    return "gate.py" in (w.rpartition("/")[2] for w in c.argv[:2])
+
+
 def _runs_setup(c: shell_cmd.Cmd) -> bool:
     """Return whether a command runs `npm`, `make setup`, `./setup*` or gate.py."""
     argv = c.argv
@@ -578,38 +584,105 @@ def _runs_setup(c: shell_cmd.Cmd) -> bool:
         c.name == "npm"
         or (c.name == "make" and argv[1:2] == ["setup"])
         or argv[0].startswith("./setup")
-        or "gate.py" in (w.rpartition("/")[2] for w in argv[:2])
+        or _runs_gate(c)
     )
+
+
+# gate.py's --repo and the prefixes argparse takes for it
+REPO_OPTION = frozenset({"--r", "--re", "--rep", "--repo"})
+
+
+def _gate_dir(c: shell_cmd.Cmd, cwd: str) -> str | None:
+    """Return the directory a gate.py command runs its gate in, None when computed.
+
+    Its last `--repo DIR` or `--repo=DIR` before `--` (a relative one under cwd),
+    else cwd, as gate.py's parser reads them; any word there with an expansion, or a
+    `~`, is None: the directory is then not read.
+    """
+    at = next(i for i, w in enumerate(c.argv[:2]) if w.rpartition("/")[2] == "gate.py")
+    words = list(
+        itertools.takewhile(
+            lambda w: not (w.static and w.text == "--"), c.words[at + 1 :]
+        )
+    )
+    if not all(w.static for w in words):
+        return None
+    found = cwd
+    for k, w in enumerate(words):
+        name, eq, value = w.text.partition("=")
+        if name not in REPO_OPTION:
+            continue
+        if not eq:
+            value = words[k + 1].text if k + 1 < len(words) else ""
+        if value.startswith("~"):
+            return None
+        found = str(pathlib.Path(cwd, value))
+    return found
+
+
+def _main_checkout(path: str, repo: str) -> bool:
+    """Return whether path lies in the main worktree of repo's repository."""
+    where = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
+    rc, here = git(path, *where)
+    _, own = git(repo, *where)
+    common, _, gitdir = here.partition("\n")
+    if rc or not own or common != own.splitlines()[0]:
+        return False
+    return gitdir == common  # else a linked worktree: a lane's
 
 
 def setup_line(event: Mapping[str, object], repo: str) -> str | None:
     """Return the line on the lead's build or setup run in the route's main checkout.
 
-    A part the shell reader reads runs `npm`, `make setup`, `./setup*` or gate.py, with
-    the event's cwd in the main worktree of repo's repository (not a linked one): a
-    task's build belongs to its group, in its lane's worktree. Else None.
+    A part the shell reader reads runs `npm`, `make setup` or `./setup*` with the
+    event's cwd, or gate.py in the foreground with the directory it gates
+    (_gate_dir), in the main worktree of repo's repository (not a linked one): a
+    task's build belongs to its group, in its lane's worktree. Else None: a gate the
+    lead runs on a lane's worktree, or in the background, is no setup run. This
+    replaces the cwd-only test, which named a gate run from the main checkout on a
+    lane's worktree.
     """
     cwd = event.get("cwd")
     if event.get("tool_name") != "Bash" or event.get("agent_id") or not cwd:
         return None
-    command = str(_tool_input(event).get("command") or "")
-    if not any(
-        isinstance(c, shell_cmd.Cmd) and _runs_setup(c)
-        for _, c in shell_cmd.events(command)
-    ):
+    tool_input = _tool_input(event)
+    background = tool_input.get("run_in_background") is True
+    dirs: list[str] = []
+    for _, c in shell_cmd.events(str(tool_input.get("command") or "")):
+        if not (isinstance(c, shell_cmd.Cmd) and _runs_setup(c)):
+            continue
+        if not _runs_gate(c):
+            dirs.append(str(cwd))
+        elif not background and (where := _gate_dir(c, str(cwd))) is not None:
+            dirs.append(where)
+    if not any(_main_checkout(d, repo) for d in dict.fromkeys(dirs)):
         return None
-    where = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
-    rc, here = git(str(cwd), *where)
-    _, own = git(repo, *where)
-    common, _, gitdir = here.partition("\n")
-    if rc or not own or common != own.splitlines()[0]:
-        return None
-    if gitdir != common:
-        return None  # a linked worktree: a lane's
     return (
         "route_state.py (hook): execution belongs to an exec- group in a lane worktree "
         "(execution.md)"
     )
+
+
+# The lead's line on its own background call: what to do until the call ends.
+WAIT_LINE = (
+    "route_state.py (hook): this runs in the background and its end wakes you. Until "
+    "then take the route's next independent item — a returned agent's work to rule, "
+    "the next ready item's harvest or preflight, a ready lane, the planning files — "
+    "and end the turn only when none is left; never a build, suite or benchmark of "
+    "your own beside it, nor a file this job or a running agent reads or writes "
+    '(execution.md, "While a job or an agent runs").'
+)
+
+
+def wait_line(event: Mapping[str, object]) -> str | None:
+    """Return WAIT_LINE on the lead's Bash call run in the background, else None.
+
+    Only the boolean `run_in_background: true` counts; any other value, a string
+    "true" included, says nothing.
+    """
+    if event.get("tool_name") != "Bash" or event.get("agent_id"):
+        return None
+    return WAIT_LINE if _tool_input(event).get("run_in_background") is True else None
 
 
 def _verifier_hold(

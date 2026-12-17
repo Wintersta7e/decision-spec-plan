@@ -19,6 +19,26 @@ from unittest import mock
 from typing_extensions import override
 
 import support
+from reading_rows import (
+    DIFF_HELD,
+    EVAL_ALIKE,
+    EVAL_ALIKE_KNOWN,
+    EVAL_OPERAND_DATA,
+    EVAL_OPERAND_HELD,
+    HELD_ROWS,
+    HEREDOC_DATA,
+    HEREDOC_SUBST_HELD,
+    OVER_HOLD,
+    PARAM_SUBST_HELD,
+    SCRIPTS,
+    SECOND_EVAL_DATA,
+    SECOND_EVAL_HELD,
+    SUBSCRIPT_HELD,
+    fill,
+    forms,
+    many_readings,
+)
+from reading_rows import wrap as wrap_row
 from support import RS, Result, grep
 
 if TYPE_CHECKING:
@@ -1231,6 +1251,51 @@ class NewestLogDecides(support.Sandbox):
         )
 
 
+class OwnRoute(support.Sandbox):
+    """A held push names this session's route, never another session's."""
+
+    def route(self, name: str, session: str) -> "Path":
+        """A repository name with a route marker registered to session: the marker."""
+        repo = self.init_repo(self.T / name)
+        marker = repo / ".git" / f"dsp-route-{name}.json"
+        plan = {"planning_dir": str(self.T / f"plan-{name}")}
+        _ = self.write(marker, json.dumps(plan))
+        entry = self.HOME / ".claude/dsp-routes" / f"{session}.json"
+        _ = self.write(entry, json.dumps({"marker": str(marker)}))
+        return marker
+
+    def test_hold_names_own_route(self) -> None:
+        """AC-P15-2-31: a push the guard cannot place names no stranger's route."""
+        a, b = self.route("a", "sid-a"), self.route("b", "sid-b")
+        c = self.init_repo(self.T / "c")
+        event = {
+            "tool_input": {"command": 'cd "$W" && git push origin x'},
+            "cwd": str(c),
+            "session_id": "sid-c",
+        }
+        r = self.py(support.GUARD, input=json.dumps(event), merge=True)
+        strangers = [str(a), str(b), str(self.T / "plan-a"), str(self.T / "plan-b")]
+        self.ok("no route of its own: held", r.code == HELD, r.out)
+        self.ok(
+            "names no other session's marker or planning dir",
+            not any(s in r.out for s in strangers),
+            r.out,
+        )
+        live = 2  # the routes registered to other sessions
+        self.ok(
+            f"says the route is not this session's, {live} live",
+            "not this session's" in r.out and f"({live} live)" in r.out,
+            r.out,
+        )
+        d = self.route("d", "sid-c")
+        r = self.py(support.GUARD, input=json.dumps(event), merge=True)
+        self.ok(
+            "a route of its own elsewhere: held, naming it",
+            r.code == HELD and str(d) in r.out and str(a) not in r.out,
+            r.out,
+        )
+
+
 class PushWordFlow(support.Route):
     """A route on R, whose origin is a bare repository, and no gate log.
 
@@ -1988,6 +2053,183 @@ class PushWordFlow(support.Route):
             and two in r.out,
             r.out,
         )
+
+
+class AddedReadings(support.Route):
+    """AC-P15-2-2, -2-7: a push bash runs inside a `${…}` operand is held."""
+
+    PUSH: ClassVar[str] = "git push origin x"
+
+    def rows_scripts(self) -> None:
+        """The rows' scripts in R, each filled with the push, removed after the test."""
+        for name, text in SCRIPTS.items():
+            f = self.write(self.R / name, fill(text, self.PUSH))
+            f.chmod(0o755)
+            self.addCleanup(self.rm, f)
+
+    def held(self, rows: tuple[tuple[str, str], ...]) -> None:
+        """Each row filled with the push is held."""
+        self.rows_scripts()
+        for text, _ in rows:
+            _ = self.guard(HELD, self.R, fill(text, self.PUSH))
+
+    def test_param_substitution_held(self) -> None:
+        """A push in a `${…}` operand, in every context: held."""
+        self.held(PARAM_SUBST_HELD)
+        n = len(PARAM_SUBST_HELD)
+        self.ok(f"{n} rows", n == 25)  # noqa: PLR2004 - the table's rows
+
+    def test_over_hold(self) -> None:
+        """A push bash does not run here is held all the same (documented)."""
+        self.held(OVER_HOLD)
+        n = len(OVER_HOLD)
+        self.ok(f"{n} rows", n == 13)  # noqa: PLR2004 - the table's rows
+
+    def test_eval_operands(self) -> None:
+        """A push in a `trap` action or `mapfile -C` callback: held; no code: exit 0.
+
+        A computed action is not read: the push guard passes it.
+        """
+        self.held(EVAL_OPERAND_HELD)
+        for text, _ in EVAL_OPERAND_DATA:
+            _ = self.guard(0, self.R, fill(text, self.PUSH))
+        _ = self.guard(0, self.R, 'trap "$a" EXIT')
+        n = len(EVAL_OPERAND_HELD), len(EVAL_OPERAND_DATA)
+        self.ok(f"{n} rows", n == (8, 6))
+
+    def test_eval_alike(self) -> None:
+        """A push in a partly computed `trap` action or callback: held, as its `eval`.
+
+        After a computed option too, and with the variable set earlier in the line.
+        """
+        for text, _ in EVAL_ALIKE + EVAL_ALIKE_KNOWN:
+            _ = self.guard(HELD, self.R, fill(text, self.PUSH))
+        n = len(EVAL_ALIKE), len(EVAL_ALIKE_KNOWN)
+        self.ok(f"{n} rows", n == (5, 5))
+
+    def test_second_evaluation(self) -> None:
+        """A push in text bash evaluates a second time: held; never evaluated: exit 0.
+
+        AC-P15-2-33: a prompt expansion, `PS4` under `set -x`, an arithmetic operand or
+        `-i` value, a `printf -v`/`read`/`unset` subscript.
+        """
+        self.held(SECOND_EVAL_HELD)
+        for text, _ in SECOND_EVAL_DATA:
+            _ = self.guard(0, self.R, fill(text, self.PUSH))
+        n = len(SECOND_EVAL_HELD), len(SECOND_EVAL_DATA)
+        self.ok(f"{n} rows", n == (13, 2))
+
+    def test_subscript_shape(self) -> None:
+        """A push in a subscript, wherever the line uses it as a name: held."""
+        self.held(SUBSCRIPT_HELD)
+        n = len(SUBSCRIPT_HELD)
+        self.ok(f"{n} rows", n == 17)  # noqa: PLR2004 - the table's rows
+
+    def test_unset_subscript(self) -> None:
+        """AC-P15-2-33: a push in an `unset` subscript alone: exit 2."""
+        rows = tuple(r for r in SECOND_EVAL_HELD if r[1] in ("U1", "U2"))
+        for text, _ in rows:
+            _ = self.guard(HELD, self.R, fill(text, self.PUSH))
+        self.ok(f"{len(rows)} rows", len(rows) == 2)  # noqa: PLR2004 - U1, U2
+
+    def test_heredoc_substitution_held(self) -> None:
+        """A push in an unquoted heredoc body, whatever the body feeds: held."""
+        self.held(HEREDOC_SUBST_HELD)
+        n = len(HEREDOC_SUBST_HELD)
+        self.ok(f"{n} rows", n == 25)  # noqa: PLR2004 - the table's rows
+
+    def test_differential_rows_held(self) -> None:
+        """Each push the seeded shell differential found passing: held."""
+        self.held(DIFF_HELD)
+        self.ok(f"{len(DIFF_HELD)} rows", DIFF_HELD)
+
+    def test_heredoc_data(self) -> None:
+        """A body bash does not expand, or text in one that runs nothing: exit 0."""
+        self.rows_scripts()
+        for text, _ in HEREDOC_DATA:
+            _ = self.guard(0, self.R, fill(text, self.PUSH))
+        self.ok(f"{len(HEREDOC_DATA)} rows", HEREDOC_DATA)
+
+    def test_deep_nesting_held(self) -> None:
+        """A push `$(` 250 and 1,000 deep, past the walk's recursion: held flat."""
+        for depth in (250, 1000):
+            command = "echo " + "$(" * depth + self.PUSH + ")" * depth
+            r = self.guard(HELD, self.R, command)
+            self.ok(
+                f"{depth} deep: the hold names the flat reading",
+                grep(r.out, "nested too deep to read") and grep(r.out, self.PUSH),
+                r.out,
+            )
+
+    # A push bash joins from pieces: quotes, `\`, an expansion that may be empty, a
+    # name an assignment or an operand gives
+    DEEP_JOINED: ClassVar[tuple[str, ...]] = (
+        "g'i't pu\"sh\" origin x",
+        'gi""t push origin x',
+        "g$@it push origin x",
+        "\\g\\i\\t push origin x",
+        "x=git; $x push origin x",
+        "${x:-git} push origin x",
+        "git ${y:-push} origin x",
+        "g${x-zz}it ${y:-push} origin x",
+        # an expansion's name ends at a quote or `\`, before they are joined
+        '"$X"git push origin x',
+        "$X''git push origin x",
+        "$X\\git push origin x",
+        '"${X}"git push origin x',
+        '$@"git" push origin x',
+    )
+
+    def test_deep_nesting_joined(self) -> None:
+        """Each DEEP_JOINED push 250 deep is held flat, named as read so."""
+        for inner in self.DEEP_JOINED:
+            command = "echo " + "$(" * 250 + inner + ")" * 250
+            r = self.guard(HELD, self.R, command)
+            self.ok(
+                f"{inner}: the hold names the flat reading",
+                grep(r.out, "nested too deep"),
+                r.out,
+            )
+
+    def test_many_readings_held(self) -> None:
+        """A push in an aliased `case` chain 12, 20 and 40 deep: held, read flat.
+
+        Its readings double per level; past those a line may hold, it is read flat.
+        """
+        for levels in (12, 20, 40):
+            r = self.guard(HELD, self.R, many_readings(levels, self.PUSH))
+            self.ok(
+                f"{levels} deep: the hold names the flat reading",
+                grep(r.out, "read flat: too many readings") and grep(r.out, self.PUSH),
+                r.out,
+            )
+
+    def test_many_readings_local(self) -> None:
+        """The same chain 40 deep with no push in it runs: exit 0."""
+        _ = self.guard(0, self.R, many_readings(40, "date"))
+
+    def test_deep_nesting_local(self) -> None:
+        """A line as deep with no push in it, joined, runs: exit 0."""
+        for depth in (250, 1000):
+            for inner in ("date", "git status", "echo \"$X\" 'pu'sh"):
+                command = "echo " + "$(" * depth + inner + ")" * depth
+                _ = self.guard(0, self.R, command)
+
+    def test_wrapper_sweep(self) -> None:
+        """Each held row is read as a push in every form it is run in."""
+        import push_guard  # the hook imports it lazily (TID253)
+
+        self.rows_scripts()
+        n = 0
+        with mock.patch.dict(os.environ, self.env):
+            for text, rid in HELD_ROWS:
+                for template in forms(text):
+                    command = wrap_row(fill(text, self.PUSH), template)
+                    self.ok(
+                        f"{rid} in {template!r}", push_guard.walk(command, str(self.R))
+                    )
+                    n += 1
+        self.ok(f"{len(HELD_ROWS)} rows x wrappers: {n} lines read", n > 0)
 
 
 if __name__ == "__main__":

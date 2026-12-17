@@ -455,7 +455,7 @@ class Shape(support.Sandbox):
     """AC-P14-3-20: the spawn test's layer, its one locator and the names it reads."""
 
     def test_layer(self) -> None:
-        """Spawns is alone in a layer below commands and above common; imports none."""
+        """Spawns sits below commands and above common, beside argflow; imports none."""
         tool = support.pyproject_tool(self)
         contracts = cast("list[dict[str, object]]", tool["importlinter"]["contracts"])
         layers = next(
@@ -465,9 +465,10 @@ class Shape(support.Sandbox):
         )
         names = [[n.strip() for n in layer.split("|")] for layer in layers]
         at = next(i for i, n in enumerate(names) if "commands" in n)
+        own = next((i for i, n in enumerate(names) if "spawns" in n), -1)
         self.ok(
             "spawns below commands, above common",
-            "spawns" in layers and at < layers.index("spawns") < layers.index("common"),
+            at < own < layers.index("common") and names[own] == ["spawns", "argflow"],
             layers,
         )
         tree = ast.parse((support.SCRIPTS / "dsp_route/spawns.py").read_text("utf-8"))
@@ -684,7 +685,6 @@ SEEN_OUTPUT = [
     f"python3 -c hash; hash -p /bin/sh cat; {PRINTED} | cat",
     f"python3 -c 'PATH=1'; PATH=.:$PATH; {PRINTED}",
     f"python3 -c '()'; python3(){{ command python3 \"$@\" | sh; }}; {PRINTED}",
-    f"{PRINTED} || true",
     f"{PRINTED} &",
     f"{{ {PRINTED}; }}",
     f"! {PRINTED}",
@@ -750,10 +750,50 @@ MUST_RUN = [
         "    return len(xs)\n\n\nprint(show(lines))\nPY"
     ),
     f"python3 -I -c 'for cmd in {FAR_STRINGS}: print(len(cmd.split()))'",
+    # [p15] a body that starts the line, every later part after `;`, `&&`, `||` or a
+    # newline: nothing sees its output or rebinds its name (`|| true` was held)
+    f"{PRINTED} || true",
+    f"{PRINTED} && true",
+    f"{PRINTED} 2>&1; echo ok",
+    f"{PRINTED} >/dev/null; echo ok",
+    f"python3 -I - <<'PY'\nprint('{MERGE}')\nPY\nrg x .",
+    EDIT + "\necho ok",
 ]
 # a note appended and a Python edit on one line: more than the interpreter alone
 NOTE_THEN_EDIT = "cat >> notes.md <<'A' && " + EDIT.replace(
     "<<'EOF'\n", "<<'EOF'\n- gh pr merge 3\nA\n"
+)
+WRITE_X = f"python3 -c \"open('x.sh','w').write('{MERGE}')\""
+# a body that starts the line beside a later part that may run what it printed or
+# wrote, or change what its name runs
+FAR_SIDE_B = [
+    f"{PRINTED}; $_",
+    f'{PRINTED}; "$_"',
+    f"python3 -c '{MERGE}'; $_",
+    *(
+        f"{WRITE_X}; {run}"
+        for run in ("./x.sh", "bash x.sh", "source x.sh", ". ./x.sh")
+    ),
+    f'{PRINTED} && eval "$(cat out)"',
+    f"{PRINTED}; python3() {{ sh; }}",
+    f"{PRINTED}; for i in 1; do {PRINTED}; done",
+    f"{PRINTED} & echo x",
+    EDIT + '\nsh -c "$(cat x)"',
+    EDIT + "\nexec bash",
+]
+# an expanding heredoc runs its substitution before the interpreter starts
+EXPANDING_BODY = 'python3 - <<EOF\nprint("$(gh pr merge 1)")\nEOF\necho ok'
+# where a data body may stand: bare, it starts the line; in any other, it holds
+SWEEP_SHAPES = (
+    "@B@",
+    "w() {\n@B@\n}; w",
+    "for i in 1; do\n@B@\ndone",
+    "while true; do\n@B@\nbreak; done",
+    "{\n@B@\n}",
+    "(\n@B@\n)",
+    "if true; then\n@B@\nfi",
+    "case x in x)\n@B@\n;; esac",
+    "{\n@B@\n} > log",
 )
 BUILT_RUN = (
     "python3 -c \"import subprocess; c=['gh','release','create','v2']; "
@@ -823,7 +863,8 @@ MUST_HOLD: list[tuple[str, str]] = [
         "pr merge 3",
     ),
     *((_line("python", body), "pr merge 3") for body in INERT_LEAKS),
-    *((line, "pr merge 3") for line in [*SEEN_OUTPUT, NOTE_THEN_EDIT]),
+    *((line, "pr merge 3") for line in [*SEEN_OUTPUT, NOTE_THEN_EDIT, *FAR_SIDE_B]),
+    (EXPANDING_BODY, "pr merge 1"),
     *((line, "`gh ") for line in WORD_READ),
 ]
 
@@ -864,6 +905,25 @@ class HookEntry(support.Route):
         """Each must-hold row is asked of the lead, the outward command named."""
         for command, act in MUST_HOLD:
             _ = self.hook(f"ask:{re.escape(act)}", _bash(command))
+
+    def test_lone_body_sweep(self) -> None:
+        """AC-P15-2-20: a data body runs only bare; a piped one holds in every shape."""
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        counts = {"data runs": 0, "data held": 0, "piped held": 0}
+        for i, shape in enumerate(SWEEP_SHAPES):
+            data = shape.replace("@B@", EDIT + "\necho ok")
+            piped = shape.replace("@B@", f"{PRINTED} | sh")
+            runs = i == 0
+            self.ok(f"data {shape!r}", (line_state(data) is None) == runs)
+            _ = self.hook("silent" if runs else "ask:pr merge 3", _bash(data))
+            self.ok(f"piped {shape!r}", line_state(piped) is not None)
+            _ = self.hook("ask:pr merge 3", _bash(piped))
+            counts["data runs" if runs else "data held"] += 1
+            counts["piped held"] += 1
+        print(f"{len(SWEEP_SHAPES)} × 2 rows", counts)  # noqa: T201
+        total = sum(counts.values())
+        self.ok("rows read", total == 2 * len(SWEEP_SHAPES) > 0, counts)
 
     def test_spawn_source(self) -> None:
         """A hold from a read spawn call names the body it came from."""
