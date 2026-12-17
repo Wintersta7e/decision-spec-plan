@@ -12,6 +12,11 @@
           "type": "json",
           "path": "skills/decision-spec-plan/.claude-plugin/plugin.json",
           "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "skills/project-upkeep/.claude-plugin/plugin.json",
+          "jsonpath": "$.version"
         }
       ]
     }

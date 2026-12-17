@@ -1,9 +1,12 @@
-# Tool configuration only: the plugin is a set of standard-library scripts, not a package.
+# Tool configuration only: the plugins are sets of standard-library scripts, not packages.
 # Pinned tool versions live in requirements-dev.txt; `make check` runs every gate below.
 
 [tool.ruff]
 target-version = "py311"
-src = ["skills/decision-spec-plan/scripts", "skills/decision-spec-plan/tests"]
+src = [
+  "skills/decision-spec-plan/scripts", "skills/decision-spec-plan/tests",
+  "skills/project-upkeep/scripts", "skills/project-upkeep/tests",
+]
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -20,9 +23,9 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # Each script is a CLI whose stdout is its interface (hook output, reports, --help); 105 hits at
 # 3c70cb6. Tests stay under T201.
-"skills/decision-spec-plan/scripts/**" = ["T201"]
+"skills/*/scripts/**" = ["T201"]
 # pytest's assert is the test mechanism.
-"skills/decision-spec-plan/tests/**" = ["S101"]
+"skills/*/tests/**" = ["S101"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -40,8 +43,14 @@ max-statements = 50
 notice-rgx = "(?i)SPDX-License-Identifier: MIT"
 
 [tool.basedpyright]
-include = ["skills/decision-spec-plan/scripts", "skills/decision-spec-plan/tests"]
-extraPaths = ["skills/decision-spec-plan/scripts", "skills/decision-spec-plan/tests"]
+include = [
+  "skills/decision-spec-plan/scripts", "skills/decision-spec-plan/tests",
+  "skills/project-upkeep/scripts", "skills/project-upkeep/tests",
+]
+extraPaths = [
+  "skills/decision-spec-plan/scripts", "skills/decision-spec-plan/tests",
+  "skills/project-upkeep/scripts", "skills/project-upkeep/tests",
+]
 pythonVersion = "3.11"
 typeCheckingMode = "all"
 # Contradicts ruff ISC003, which requires implicit concatenation where explicit `+` joins
@@ -53,12 +62,12 @@ strict = true
 # no cache provider: .pytest_cache is not in .gitignore
 addopts = ["-ra", "--import-mode=importlib", "-p", "no:cacheprovider"]
 filterwarnings = ["error"]
-testpaths = ["skills/decision-spec-plan/tests"]
+testpaths = ["skills/decision-spec-plan/tests", "skills/project-upkeep/tests"]
 # sys.path comes from tests/conftest.py, which an installed copy (no pyproject.toml) also has
 
 [tool.coverage.run]
 branch = true
-source = ["skills/decision-spec-plan/scripts"]
+source = ["skills/decision-spec-plan/scripts", "skills/project-upkeep/scripts"]
 # The suite drives most scripts as subprocesses (tests/support.py); measure those too.
 patch = ["subprocess"]
 parallel = true
@@ -93,7 +102,7 @@ known_first_party = [
   "apply_markers", "criteria_check", "decision_check", "dsp_monitor", "dsp_route", "gate",
   "plan_lint",
   "push_guard", "route_state", "scope_check", "shell_cmd", "support", "test_check",
-  "usage_report",
+  "usage_report", "upkeep_check", "upkeep_evidence", "upkeep_support", "upkeep_testkit",
 ]
 
 [tool.ruff.lint.flake8-tidy-imports]
