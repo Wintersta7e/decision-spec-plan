@@ -51,11 +51,14 @@ the report into the lead's context, with the skill's files changed since the ses
 read them (F78), and after a compaction or a resume (SessionStart) the whole report and
 what to re-read. Re-run with --activate at each phase and in each new lead session;
 --end ends the route: it removes the marker and every session's registry entry that
-names it, and prints each. When the session's transcript lacks a record shape
-the hooks read (Claude Code changed its format), it prints a line naming the checks that
-are off: each lets every call through on a shape it cannot find. `--ci-harness <label>`
-names a suite CI runs that the local full gate does not; push_guard.py then also wants,
-per pushed commit, a gate log whose first 20 lines hold `harness=<label>` (F90).
+names it, and prints each; when it removed the marker it then prints one `upkeep:`
+line — run the project-upkeep skill on the repository, or none is installed
+(DSP_UPKEEP=0 in the settings env turns it off). When the session's transcript lacks
+a record shape the hooks read (Claude Code changed its format), it prints a line naming
+the checks that are off: each lets every call through on a shape it cannot find.
+`--ci-harness <label>` names a suite CI runs that the local full gate does not;
+push_guard.py then also wants, per pushed commit, a gate log whose first 20 lines hold
+`harness=<label>` (F90).
 
 --install-pre-push writes this plugin's pre-push hook into a user-level `core.hooksPath`
 directory, on the user's answer; it prints no report.

@@ -1,8 +1,12 @@
 # decision-spec-plan — install
 
-**From the marketplace** (the README's two commands) the plugin installs as
-`decision-spec-plan@decision-spec-plan`; skip to the settings below (agent teams, auto-compact
-window, headless). Install one copy only: a marketplace copy beside a skills-directory copy loads
+**From the marketplace** (the README's two commands),
+
+    /plugin marketplace add Wintersta7e/decision-spec-plan
+    /plugin install decision-spec-plan@decision-spec-plan
+
+the plugin installs as `decision-spec-plan@decision-spec-plan`; skip to the settings below (agent
+teams, auto-compact window, headless). Install one copy only: a marketplace copy beside a skills-directory copy loads
 the plugin and its hooks twice. The rest of this section is the manual install from a clone.
 
 `skills/decision-spec-plan/` is a Claude Code plugin that lives in the skills directory: the skill,
@@ -71,6 +75,9 @@ Agent teams are required: set `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` under `en
 Monitor tracking is optional: set `DSP_MONITOR=1` under `env` to record routed sessions' events
 (README, Monitor tracking).
 
+The route-end upkeep line is on by default: set `DSP_UPKEEP=0` under `env` to stop `--end`
+printing the one line that names the project-upkeep skill (below).
+
 Set an auto-compact window of about 300000 for the lead's model, e.g.
 `"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 300000}}` (or
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`): without it leads grew to ~965k context, where every turn costs
@@ -122,3 +129,16 @@ Before editing the skill, and after: `python3 -m pytest ~/.claude/skills/decisio
 — still above the 5,000 tokens a compaction re-attaches a skill body capped at; truncation keeps the
 start of the file, and the SessionStart hook's re-read restores the rest). The suite needs `pytest` and `typing-extensions`, which the plugin
 itself never imports: `pip install pytest typing-extensions`.
+
+## project-upkeep
+
+The second plugin, `skills/project-upkeep/`, keeps a project's CLAUDE.md, AGENTS.md and project
+skills current ([its README](skills/project-upkeep/README.md)). From the same marketplace:
+
+    /plugin install project-upkeep@decision-spec-plan
+
+or by hand from a clone, as `project-upkeep@skills-dir`:
+
+    git archive HEAD skills/project-upkeep | tar -x --strip-components=1 -C ~/.claude/skills
+
+Install one copy only, as for the first plugin. Its README lists the allow rules its scripts need.
