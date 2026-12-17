@@ -55,6 +55,10 @@ RUNNER = re.compile(r"\b(?:windows|macos)-(?:latest|\d[\w.-]*)\b")
 # How many routes a session left its entry keeps: the way back to a route that
 # recorded no event.
 PREVIOUS_MAX = 8
+# The skill a route end names, which is also its plugin's name.
+UPKEEP_SKILL = "project-upkeep"
+# "0" in the --end environment turns that line off; any other value leaves it on.
+UPKEEP_OFF = "DSP_UPKEEP"
 
 
 def foreign_runners(repo: StrPath) -> list[str]:
@@ -1092,11 +1096,63 @@ def _print_allow_rules(repo: pathlib.Path) -> None:
             print(rule)
 
 
+def _upkeep_installed(home: pathlib.Path, toplevel: pathlib.Path) -> bool:
+    """Whether a source finds the upkeep skill and its plugin key is not disabled.
+
+    The sources are a skills-directory copy (the user's or the repository's) and an
+    installed-plugin record whose install path exists. A key is disabled when the last
+    settings file holding it in `enabledPlugins` says false: the user's, then the
+    project's, then the local one. Nothing of that plugin is imported; unreadable JSON
+    finds nothing.
+    """
+    skill = pathlib.Path(".claude/skills", UPKEEP_SKILL, "SKILL.md")
+    keys: list[str] = []
+    if any((d / skill).is_file() for d in (home, toplevel)):
+        keys.append(f"{UPKEEP_SKILL}@skills-dir")
+    record = load_json(home / ".claude/plugins/installed_plugins.json")
+    for key, installs in (as_dict(record.get("plugins")) or {}).items():
+        paths = [(as_dict(i) or {}).get("installPath") for i in as_list(installs) or []]
+        if key.startswith(f"{UPKEEP_SKILL}@") and any(
+            isinstance(p, str) and pathlib.Path(p).is_dir() for p in paths
+        ):
+            keys.append(key)
+    scopes = [
+        as_dict(load_json(f).get("enabledPlugins")) or {}
+        for f in (
+            home / ".claude/settings.json",
+            toplevel / ".claude/settings.json",
+            toplevel / ".claude/settings.local.json",
+        )
+    ]
+    return any(
+        next((s[k] for s in reversed(scopes) if k in s), True) is not False
+        for k in keys
+    )
+
+
+def _print_upkeep_line(a: RouteArgs) -> None:
+    """Print the one line that names the upkeep skill, unless the switch is off."""
+    if os.environ.get(UPKEEP_OFF) == "0":
+        return
+    start = pathlib.Path(a.repo or a.planning_dir).resolve()
+    rc, top = common.git(start, "rev-parse", "--show-toplevel")
+    toplevel = pathlib.Path(top) if rc == 0 and top else start
+    switch = f"({UPKEEP_OFF}=0 in settings env turns this line off)"
+    if _upkeep_installed(pathlib.Path.home(), toplevel):
+        print(
+            f"upkeep: the route has ended — run the {UPKEEP_SKILL} skill on {toplevel}"
+            f" now {switch}"
+        )
+    else:
+        print(f"upkeep: no {UPKEEP_SKILL} skill installed, nothing to run {switch}")
+
+
 def end(a: RouteArgs) -> int:
     """Retire this planning dir's route: its marker and every entry that names it.
 
     Every session's registry entry, not only this one's: a route restarted in a new
-    session has two (R6).
+    session has two (R6). When the marker itself went, one last line names the upkeep
+    skill, or says none is installed.
 
     Returns:
         The exit code: 2 outside a repository, else 0.
@@ -1117,6 +1173,9 @@ def end(a: RouteArgs) -> int:
             removed.insert(0, path)
     for f in removed:
         print(f"removed {f}")
+    # only the marker's own removal ends a route: a stale registry entry is no end
+    if path in removed:
+        _print_upkeep_line(a)
     if not removed:
         print(f"--end: no route marker or registry entry for {planning}")
     return 0
