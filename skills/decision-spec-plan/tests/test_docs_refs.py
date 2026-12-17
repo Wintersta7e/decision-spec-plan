@@ -178,6 +178,7 @@ MODES_NEW = (
     "Unbounded pre-push review rounds",
     "Reader slices sized by a guessed figure",
     "A hung gate nobody waited on",
+    "The lead idling while its own job runs",
 )
 # rule cells the merged code made false: what each now holds and what it no longer says
 MODES_RULES = (
@@ -187,6 +188,7 @@ MODES_RULES = (
     ("F76", "under 12 KB of current state", "40 KB"),
     ("F81", "the user's own words granted", None),
     ("F113", "`delta=` stamp", "three rounds at most, then the user"),
+    ("F100", "DSP_GATE_SLOTS", "a few gate slots"),
 )
 # README's claims, each bullet found by its opening words: what it names now
 README_BULLETS = (
@@ -344,7 +346,11 @@ class ReferenceTexts(support.Sandbox):
             for p in sorted(PLUGIN.rglob("*"))
             if p.is_file()
             and p.relative_to(PLUGIN).parts[0] != "tests"
-            and "__pycache__" not in p.parts
+            and not any(
+                part == "__pycache__"
+                or (part.startswith(".") and part.endswith("_cache"))
+                for part in p.relative_to(PLUGIN).parts
+            )
         ]
         hits = [
             f"{p.relative_to(PLUGIN).as_posix()}:{i}"
@@ -453,6 +459,46 @@ class ReferenceTexts(support.Sandbox):
             for said in anchors:
                 with self.subTest(row=start, anchor=said):
                     self.ok(f"README's row {start!r} names {said!r}", said in row, row)
+
+
+class GrantsAndWait(support.Sandbox):
+    """AC-P15-3-20: the published grant text names the reply rule and its limits."""
+
+    @in_checkout
+    def test_grant_text(self) -> None:
+        """gates.md, README.md and user-questions.md name the yes to one question."""
+        refs = PLUGIN / "references"
+        gates = flat((refs / "gates.md").read_text(encoding="utf-8"))
+        for said in ("one yes/no question", "`!<n>`", "`@<branch>`"):
+            self.ok(f"gates.md names {said!r}", said in gates)
+        readme = flat((REPO / "README.md").read_text(encoding="utf-8"))
+        bullet = next(
+            (b for b in readme.split("- **") if b.startswith("No outward action")), ""
+        )
+        said = "a plain yes to the lead's one question"
+        self.ok(f"README's outward bullet names {said!r}", said in bullet, bullet)
+        asks = flat((refs / "user-questions.md").read_text(encoding="utf-8"))
+        said = "the message's one `?` sentence"
+        self.ok(f"user-questions.md names {said!r}", said in asks)
+
+    def test_wait_paragraph(self) -> None:
+        """WAIT_LINE's paragraph follows the gate wait and precedes "stop asking"."""
+        from dsp_route.holds import WAIT_LINE
+
+        m = re.search(r'"([^"]+)"\)\.$', WAIT_LINE)
+        title = m[1] if m else ""
+        self.ok("WAIT_LINE names its paragraph", bool(title), WAIT_LINE)
+        text = (PLUGIN / "references/execution.md").read_text(encoding="utf-8")
+        paras = text.split("\n\n")
+        at = [i for i, p in enumerate(paras) if p.startswith(f"**{title}.**")]
+        self.ok(f"one paragraph opens {title!r}", len(at) == 1, at)
+        i = at[0] if len(at) == 1 else 0
+        gate_wait = "never stop it on the line alone"
+        self.ok("it follows the gate wait", gate_wait in flat(paras[i - 1]))
+        stop = [k for k, p in enumerate(paras) if '"stop asking"' in p]
+        self.ok('"stop asking" follows it', len(stop) == 1 and stop[0] > i, stop)
+        moved = "no turn ends or waits while work the route can do remains"
+        self.ok("the moved sentence is in it", moved in flat(paras[i]), paras[i])
 
 
 class InstallTexts(support.Route):
