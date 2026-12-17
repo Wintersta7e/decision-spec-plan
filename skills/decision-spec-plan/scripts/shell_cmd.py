@@ -17,10 +17,12 @@ or `eval` of a computed string. An Opaque's script is the word naming a script f
 which read_script() reads for the caller to check in turn.
 """
 
+import copy
 import os
 import pathlib
 import re
 import sys
+import weakref
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from typing import Literal, NamedTuple, Self, overload
 
@@ -32,6 +34,8 @@ OPS = sorted(
     key=len,
     reverse=True,
 )  # fmt: skip
+# the first characters of OPS: each one is itself an operator
+OP_FIRST = frozenset(o[0] for o in OPS)
 REDIRECTS = {"<", ">", ">>", ">&", "<&", "<>", ">|", "&>", "&>>", "<<<", "<<", "<<-"}
 # the redirects aimed at stdin when no descriptor is written before them
 INPUTS = {"<", "<&", "<>", "<<<", "<<", "<<-"}
@@ -182,6 +186,9 @@ TEMP = "\0temp"  # a `$(mktemp …)` value: a fresh directory, in no repository
 # quadratic.
 LITERAL = re.compile(r"[^ \t\r\n\\'\"$`;&|()<>]+|.", re.DOTALL)
 DQ_LITERAL = re.compile(r'[^"\\$`]+|.', re.DOTALL)
+# where a here-document body may expand: an escape, `$(`, `${` (a `\`-newline run
+# after the `$` dropped), a backtick
+EXPANDS = re.compile(r"\\.|`|\$(?:\\\n)*[({]", re.DOTALL)
 SYNTAX = re.compile(r"[ \t\r\n\\'\"$`;&|()<>]")
 ANSI_C = {
     "n": "\n",
@@ -295,6 +302,62 @@ def literal(text: str) -> Word:
     return w
 
 
+# Where flat_words cuts a line: blanks and every quote, expansion, grouping, list and
+# redirect character.
+FLAT_CUT = re.compile(r"[\s'\"`$(){};|&<>]+")
+# What a joined flat text deletes last: each quote, with the `$` of `$'…'` and `$"…"`.
+FLAT_QUOTES = re.compile(r"\$?['\"]")
+# The parameter expansions a joined flat text deletes first: each may be empty, or hold
+# a value the reader cannot know. A name ends at a quote or `\`, as bash ends it.
+FLAT_PARAMS = re.compile(r"\$(?:[@*#?!$0-9-]|[A-Za-z_][A-Za-z0-9_]*)")
+# A `${…}`'s opening and its end, which the first joined text deletes with all between.
+FLAT_BRACES = re.compile(r"\$\{|\}")
+# A `${…}`'s name and operator, and each `}`: the second joined text deletes them, so
+# that an operand is kept.
+FLAT_HEADS = re.compile(
+    r"\$\{[#!]?(?:[A-Za-z_][A-Za-z0-9_]*|[@*#?!$0-9-])?(?:\[[^]]*\])?"
+    r"(?::?[-=+?]|##?|%%?|//?|\^\^?|,,?|:)?|\}"
+)
+
+
+def flat_texts(text: str) -> tuple[str, str, str]:
+    r"""Return text read flat: as written, then as bash may join it, two ways.
+
+    For a line nested deeper than the reader recurses. A `\`-newline is joined first.
+    The first text only drops each `\` (`\g\h` is `gh`). The joined texts delete each
+    parameter expansion that may be empty (`$@`, `$NAME`), then each quote, `$'`/`$"`
+    and `\`: `g'i't`, `gi""t`, `g$@it` and `"$X"git` are all `git`. The first joined
+    text deletes a whole `${…}`, which may be empty; the second only its name and
+    operator, which may leave the operand (`${x:-gh}` is `gh`). A reading of all three
+    only adds holds: a line over-holds, never misses. Linear in text.
+    """
+    text = text.replace("\\\n", "")
+    kept: list[str] = []
+    depth = at = 0
+    for m in FLAT_BRACES.finditer(text):
+        if not depth:
+            kept.append(text[at : m.start()])
+        if m[0] == "}" and not depth:
+            kept.append("}")  # a brace group's end
+        depth = max(0, depth + (1 if m[0] == "${" else -1))
+        at = m.end()
+    kept.append(text[at:] if not depth else "")
+    whole, heads = (
+        FLAT_QUOTES.sub("", FLAT_PARAMS.sub("", t)).replace("\\", "")
+        for t in ("".join(kept), FLAT_HEADS.sub("", text))
+    )
+    return text.replace("\\", ""), whole, heads
+
+
+def flat_words(text: str) -> list[Word]:
+    """Return the words of text's flat_texts: cut at every FLAT_CUT character, static.
+
+    For a line nested deeper than the reader recurses: a command word stands alone
+    there however deep bash finds it, its own words after it. Linear in text.
+    """
+    return [literal(t) for f in flat_texts(text) for t in FLAT_CUT.split(f) if t]
+
+
 class Pipeline:
     """A pipeline of a command list: its commands run at once.
 
@@ -315,7 +378,8 @@ class Cmd:
 
     after is the operator before it (`&&`, `;`, `|`, …), None first in its list; loose,
     whether its words come in no known order (cut from text the reader cannot follow);
-    via, the wrappers it runs through (`timeout`, `coproc`, `eval`), outermost first;
+    via, the wrappers it runs through (`timeout`, `coproc`, `eval`, and `trap`,
+    `mapfile` or `readarray` for an action or callback they run), outermost first;
     fed, the file its stdin reads (fed_script), which a program that runs its input as
     commands (`sudo bash < f`, `at now < f`) runs; fed_text, the static text its stdin
     reads instead (`echo ls | sudo bash`); redirects, each (operator, target word) of
@@ -323,11 +387,13 @@ class Cmd:
     (`bash -c 'a' > f`); at, where it runs among the commands of its text (At);
     listed, whether it is a `for` list's head: its assigns, the values of one name;
     origin, where a part read from other text came from (a script's file and line, a
-    body read word by word), as a hold names it.
+    body read word by word), as a hold names it; line_at, the offset in the Bash line
+    of the line's own command it was read from, None when not known.
     """
 
     loose: bool = False
     origin: str = ""
+    line_at: int | None = None
     via: tuple[str, ...] = ()
     fed: "Word | None" = None
     fed_text: str | None = None
@@ -366,7 +432,9 @@ class Opaque(str):
     (`bash < x`), else empty; fed_text, the static text a shell reads on stdin instead
     (`echo ls | bash`, `bash <<'EOF'`), else None; option, the wrapper option word the
     reader does not know (`env --frobnicate`), else None; redirects and at, as Cmd's;
-    args, the words after a script a shell runs (`bash x a b`), else empty.
+    args, the words after a script a shell runs (`bash x a b`), else empty;
+    evaluated_by, the builtin that runs its words as `eval` does (`eval`, `trap`,
+    `mapfile`), else None; shell, the shell that runs it, else None.
     """
 
     __slots__: tuple[str, ...] = ("__dict__",)
@@ -381,6 +449,8 @@ class Opaque(str):
     redirects: tuple[tuple["Redirect", Word], ...]
     at: At
     args: list[Word]
+    evaluated_by: str | None
+    shell: str | None
 
     def __new__(  # noqa: PLR0913 - one keyword per field
         cls,
@@ -405,6 +475,8 @@ class Opaque(str):
         self.redirects = ()
         self.at = ()
         self.args = []
+        self.evaluated_by = None
+        self.shell = None
         return self
 
 
@@ -531,12 +603,18 @@ def _printf(fmt: str, args: list[str]) -> str | None:
             return "".join(out)
 
 
+class HeredocText(str):
+    """A heredoc's or here-string's static text: no function on the line alters it."""
+
+    __slots__: tuple[str, ...] = ()
+
+
 def _fed_text(op: Redirect, word: Word) -> str | None:
     """Return the static text a here-string or heredoc feeds, None when it expands."""
     if op == "<<<":
-        return word.text + "\n" if word.static and not word.subs else None
-    if op in ("<<", "<<-") and not word.expands:
-        return word.heredoc
+        return HeredocText(word.text + "\n") if word.static and not word.subs else None
+    if op in ("<<", "<<-") and not word.expands and word.heredoc is not None:
+        return HeredocText(word.heredoc)
     return None
 
 
@@ -612,10 +690,58 @@ def _run(pattern: re.Pattern[str], text: str, i: int) -> str:
     return m[0] if m else text[i]
 
 
-def _dquote(text: str, i: int, word: Word) -> int:
-    """Read a double-quoted string from text[i] (after the quote) into word.
+class _Reading:
+    """How the scan() under way reads a `'` in a double-quoted `${…}`'s operand.
 
-    Returns the index after it. A `$'` or `$"` in it is text: bash opens no quote there.
+    bash takes it as a quote; `sh` (dash) and `bash --posix` take it as text, so the
+    first `}` ends the operand there. scan() reads a line bash's way and notes the first
+    such `'` it meets (met, and at: the `${`'s index in the line, -1 in another text);
+    then it reads the line again the other way (posix). A `case` read as a keyword after
+    `time`, `coproc` or `function`, which `sh` reads as plain words, is met too (at -1),
+    and a `$'` or `$"`, which dash reads as a `$` and a quote (at: the `$`'s index).
+    bodies: each `$(` or `<(` body read (_closed_body), by its text, start and reading,
+    with the extra readings in it. extra: the extra readings the line holds so far.
+    """
+
+    def __init__(self) -> None:
+        """No scan under way."""
+        self.depth: int = 0
+        self.posix: bool = False
+        self.met: bool = False
+        self.at: int = -1
+        self.text: str = ""
+        self.bodies: dict[
+            tuple[int, int, bool], tuple[str, list[list[Token]], int, int]
+        ] = {}
+        self.extra: int = 0
+
+
+_READING = _Reading()
+# The extra readings one line may hold (a body read again with `case` as the keyword,
+# the line read again as `sh` reads it), each counted as often as a reader meets it:
+# past them, a reader reads the line flat (TooManyReadingsError).
+READINGS = 64
+
+
+class TooManyReadingsError(RecursionError):
+    """A line holding more than READINGS extra readings, which no reader would finish.
+
+    A RecursionError: each reader reads such a line flat, as one nested too deep.
+    """
+
+
+def _spend(n: int) -> None:
+    """Count n more extra readings in the line; past READINGS, TooManyReadingsError."""
+    _READING.extra += n
+    if _READING.extra > READINGS:
+        raise TooManyReadingsError(READINGS)
+
+
+def _dquote(text: str, i: int, word: Word) -> int:
+    r"""Read a double-quoted string from text[i] (after the quote) into word.
+
+    Returns the index after it. A `$'` or `$"` in it is text: bash opens no quote there,
+    a `\`-newline run between the two dropped.
     """
     n = len(text)
     while i < n:
@@ -626,11 +752,11 @@ def _dquote(text: str, i: int, word: Word) -> int:
             if text[i + 1] != "\n":
                 word.add("q", text[i + 1])
             i += 2
-        elif text.startswith(("$'", '$"'), i):
+        elif c == "$" and text.startswith(("'", '"'), k := _past_joins(text, i + 1)):
             word.add("q", "$")
-            i += 1
+            i = k
         elif c in "$`":
-            i = _dollar(text, i, word)
+            i = _dollar(text, i, word, dq=True)
         else:
             run = _run(DQ_LITERAL, text, i)
             word.add("q", run)
@@ -666,52 +792,323 @@ def ansi_c(s: str) -> str:
     )
 
 
-def _dollar(text: str, i: int, word: Word) -> int:
-    """Read the expansion (`$…`, a backtick) at text[i] into word; the index after."""
+def _past_joins(text: str, i: int) -> int:
+    r"""Return the index past the `\`-newline run at text[i], dropped after a `$`."""
+    while text.startswith("\\\n", i):
+        i += 2
+    return i
+
+
+def _dollar_quote(text: str, i: int, k: int, word: Word) -> int:
+    """Read the `$'…'` or `$"…"` at text[i], its quote at text[k], into word.
+
+    Returns the index after it. dash reads a `$` and a quote: met (_Reading), the
+    second reading reads it that way, the `$` alone: the index of the quote.
+    """
+    if _READING.posix:
+        word.add("lit", "$")
+        return k
+    if _READING.depth and not _READING.met:
+        _READING.met = True
+        _READING.at = i if text is _READING.text else -1
+    if text[k] == '"':
+        return _dquote(text, k + 1, word)
     n = len(text)
-    if text.startswith("$'", i):
-        j = i + 2
-        while j < n and text[j] != "'":
-            j += 2 if text[j] == "\\" else 1
-        word.add("q", ansi_c(text[i + 2 : j]))
-        return j + 1
-    if text.startswith('$"', i):
-        return _dquote(text, i + 2, word)
+    j = k + 1
+    while j < n and text[j] != "'":
+        j += 2 if text[j] == "\\" else 1
+    word.add("q", ansi_c(text[k + 1 : j]))
+    return j + 1
+
+
+def _dollar(text: str, i: int, word: Word, *, dq: bool = False) -> int:
+    r"""Read the expansion (`$…`, a backtick) at text[i] into word; the index after.
+
+    dq: it stands in a double-quoted string. A `\`-newline run right after a `$` is
+    dropped before what follows is read, as bash and dash drop it.
+    """
+    n = len(text)
+    k = _past_joins(text, i + 1)
+    if text[i] == "$" and text.startswith(("'", '"'), k):
+        return _dollar_quote(text, i, k, word)
     if text[i] == "`":
         j = i + 1
         while j < n and text[j] != "`":
             j += 2 if text[j] == "\\" else 1
-        word.subs.append(scan(text[i + 1 : j].replace("\\`", "`"))[0])
+        raw = text[i + 1 : j]
+        # bash reads the body with `\\`, `\`` and `\$` unescaped, at each nesting level
+        # anew, and `\"` too in a double-quoted string; the body with `\`` alone
+        # unescaped, and the one without `\"` undone, stay more readings
+        bodies = dict.fromkeys(
+            (
+                re.sub(r"\\([\\`$])", r"\1", raw),
+                raw.replace("\\`", "`"),
+                *((re.sub(r'\\([\\`$"])', r"\1", raw),) if dq else ()),
+            )
+        )
+        for body in bodies:
+            sub = _scan(body, 0, close=False, cuts=None)[0]
+            if body == raw:
+                # in place, as a `$( )`'s: a word is matched across reads by its span
+                _rebase([sub], body, text, i + 1)
+            word.subs.append(sub)
         word.add("exp", text[i : j + 1])
         return j + 1
-    return _substitution(text, i, word)
+    return _substitution(text, i, k, word, dq=dq)
 
 
-def _substitution(text: str, i: int, word: Word) -> int:
-    """Read the `$(…)`, `${…}` or `$NAME` at text[i] into word; the index after it."""
-    if text.startswith("$(", i):
-        tokens, j = scan(text, i + 2, close=True)
-        word.subs.append(tokens)
-        word.add("exp", text[i:j])
+def _rebase(tokens: Iterable[Iterable[Token]], part: str, text: str, at: int) -> None:
+    """Point each word read from part, which is text[at:…], back into text."""
+    for sub in tokens:
+        for t in sub:
+            if isinstance(t, Word):
+                if t.source is part:
+                    t.source, t.start, t.end = text, t.start + at, t.end + at
+                _rebase(t.subs, part, text, at)
+                _rebase([t.array or []], part, text, at)
+
+
+def _substitution(text: str, i: int, k: int, word: Word, *, dq: bool = False) -> int:
+    r"""Read the `$(…)`, `${…}` or `$NAME` at text[i] into word; the index after it.
+
+    k: the index after the `$` and the `\`-newline run after it (_past_joins). dq: it
+    stands in a double-quoted string.
+    """
+    # its text as bash reads it: the run dropped
+    if text.startswith("(", k):
+        j = _closed_body(text, k + 1, word)
+        word.add("exp", "$" + text[k:j])
         return j
-    if text.startswith("${", i):
-        j = text.find("}", i)
-        j = len(text) - 1 if j < 0 else j
-        word.add("exp", text[i : j + 1])
-        return j + 1
-    m = re.compile(r"\$(?:[A-Za-z_]\w*|[0-9@#?$!*-])").match(text, i)
+    if text.startswith("{", k):
+        return _brace(text, i, word, dq=dq)
+    m = re.compile(r"[A-Za-z_]\w*|[0-9@#?$!*-]").match(text, k)
     if m:
-        word.add("exp", m[0])
+        word.add("exp", "$" + m[0])
         return m.end()
     word.add("lit", "$")
     return i + 1
 
 
+# A pattern list opening with `(esac`: bash reads the body holding it again
+ESAC_OPEN = re.compile(r"\(\s*esac\b")
+# The heredoc delimiters whose quoted body _requote read as one that expands
+_REQUOTED: "weakref.WeakSet[Word]" = weakref.WeakSet()
+
+
+def _requote(lists: Iterable[list[Token]]) -> None:
+    """Read each quoted heredoc body in lists, nested bodies too, as one that expands.
+
+    bash reads a body holding `(esac` again from its own printout, which drops each
+    delimiter's quotes; which heredocs then expand differs from one bash to another,
+    so every one in the body is read (an over-hold where bash leaves it data). Each
+    delimiter's body is read so once.
+    """
+    for tokens in lists:
+        for t in tokens:
+            if not isinstance(t, Word):
+                continue
+            if t.heredoc is not None and not t.expands and t not in _REQUOTED:
+                _REQUOTED.add(t)
+                t.subs += _expanding_subs(t.heredoc, 0, len(t.heredoc))
+            _requote(t.subs)
+
+
+def _closed_body(text: str, i: int, word: Word) -> int:
+    """Read the `$(` or `<(` body at text[i] into word's subs; the index after its `)`.
+
+    A body holding a word `case` may have ended at a pattern's `)`, the `case` being a
+    keyword after a prefix the scan does not read as one (an alias): it is read once
+    more with each word `case` taken as the keyword, and that reading is one more of
+    word's subs. A wrong one only reads more. Each body is read once per scan() and
+    reading: a body nested in one read twice is not read twice again (linear). Its extra
+    readings count again wherever it is met (_spend): the readers walk it each time. A
+    body whose text holds `(esac` has each quoted heredoc in it read as expanding
+    (_requote).
+    """
+    reading = _READING
+    key = (id(text), i, reading.posix)
+    known = reading.bodies.get(key) if reading.depth else None
+    if known is not None and known[0] is text:
+        _, subs, j, extra = known
+        _spend(extra)
+    else:
+        before = reading.extra
+        tokens, j = _scan(text, i, close=True, cuts=None)
+        subs = [tokens]
+        if any(isinstance(t, Word) and t.static and t.text == "case" for t in tokens):
+            mark = reading.extra
+            cased, end = _scan(text, i, close=True, cuts=None, cased=True)
+            if end != j:
+                subs.append(cased)
+                _spend(1)
+            else:
+                # ending where the first did, it read the same tokens: nothing more
+                reading.extra = mark
+        # a `\`-newline inside `(esac` joins it as bash reads it
+        if ESAC_OPEN.search(text, i, j) or (
+            text.find("\\\n", i, j) >= 0
+            and ESAC_OPEN.search(text[i:j].replace("\\\n", ""))
+        ):
+            _requote(subs)
+        if reading.depth:
+            # the text is kept with them: its id names no other text while they live
+            reading.bodies[key] = (text, subs, j, reading.extra - before)
+    word.subs += subs
+    return j
+
+
+def _expanding_subs(text: str, start: int, end: int) -> list[list[Token]]:
+    r"""Return the command substitutions bash runs when text[start:end] expands.
+
+    Read as a here-document body: a `\` escapes the next character, a `'` and a `"` are
+    literal, and `$(`, `$((`, `${` and a backtick expand; `$[` and `<(` are text. A `$(`
+    left open stops at end: bash expands that text alone, and the scan reads what
+    follows it anyway (read on, each body would re-read the rest of the line). The
+    words read keep their place in text.
+    """
+    part = text[start:end]
+    inner = Word()
+    j = 0
+    while (m := EXPANDS.search(part, j)) is not None:
+        j = m.end() if m[0][0] == "\\" else _dollar(part, m.start(), inner)
+    _rebase(inner.subs, part, text, start)
+    return inner.subs
+
+
+def _fed_program(body: str) -> list[Token]:
+    r"""Return the tokens of a heredoc body a shell reads on stdin as its program.
+
+    As bash and dash pass the body on: a `\` before a `$`, a backtick, a `\` or a
+    newline dropped (the newline too), each expansion left as written for the shell
+    to run. One extra reading (_spend).
+    """
+    _spend(1)
+    program = re.sub(r"\\([$`\\\n])", lambda m: "" if m[1] == "\n" else m[1], body)
+    return _scan(program, 0, close=False, cuts=None)[0]
+
+
+def _operand_quote(text: str, j: int, i: int, word: Word, *, dq: bool) -> int:
+    """Read the `'…'` or `$'…'` run at text[j], in the `${` at text[i]'s operand.
+
+    Its command substitutions go to word.subs; returns the index after it. In a
+    double-quoted `${` (dq) the scan reads it as a quote first, noting it (_Reading),
+    then, reading as `sh` does (_Reading.posix), as text: the index after the `'`.
+    """
+    n = len(text)
+    c = text[j]
+    # the quote's index: past a `$`'s `\`-newline run (_past_joins)
+    q = j if c == "'" else _past_joins(text, j + 1)
+    if dq and _READING.posix:
+        return q + 1
+    if dq and not _READING.met:
+        _READING.met = True
+        _READING.at = i if text is _READING.text else -1
+    a = k = q + 1
+    while k < n and text[k] != "'":
+        k += 2 if c == "$" and text[k] == "\\" else 1
+    # the run alone: a `$(` left open in it stops at its quote, read once
+    run = text[a:k]
+    word.subs += _expanding_subs(run, 0, len(run))
+    return k + 1
+
+
+def _brace(text: str, i: int, word: Word, *, dq: bool = False) -> int:
+    """Read the `${…}` at text[i] into word, as one expansion; the index after it.
+
+    It ends at the first `}` outside an escape, a quoted run (`'…'`, `$'…'`, `"…"`) and
+    a nested expansion (`${…}`, `$(…)`, a backtick), as bash ends it, whether or not the
+    `${` is itself double-quoted (dq); a bare `{` nests nothing. The command
+    substitutions inside, at any depth, go to word.subs, those in a `'…'` or `$'…'` run
+    too: bash runs them when the `${` is double-quoted. There `sh` and `bash --posix`
+    read a `'` as text instead: scan() reads the line that way too (_Reading). With no
+    closing quote or `}` it runs to the first `}`, else to the end, its substitutions
+    read all the same.
+    """
+    n = len(text)
+    inner = Word()
+    # the `{`: past a `\`-newline run after the `$`, dropped from the text as bash does
+    b = _past_joins(text, i + 1)
+    j = b + 1
+    while j < n and text[j] != "}":
+        c = text[j]
+        if c == "\\":
+            j += 2
+        elif c == "'" or (c == "$" and text.startswith("'", _past_joins(text, j + 1))):
+            j = _operand_quote(text, j, i, inner, dq=dq)
+        elif c == '"':
+            j = _dquote(text, j + 1, inner)
+        elif text.startswith("${", j):
+            j = _brace(text, j, inner, dq=dq)
+        elif c in "$`":
+            j = _dollar(text, j, inner, dq=dq)
+        else:
+            j += 1
+    # kept unclosed too: a heredoc in a `$( )` that bash ends at a delimiter line
+    # closing the `$( )` runs on to the end here
+    word.subs += inner.subs
+    if j >= n:
+        j = text.find("}", i)
+        j = n - 1 if j < 0 else j
+    word.add("exp", "$" + text[b : j + 1])
+    return j + 1
+
+
+def _heredoc_line(text: str, i: int, *, joins: bool) -> tuple[str, int, bool]:
+    r"""Read the heredoc line at text[i]: its text, the index after it, whether joined.
+
+    With joins (an unquoted delimiter) a line that ends in an unescaped `\` (an odd
+    run of them) loses it and goes on into the next line, as bash reads the body and
+    the line it matches the delimiter against.
+    """
+    n = len(text)
+    parts: list[str] = []
+    while True:
+        j = text.find("\n", i)
+        j = n if j < 0 else j
+        part, i = text[i:j], j + 1
+        if not (joins and j < n and (len(part) - len(part.rstrip("\\"))) % 2):
+            parts.append(part)
+            return "".join(parts), i, len(parts) > 1
+        parts.append(part[:-1])
+        if i >= n:
+            return "".join(parts), i, True
+
+
+def _heredoc_end(
+    text: str, i: int, delim: str, *, tabs: bool, joins: bool
+) -> tuple[str, int, int, bool]:
+    """Read a heredoc body from text[i] to its delimiter line delim, joins as taken.
+
+    Returns its text (`<<-` lines without leading tabs, tabs), where its delimiter
+    line starts, the index after that line, and whether a line of it was joined.
+    """
+    n = len(text)
+    lines: list[str] = []
+    end = i
+    joined = False
+    while i < n:
+        end = i
+        line, i, cont = _heredoc_line(text, i, joins=joins)
+        joined = joined or cont
+        line = line.lstrip("\t") if tabs else line
+        if line == delim:
+            break
+        lines.append(line + "\n")
+    else:
+        end = n
+    return "".join(lines), end, i, joined
+
+
 class _Scanner:
     """The state of one scan(): the tokens read so far and the word being read."""
 
-    def __init__(self, text: str, *, close: bool, cuts: list[int] | None) -> None:
-        """Start reading text; close and cuts as scan() takes them."""
+    def __init__(
+        self, text: str, *, close: bool, cuts: list[int] | None, cased: bool = False
+    ) -> None:
+        """Start reading text; close and cuts as scan() takes them.
+
+        cased: read each word `case` as the keyword, wherever it stands (_closed_body).
+        """
         self.text: str = text
         self.n: int = len(text)
         self.close: bool = close
@@ -726,6 +1123,24 @@ class _Scanner:
         # a command's first, where such a word is a keyword
         self.groups: int = 0
         self.first: bool = True
+        # each open `case`, innermost last: what it reads next ("subject", "in"), or
+        # whether it is where a clause's patterns start ("pattern"), past their start
+        # ("patterns": `esac` there is a pattern) or in its commands ("body"):
+        # a pattern's `)` closes no parenthesis
+        self.cases: list[str] = []
+        self.cased: bool = cased
+        # the extglob parentheses (`@(`, `!(`, `*(`, `+(`, `?(`) open in a pattern: only
+        # a `)` outside them ends it
+        self.globs: int = 0
+        # the word before, where it lets bash read a reserved word next: `time`, its
+        # option (`-p`, `--`), and `coproc` or `function` before their name
+        self.after: str = ""
+        # whether a bash-only reserved word (`time`, `coproc`, `function`) was read
+        self.bashed: bool = False
+        # whether a `$(` or `<(` body read a pattern list opening with `(esac`: bash
+        # reads such a body again from its own printout, which drops a heredoc
+        # delimiter's quotes, so each later quoted heredoc body expands too
+        self.requoted: bool = False
         # where the step being read starts: a word starts or ends there
         self.at: int = 0
 
@@ -745,14 +1160,60 @@ class _Scanner:
         if self.delimiter_next:
             self.heredocs.append((word, self.delimiter_next == "<<-"))
             self.delimiter_next = None
-        if self.first and word.static:
-            t = word.text
-            self.groups += (t in ("{", "if", "case", "do")) - (t in CLOSERS)
-            self.first = t in KEYWORDS
+        case = self.cases[-1] if self.cases else ""
+        t = word.text if word.static else ""
+        after, self.after = self.after, ""
+        if case == "subject" or (case == "in" and t == "in"):
+            self.cases[-1], self.first = (
+                ("in" if case == "subject" else "pattern"),
+                False,
+            )
+        elif case == "patterns" or (case == "pattern" and t != "esac"):
+            self.cases[-1], self.first = "patterns", False
+            if self.close and t == "esac" and self.tokens[-1:] == ["("]:
+                self.requoted = True
+        elif (self.first or case == "pattern" or (self.cased and t == "case")) and t:
+            self.keyword(t, case)
         else:
             self.first = False
+        self.reserved_after(after, t)
         self.tokens.append(word)
         self.word = None
+
+    def keyword(self, t: str, case: str) -> None:
+        """Read the word t where a reserved word may stand; case: the open `case`'s.
+
+        bash reads a reserved word after `time` and `coproc`, and after the name of a
+        `coproc` or `function`; `sh` reads those three as plain words, as the line's
+        second reading (_Reading.posix) does. A `case` after one has the line read that
+        way too: its pattern's `)` may close a `$(` bash's reading reads on past.
+        """
+        bash_only = t in ("time", "coproc", "function")
+        if bash_only and _READING.posix:
+            self.first = False
+            return
+        self.groups += (t in ("{", "if", "case", "do")) - (t in CLOSERS)
+        self.first = t in KEYWORDS
+        if t == "case":
+            self.cases.append("subject")
+            if self.bashed and _READING.depth and not _READING.met:
+                _READING.met, _READING.at = True, -1
+        elif t == "esac" and case:
+            _ = self.cases.pop()
+        elif bash_only:
+            self.bashed = True
+            self.first, self.after = t != "function", t
+
+    def reserved_after(self, after: str, t: str) -> None:
+        """Let a keyword follow the word t, read after the word after, where bash does.
+
+        After `time`, its options `-p` and `--` (after `time` or `-p`), and the name a
+        `coproc` or `function` takes.
+        """
+        if (after == "time" and t == "-p") or (after in ("time", "-p") and t == "--"):
+            self.first, self.after = True, t
+        elif after in ("coproc", "function") and t not in KEYWORDS | NOT_COMMANDS:
+            self.first = True
 
     def step(self, i: int) -> int:
         """Read what starts at text[i]; the index after it."""
@@ -771,7 +1232,7 @@ class _Scanner:
         if c in " \t\r":
             self.end_word()
             return i + 1
-        if op := next((o for o in OPS if text.startswith(o, i)), None):
+        if c in OP_FIRST and (op := next(o for o in OPS if text.startswith(o, i))):
             return self.operator(op, i)
         run = _run(LITERAL, text, i)
         self.current().add("lit", run)
@@ -798,8 +1259,7 @@ class _Scanner:
         """
         if op in ("<", ">") and self.text.startswith("(", i + 1):
             word = self.current()
-            sub, end = scan(self.text, i + 2, close=True)
-            word.subs.append(sub)
+            end = _closed_body(self.text, i + 2, word)
             word.add("exp", "<(…)")
             return end
         word = self.word
@@ -807,12 +1267,34 @@ class _Scanner:
             return None
         if not ASSIGN.fullmatch(word.text):
             return None
-        sub, end = scan(self.text, i + 1, close=True)
+        sub, end = _scan(self.text, i + 1, close=True, cuts=None)
         word.array = [t for t in sub if isinstance(t, Word)]
         for element in word.array:
             word.subs += element.subs
         word.add("exp", "(…)")
         return end
+
+    def case_op(self, op: str, *, glob: bool = False) -> bool:
+        """Follow the open `case` past op; whether op is a pattern list's parenthesis.
+
+        `;;`, `;&` and `;;&` end a clause's commands: the next clause's patterns follow.
+        A pattern list's optional `(` and its `)` open and close no subshell, nor do an
+        extglob's (glob: op is a `(` right after `@`, `!`, `*`, `+` or `?`) and the
+        parentheses inside one; the `)` outside them ends the patterns.
+        """
+        case = self.cases[-1] if self.cases else ""
+        if case == "body" and (op == ";;" or (op == "&" and self.tokens[-1:] == [";"])):
+            self.cases[-1] = "pattern"
+        if case not in ("pattern", "patterns") or op not in ("(", ")"):
+            return False
+        self.cases[-1] = "patterns"  # `esac` after a `(` is a pattern
+        if op == "(" and (glob or self.globs):
+            self.globs += 1
+        elif op == ")" and self.globs:
+            self.globs -= 1
+        elif op == ")":
+            self.cases[-1] = "body"
+        return True
 
     def operator(self, op: str, i: int) -> int:
         """Read the operator op at text[i]; the index after it."""
@@ -827,11 +1309,23 @@ class _Scanner:
         ):
             # the descriptor of `2>&1` or `{fd}<f`, no argument
             fd, self.word = self.word.text, None
+        last = (
+            self.word.parts[-1] if self.word is not None and self.word.parts else None
+        )
+        glob = (
+            op == "("
+            and last is not None
+            and last[0] == "lit"
+            and last[1][-1] in "@!*+?"
+        )
         self.end_word()
+        self.after = ""
         i += len(op)
-        if op == "(":
+        # a case pattern's parenthesis is no subshell's
+        pattern = self.case_op(op, glob=glob)
+        if op == "(" and not pattern:
             self.depth += 1
-        elif op == ")":
+        elif op == ")" and not pattern:
             if self.close and self.depth == 0:
                 self.closed = True
                 return i
@@ -848,32 +1342,429 @@ class _Scanner:
         return i
 
     def heredoc_bodies(self, i: int) -> int:
-        """Skip each pending heredoc's body from text[i]; the index after the last.
+        r"""Skip each pending heredoc's body from text[i]; the index after the last.
 
-        A body runs to its delimiter line: text, not commands. It is kept on its
-        delimiter word (`<<-` lines without their leading tabs), which expands when no
-        part of the delimiter is quoted (a quote or backslash: a `q` part) and the
-        delimiter holds an expansion, which bash takes as its text, or the body holds a
-        `$`, backtick or backslash.
+        A body runs to its delimiter line. Its text is data; when it expands, the
+        command substitutions in it run, and go to its delimiter word's subs. It is
+        kept on its delimiter word (`<<-` lines without their leading tabs), which
+        expands when no part of the delimiter is quoted (a quote or backslash: a `q`
+        part) and the delimiter holds an expansion, which bash takes as its text, or
+        the body holds a `$`, backtick or backslash. Under an unquoted delimiter a
+        line ending in an unescaped `\` is joined to the next (_heredoc_line), for
+        the delimiter match and the body alike, as bash joins them; dash matches the
+        delimiter against the lines unjoined. Both readings hold: the body of each is
+        read, and where they end apart the line runs on from each end as its own
+        command stream (stream), dash's one more of the delimiter's subs. In a body
+        bash reads again with the quotes dropped (requoted), its substitutions go to the
+        delimiter's subs whatever its quotes; it stays data to every other reading. A
+        body that expands fed to a shell (feeds_shell) is its program: its tokens are
+        one more of the delimiter's subs (_fed_program), each body where two readings
+        end apart.
         """
-        text, n = self.text, self.n
-        for delim, tabs in self.heredocs:
-            lines: list[str] = []
-            while i < n:
-                j = text.find("\n", i)
-                j = n if j < 0 else j
-                line = text[i:j].lstrip("\t") if tabs else text[i:j]
-                i = j + 1
-                if line == delim.text:
-                    break
-                lines.append(line + "\n")
-            delim.heredoc = "".join(lines)
+        text = self.text
+        for n, (delim, tabs) in enumerate(self.heredocs):
             kinds = {k for k, _ in delim.parts}
+            joins, start = "q" not in kinds, i
+            delim.heredoc, end, i, joined = _heredoc_end(
+                text, start, delim.text, tabs=tabs, joins=joins
+            )
             delim.expands = "q" not in kinds and (
                 "exp" in kinds or bool(re.search(r"[$`\\]", delim.heredoc))
             )
+            if joined:
+                # dash's reading: the delimiter matched against the lines unjoined
+                body, dash_end, dash_i, _ = _heredoc_end(
+                    text, start, delim.text, tabs=tabs, joins=False
+                )
+                delim.subs += _expanding_subs(text, start, dash_end)
+                if self.feeds_shell(delim):
+                    delim.subs.append(_fed_program(body))
+                if dash_i != i:
+                    delim.subs.append(self.stream(dash_i, n, body))
+            if delim.expands and joined:
+                # read as bash reads it: the joined text
+                delim.subs += _expanding_subs(delim.heredoc, 0, len(delim.heredoc))
+            elif delim.expands or self.requoted:
+                delim.subs += _expanding_subs(text, start, end)
+            if delim.expands and self.feeds_shell(delim):
+                delim.subs.append(_fed_program(delim.heredoc))
         self.heredocs = []
         return i
+
+    def feeds_shell(self, delim: Word) -> bool:
+        """Return whether the heredoc of delim is the stdin of a command naming a shell.
+
+        Any static word of its simple command named as a shell is (`sh <<E`, `env sh
+        <<E`, `sudo -u x bash <<E`): a wrapper's reach read wide reads more, never less.
+        """
+        k = next((k for k, t in enumerate(self.tokens) if t is delim), None)
+        if not k or not (isinstance(op := self.tokens[k - 1], Redirect) and op.stdin):
+            return False
+        a = b = k
+        while a > 0 and isinstance(self.tokens[a - 1], (Word, Redirect)):
+            a -= 1
+        while b + 1 < len(self.tokens) and isinstance(
+            self.tokens[b + 1], (Word, Redirect)
+        ):
+            b += 1
+        return any(
+            isinstance(t, Word) and t.static and t.text.rpartition("/")[2] in SHELLS
+            for t in self.tokens[a : b + 1]
+        )
+
+    def stream(self, i: int, n: int, body: str) -> list[Token]:
+        """Return the tokens of the line read on from text[i] as a command stream.
+
+        It starts in this scan's state, at the n-th pending heredoc's other end, body
+        that heredoc's text there. Its tokens open with this line's so far, each
+        pending delimiter word a copy of its own: each stream feeds its own bodies. It
+        ends where this scan would end. One extra reading (_spend).
+        """
+        _spend(1)
+        copies: dict[int, Word] = {}
+        for w, _ in self.heredocs[n:]:
+            copies[id(w)] = c = copy.copy(w)
+            c.subs = list(w.subs)
+        first = copies[id(self.heredocs[n][0])]
+        first.heredoc = body
+        first.expands = first.expands or bool(re.search(r"[$`\\]", body))
+        # the line so far: past the last line break before the one just read
+        breaks = [k for k, t in enumerate(self.tokens[:-1]) if t == "\n"]
+        start = breaks[-1] + 1 if breaks else 0
+        other = copy.copy(self)
+        other.tokens = [
+            copies.get(id(t), t) if isinstance(t, Word) else t
+            for t in self.tokens[start:]
+        ]
+        other.cases, other.cuts = list(self.cases), None
+        other.heredocs = [(copies[id(w)], tabs) for w, tabs in self.heredocs[n + 1 :]]
+        i = other.heredoc_bodies(i)
+        while i < other.n and not other.closed:
+            i = other.step(i)
+        if not other.closed:
+            other.at = other.n
+            other.end_word()
+        return other.tokens
+
+
+# `[[ … ]]` operators whose operands bash evaluates as arithmetic
+ARITH_TESTS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
+IDENT = re.compile(r"[A-Za-z_]\w*")
+# the name of a `NAME=` or `NAME+=` assignment
+ASSIGNED = re.compile(r"([A-Za-z_]\w*)\+?=")
+# the subscript of a `NAME[…]=` assignment, of a `${NAME[…]}`; an old `$[…]`
+SUBSCRIPT_ASSIGN = re.compile(r"[A-Za-z_]\w*\[(.*)\]\+?=", re.DOTALL)
+SUBSCRIPT_EXP = re.compile(r"\$\{[#!]?[A-Za-z_]\w*\[([^]]*)\]")
+OLD_ARITH = re.compile(r"\$\[([^]]*)\]")
+PROMPT_EXP = re.compile(r"\$\{([A-Za-z_]\w*)@P\}")
+# a `NAME[` anywhere before a substitution: bash runs it where the text is used as a
+# name, by whatever command, past a nested subscript too (`a[x[0]+$(…)]`)
+SUBSCRIPT_SHAPE = re.compile(r"[A-Za-z_]\w*\[.*?(?:\$[({]|`)", re.DOTALL)
+NAME_OPEN = re.compile(r"[A-Za-z_]\w*\[")
+# a `\` and the character it escapes, as quote removal leaves that character
+ESCAPED = re.compile(r"\\(.)", re.DOTALL)
+# what quote removal takes from a `${…}` outside `"…"`: a `$'…'`, a `'…'`, a `\`
+# and the character it escapes, a `"`
+QUOTING = re.compile(r"\$'((?:[^'\\]|\\.)*)'|'([^']*)'|\\(.)|\"", re.DOTALL)
+# read's options that take a value, joined or the next word
+READ_VALUED = frozenset("adinNptu")
+# the builtins giving a name the integer attribute with `-i`
+DECLARERS = frozenset({"declare", "local", "typeset"})
+
+
+class _Evaluated:
+    """What one pass over a token tree finds bash evaluates a second time.
+
+    values: each name's static values, as (word, where the value starts in its
+    _static_view); names: the names whose value bash evaluates again; words: the
+    words bash evaluates again themselves, as (word, where that text starts);
+    unquoted: a word's `${…}` text after quote removal that bash evaluates again,
+    as (word, that text, where it starts).
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing found."""
+        self.values: dict[str, list[tuple[Word, int]]] = {}
+        self.names: set[str] = set()
+        self.words: list[tuple[Word, int]] = []
+        self.unquoted: list[tuple[Word, str, int]] = []
+        # (word, text) pairs apply has read already, each to the smallest start read
+        self.applied: dict[tuple[int, str], int] = {}
+
+    def arithmetic(self, w: Word) -> None:
+        """Record w as arithmetic text: each name in it, and w itself when static."""
+        self.names.update(IDENT.findall(w.text))
+        if w.static:
+            self.words.append((w, 0))
+
+    def word(self, w: Word) -> None:
+        """Record a word's static assignment, and the names its expansions evaluate."""
+        if w.parts and w.parts[0][0] == "lit":
+            if w.static and (m := ASSIGNED.match(w.parts[0][1])):
+                self.values.setdefault(m[1], []).append((w, m.end()))
+            if m := SUBSCRIPT_ASSIGN.match(w.text):
+                self.names.update(IDENT.findall(m[1]))
+        for kind, s in w.parts:
+            self.part(kind, s)
+        if w.heredoc is not None and w.expands:
+            self.names.update(PROMPT_EXP.findall(w.heredoc))
+        if m := SUBSCRIPT_SHAPE.search(_static_view(w)):
+            self.words.append((w, m.start()))
+        self.subscripted(w)
+
+    def subscripted(self, w: Word) -> None:
+        r"""Record the expansions of w that fill a subscript bash evaluates again.
+
+        The names an expansion after a `NAME[` expands (`"a[$v]"`), whose static
+        values are read; a `${…}` holding the shape once quote removal has run on it
+        (`"${u:-a[\$(…)]}"`, `${u:-$'a[\x24(…)]'}`), read as its words are.
+        """
+        before = ""
+        for kind, s in w.parts:
+            if kind == "exp":
+                if NAME_OPEN.search(before) and not s.startswith(("$(", "`")):
+                    self.names.update(IDENT.findall(s))
+                # inside `"…"` a `'` is text and every `\` goes: both are read
+                texts = (ESCAPED.sub(r"\1", s), _quote_removed(s))
+                for text in dict.fromkeys(texts) if s.startswith("${") else ():
+                    if text != s and (m := SUBSCRIPT_SHAPE.search(text)):
+                        self.unquoted.append((w, text, m.start()))
+            before += "0" if kind == "exp" else s
+
+    def part(self, kind: PartKind, s: str) -> None:
+        """Record the names one part of a word, of kind and text s, evaluates."""
+        if kind != "exp":
+            for m in OLD_ARITH.finditer(s):
+                self.names.update(IDENT.findall(m[1]))
+            return
+        self.names.update(PROMPT_EXP.findall(s))
+        for m in SUBSCRIPT_EXP.finditer(s):
+            self.names.update(IDENT.findall(m[1]))
+        if s.startswith("$(("):
+            self.names.update(IDENT.findall(s))
+
+    def operands(self, words: list[Word]) -> None:
+        """Record each static word of words: bash evaluates its subscript."""
+        self.words += [(w, 0) for w in words if w.static]
+
+    def xtrace(self, rest: list[Word]) -> None:
+        """Record `PS4` when a `set` with operands rest turns on `-x`/`-o xtrace`."""
+        for k, w in enumerate(rest):
+            t = w.text
+            if not w.static or not t.startswith("-") or t.startswith("--"):
+                continue
+            after = rest[k + 1].text if k + 1 < len(rest) else ""
+            if "x" in t[1:] or (t.endswith("o") and after == "xtrace"):
+                self.names.add("PS4")
+
+    def declared(self, rest: list[Word]) -> None:
+        """Record each name operand of a `declare -i` (`local`, `typeset`): rest."""
+        if any(w.static and w.text.startswith("-") and "i" in w.text for w in rest):
+            self.names.update(m[0] for w in rest if (m := IDENT.match(w.text)))
+
+    def printf_v(self, rest: list[Word]) -> None:
+        """Record the static NAME of a `printf -v NAME` (`-vNAME`): operands rest."""
+        if not rest or not rest[0].static or not rest[0].text.startswith("-v"):
+            return
+        if rest[0].text != "-v":
+            self.words.append((rest[0], 2))
+        elif len(rest) > 1:
+            self.operands(rest[1:2])
+
+    def read_names(self, rest: list[Word]) -> None:
+        """Record the static name operands of a `read` with operands rest."""
+        i = 0
+        while i < len(rest) and rest[i].static and rest[i].text.startswith("-"):
+            t = rest[i].text
+            i += 1
+            if t == "--":
+                break
+            for k, c in enumerate(t[1:], 1):
+                if c in READ_VALUED:
+                    if k + 1 == len(t):  # the value is the next word
+                        i += 1
+                    break
+        self.operands(rest[i:])
+
+    def unset_names(self, rest: list[Word]) -> None:
+        """Record the static name operands of an `unset` with operands rest."""
+        i = 0
+        while i < len(rest) and rest[i].static and rest[i].text.startswith("-"):
+            i += 1
+            if rest[i - 1].text == "--":
+                break
+        self.operands(rest[i:])
+
+    def command(self, words: list[Word]) -> None:
+        """Record what the builtin one simple command's words run evaluates again."""
+        words = _skip_keywords(words)
+        while words and (
+            _split_assign(words[0])
+            or (words[0].static and words[0].text in ("builtin", "command"))
+        ):
+            words = words[1:]
+        if not words or not words[0].static:
+            return
+        name, rest = words[0].text, words[1:]
+        if name == "let":
+            for w in rest:
+                self.arithmetic(w)
+        elif name in DECLARERS:
+            self.declared(rest)
+        else:
+            readers = {
+                "set": self.xtrace,
+                "printf": self.printf_v,
+                "read": self.read_names,
+                "unset": self.unset_names,
+            }
+            if name in readers:
+                readers[name](rest)
+
+    def arith(self, tokens: list[Token], k: int) -> int:
+        """Record the words of the `((…))` whose text starts at tokens[k]; past it."""
+        while k < len(tokens) and not (
+            tokens[k] == ")" and k + 1 < len(tokens) and tokens[k + 1] == ")"
+        ):
+            if isinstance(t := tokens[k], Word):
+                self.word(t)
+                self.arithmetic(t)
+            k += 1
+        return k + 2
+
+    def test(self, tokens: list[Token], k: int) -> int:
+        """Record the arithmetic operands of the `[[ … ]]` from tokens[k]; past it."""
+        region: list[Token] = []
+        while k < len(tokens) and not (
+            isinstance(t := tokens[k], Word) and t.static and t.text == "]]"
+        ):
+            region.append(t)
+            k += 1
+        for j, t in enumerate(region):
+            if not isinstance(t, Word):
+                continue
+            self.word(t)
+            before = region[j - 1] if j else None
+            after = region[j + 1] if j + 1 < len(region) else None
+            if t.static and t.text in ARITH_TESTS:
+                operands = [before, after]
+            elif t.static and t.text == "-v":
+                operands = [after]
+            else:
+                continue
+            for o in operands:
+                if isinstance(o, Word):
+                    self.arithmetic(o)
+        return k + 1
+
+    def tokens(self, tokens: list[Token]) -> None:
+        """Record what a token list's commands, `((…))` and `[[ … ]]` evaluate again."""
+        words: list[Word] = []
+        k = 0
+        while k < len(tokens):
+            t = tokens[k]
+            if isinstance(t, Word) and t.static and t.text == "[[":
+                k = self.test(tokens, k + 1)
+                continue
+            if isinstance(t, Word):
+                self.word(t)
+                words.append(t)
+            elif isinstance(t, Redirect):
+                if k + 1 < len(tokens) and isinstance(target := tokens[k + 1], Word):
+                    self.word(target)
+                    k += 1
+            else:
+                self.command(words)
+                words = []
+                if t == "(" and k + 1 < len(tokens) and tokens[k + 1] == "(":
+                    k = self.arith(tokens, k + 2)
+                    continue
+            k += 1
+        self.command(words)
+
+    def apply(self) -> list[list[Token]]:
+        """Give each value and word bash evaluates again what it runs then, once.
+
+        Return the token lists given: text bash evaluates again may hold more. Read
+        as bash reads it (a `$'…'` in it decoded), and as `sh` too when the line was
+        read that way (_Reading.posix).
+        """
+        starts: dict[int, tuple[Word, int]] = {}
+        found = [p for name in self.names for p in self.values.get(name, ())]
+        for w, start in found + self.words:
+            if id(w) not in starts or start < starts[id(w)][1]:
+                starts[id(w)] = (w, start)
+        reads = [(w, _static_view(w), start) for w, start in starts.values()]
+        added: list[list[Token]] = []
+        posix = _READING.posix
+        try:
+            for w, text, start in reads + self.unquoted:
+                if self.applied.get((id(w), text), start + 1) <= start:
+                    continue  # read from this start or an earlier one already
+                self.applied[id(w), text] = start
+                if not EXPANDS.search(text, start):
+                    continue
+                for mode in dict.fromkeys((False, posix)):
+                    _READING.posix = mode
+                    subs = _expanding_subs(text, start, len(text))
+                    w.subs += subs
+                    added += subs
+        finally:
+            _READING.posix = posix
+        return added
+
+
+def _quote_removed(s: str) -> str:
+    r"""Return s after quote removal, its `$'…'` decoded as bash decodes it.
+
+    A `'…'` keeps its text, a `\` its character; a `"` is dropped. A quoting form
+    each shell reads differently is taken as text either way: only more is read.
+    """
+
+    def one(m: re.Match[str]) -> str:
+        if m[1] is not None:
+            return ansi_c(m[1])
+        return m[2] if m[2] is not None else m[3] or ""
+
+    return QUOTING.sub(one, s)
+
+
+def _static_view(w: Word) -> str:
+    """Return w's text with each expansion as `0`: what bash may evaluate again.
+
+    An expansion's own substitutions are read already; its quoted and literal text
+    is not.
+    """
+    return "".join("0" if kind == "exp" else s for kind, s in w.parts)
+
+
+def _second_evaluation(tokens: list[Token]) -> None:
+    """Read the text on the line that bash evaluates a second time (_Evaluated).
+
+    One pass over tokens, their words' substitutions and array elements, each token
+    list once, then over the substitutions that gives, until it gives none: a static
+    value of a name bash evaluates again (`${x@P}`, `PS4` under `set -x`, a name in
+    arithmetic or given `-i`), and a word it evaluates again (a
+    static arithmetic operand, a `printf -v`/`read`/`unset` name; any word from a
+    subscript holding a substitution, whatever command it belongs to), gets the
+    substitutions bash runs when it expands that text. A value assembled at run time
+    is not on the line: not read.
+    """
+    found = _Evaluated()
+    stack, seen = [tokens], set[int]()
+    while stack:
+        toks = stack.pop()
+        if id(toks) not in seen:
+            seen.add(id(toks))
+            found.tokens(toks)
+            for t in toks:
+                if isinstance(t, Word):
+                    stack += t.subs
+                    for e in t.array or ():
+                        found.word(e)
+                        stack += e.subs
+        if not stack:  # what bash evaluates again is walked in turn
+            stack = found.apply()
 
 
 def scan(
@@ -883,8 +1774,48 @@ def scan(
 
     With close, up to the `)` that closes a `$(`. With cuts, a list, the index after
     each list separator outside a subshell and a compound command is appended to it.
+    When a `'` stands in a double-quoted `${…}`'s operand, the line is read a second
+    time as `sh` and `bash --posix` read it (_Reading), and that reading's tokens are
+    one more substitution of the word holding the `${` (else of the first word): what
+    either shell runs is read, in two passes at most. A line holding more than READINGS
+    extra readings raises TooManyReadingsError.
     """
-    scanner = _Scanner(text, close=close, cuts=cuts)
+    reading = _READING
+    if reading.depth:
+        return _scan(text, i, close=close, cuts=cuts)
+    reading.depth, reading.text, reading.extra = 1, text, 0
+    try:
+        tokens, end = _scan(text, i, close=close, cuts=cuts)
+        if reading.met:
+            _spend(1)
+            reading.posix = True
+            words = [t for t in tokens if isinstance(t, Word)]
+            holder = next(
+                (
+                    w
+                    for w in words
+                    if w.source is text and w.start <= reading.at < w.end
+                ),
+                words[0] if words else None,
+            )
+            if holder is not None:
+                holder.subs.append(_scan(text, i, close=close, cuts=None)[0])
+        if not close:
+            _second_evaluation(tokens)
+    finally:
+        reading.depth, reading.posix, reading.met, reading.at = 0, False, False, -1
+        reading.text, reading.bodies = "", {}
+    return tokens, end
+
+
+def _scan(
+    text: str, i: int, *, close: bool, cuts: list[int] | None, cased: bool = False
+) -> tuple[list[Token], int]:
+    """Read text[i:] as scan() does, once: its tokens and the index after them.
+
+    cased: as _Scanner takes it.
+    """
+    scanner = _Scanner(text, close=close, cuts=cuts, cased=cased)
     while i < scanner.n:
         i = scanner.step(i)
         if scanner.closed:
@@ -1126,27 +2057,114 @@ def _shell(
         yield "close", None
     elif not shell_c and fed and (shell_s or i >= len(words) or words[i].text == "-"):
         what = f"`{name}` running {fed.text} fed on stdin"
-        yield "opaque", Opaque(what, fed, assigns=assigns, fed_to=name)
+        opaque = Opaque(what, fed, assigns=assigns, fed_to=name)
+        opaque.shell = name
+        yield "opaque", opaque
     elif shell_c or shell_s or i >= len(words) or words[i].text == "-":
         what = f"`{name}` running a computed string or stdin"
         opaque = Opaque(what, words=words[i:], assigns=assigns)
         opaque.fed_text = None if shell_c else fed_text
+        opaque.shell = name
         yield "opaque", opaque
     else:
         what = f"`{name}` running a script"
         opaque = Opaque(what, words[i], assigns=assigns)
         opaque.args = words[i + 1 :]
+        opaque.shell = name
         yield "opaque", opaque
 
 
-def _eval(words: list[Word], assigns: list[Assign]) -> Iterator[Event]:
-    """Return the events of an `eval` of its words."""
+def _eval(
+    words: list[Word], assigns: list[Assign], name: str = "eval"
+) -> Iterator[Event]:
+    """Return the events of an `eval` of its words; name, the command evaluating."""
     if all(w.static for w in words[1:]):
         text = " ".join(w.text for w in words[1:])
         yield from _prefixed(assigns, _parse(scan(text)[0]))
     else:
-        what = "`eval` of a computed string"
-        yield "opaque", Opaque(what, words=words[1:], assigns=assigns)
+        what = f"`{name}` of a computed string"
+        opaque = Opaque(what, words=words[1:], assigns=assigns)
+        opaque.evaluated_by = name
+        yield "opaque", opaque
+
+
+# mapfile's and readarray's options that take a value, joined or the next word
+MAPFILE_VALUED = frozenset("cdnOsuC")
+
+
+def _trap_action(rest: list[Word]) -> list[Word]:
+    """Return the words of a `trap` with operands rest that bash may run as its action.
+
+    After one `--`, when a signal follows it and it neither resets (`-`, one operand)
+    nor ignores (empty); none after an option (`-p`, `-l`). A computed word where the
+    action or an option stands may be either, or expand to nothing: it and every word
+    after it, each read as `eval`'s operand is.
+    """
+    option = bool(rest) and rest[0].text.startswith("-") and rest[0].text != "-"
+    if rest and rest[0].static and rest[0].text == "--":
+        rest, option = rest[1:], False
+    elif option and rest[0].static:
+        return []
+    if len(rest) < 2 or (rest[0].static and rest[0].text in ("-", "")):  # noqa: PLR2004 - an action and a signal
+        return []
+    if not rest[0].static:
+        # a computed option is not the action; a computed action is read as before
+        return rest[int(option) :]
+    return [rest[0]]
+
+
+def _mapfile_callback(rest: list[Word]) -> list[Word]:
+    """Return the words of a `mapfile` with operands rest that may be its `-C` callback.
+
+    The callback past the options before it (`-C cb`, `-Ccb`); none past an unknown
+    option. A computed option word may be `-C`: every word after it.
+    """
+    i = 0
+    while i < len(rest) and (not rest[i].static or rest[i].text.startswith("-")):
+        if not rest[i].static:
+            return rest[i + 1 :]
+        t = rest[i].text
+        for k, c in enumerate(t[1:], 1):
+            if c == "t":
+                continue
+            if c not in MAPFILE_VALUED:
+                return []
+            value = _tail(rest[i], k + 1) if k + 1 < len(t) else None
+            if value is None:
+                i += 1
+                value = rest[i] if i < len(rest) else None
+            if c == "C":
+                return [value] if value is not None else []
+            break
+        i += 1
+    return []
+
+
+def _evaluated_operand(name: str, words: list[Word]) -> list[Word]:
+    """Return the operands of a `trap` or `mapfile` bash may evaluate as code.
+
+    `trap`'s action (_trap_action); `mapfile`'s and `readarray`'s `-C` callback
+    (_mapfile_callback).
+    """
+    if name == "trap":
+        return _trap_action(words[1:])
+    if name in ("mapfile", "readarray"):
+        return _mapfile_callback(words[1:])
+    return []
+
+
+def _evaluated(
+    name: str, words: list[Word], assigns: list[Assign], via: list[str]
+) -> Iterator[Event]:
+    """Return the events of the code a builtin named name evaluates, as `eval` runs it.
+
+    Each `trap` action or `mapfile -C` callback it may run (_evaluated_operand), name
+    in via while its events are read; none for any other command.
+    """
+    for w in _evaluated_operand(name, words):
+        via.append(name)
+        yield from _eval([words[0], w], assigns, name)
+        _ = via.pop()
 
 
 def _skip_keywords(words: list[Word]) -> list[Word]:
@@ -1199,6 +2217,28 @@ def _aliased(
     return Opaque(what, words=[*found, *words[1:]], assigns=assigns)
 
 
+def _alias_read(
+    written: list[Word],
+    words: list[Word],
+    assigns: list[Assign],
+    aliases: dict[str, Word] | None,
+    fed: Word | str | None,
+) -> Generator[Event, None, list[Word] | None]:
+    """Yield the reading of written, the command as typed, when an alias names it.
+
+    Bash applies no alias without `expand_aliases`, nor on the line that defines it,
+    so an alias only adds a reading. Return the words the alias gives (words when
+    none does), None when it is opaque: its event is yielded.
+    """
+    aliased = _aliased(words, assigns, aliases)
+    if aliased is not words:
+        yield from _command(written, fed)
+    if isinstance(aliased, Opaque):
+        yield "opaque", aliased
+        return None
+    return aliased
+
+
 def _listed(words: list[Word]) -> bool:
     """Return whether words are a `for` or `select` loop's head with a list."""
     return (
@@ -1249,13 +2289,13 @@ def _unwrapped(
     words = _skip_keywords(words)
     if not words or (words[0].static and words[0].text in NOT_COMMANDS):
         return
+    written = words
     assigns: list[Assign] = []
     while words and (a := _split_assign(words[0])):
         assigns.append(a)
         words = words[1:]
-    aliased = _aliased(words, assigns, aliases)
-    if isinstance(aliased, Opaque):
-        yield "opaque", aliased
+    aliased = yield from _alias_read(written, words, assigns, aliases, fed)
+    if aliased is None:
         return
     words = aliased
     while words:
@@ -1279,6 +2319,9 @@ def _unwrapped(
             what = f"`{name}` of a script"
             yield "opaque", Opaque(what, script, sourced=True, assigns=assigns)
             return
+        # a trap action or mapfile callback runs as `eval` runs its string; the
+        # builtin's own command stays, as shell state
+        yield from _evaluated(name, words, assigns, via)
         break
     cmd = Cmd(assigns, words)
     cmd.fed = fed if isinstance(fed, Word) else None
@@ -1510,9 +2553,10 @@ def events(text: str, *, pipes: bool = True) -> list[Event]:
     tokens = scan(text)[0]
     found = _parse(tokens)
     if REDEFINES.search(text):
-        # a function or alias may make `echo` or `printf` print anything
+        # a function or alias may make `echo` or `printf` print anything; the text
+        # of a heredoc or here-string stays as written
         for _, c in found:
-            if c is not None:
+            if c is not None and not isinstance(c.fed_text, HeredocText):
                 c.fed_text = None
     if pipes and lone_fed(tokens):
         return found
@@ -1522,7 +2566,7 @@ def events(text: str, *, pipes: bool = True) -> list[Event]:
         if isinstance(c, Opaque) and c.fed_to:
             stdin = Opaque(f"`{c.fed_to}` running a computed string or stdin")
             stdin.assigns, stdin.held, stdin.redirects = c.assigns, True, c.redirects
-            stdin.at = c.at
+            stdin.at, stdin.shell = c.at, c.fed_to
             out.append(("opaque", stdin))
         else:
             out.append(event)
@@ -1566,6 +2610,279 @@ def elements(text: str) -> list[str]:
         out.append(text[start:end])
         start = end
     return [part for part in out if part.strip()]
+
+
+class FunctionDef(NamedTuple):
+    """A shell function a text defines.
+
+    name, its name; body, the text of its `{ }` group from the `{` to the `}`, or, for
+    any other compound command or a definition with a redirect, the text from the end
+    of the name to the end of the text: more than the body, never less; start, the
+    offset of the name in the text; top, whether the definition is an item of the
+    text's top-level list that the shell runs in its own process (a script's column-0
+    definition), not after `&&` or `||`, in a pipeline or in the background.
+    """
+
+    name: str
+    body: str
+    start: int
+    top: bool
+
+
+def _bare(t: Token | None, *texts: str) -> bool:
+    """Whether t is an unquoted word whose text is one of texts."""
+    return (
+        isinstance(t, Word)
+        and len(t.parts) == 1
+        and t.parts[0][0] == "lit"
+        and t.parts[0][1] in texts
+    )
+
+
+# What an open `case` reads next, as _Heads follows it: its subject, its `in`, the
+# start of a clause's patterns, the rest of them, or the clause's commands
+CaseState = Literal["subject", "in", "pattern", "patterns", "body"]
+# The operators that end a list item, and those that also join one to the next
+ITEM_ENDS = frozenset({";", "\n", "&"})
+ITEM_OPS = ITEM_ENDS | {"&&", "||", "|", "|&"}
+
+
+class _Heads:
+    """Where bash reads a reserved word in one token list, and how deep each token sits.
+
+    heads: the index of each word standing where bash's parser accepts a reserved word
+    (a command's first word; the word after a list operator, `(`, `)`, a reserved word
+    or a `function`/`coproc` name); never a `case` pattern, a `[[ ]]` operand or a
+    redirect's target. Only an unquoted word there is one. depths: for each token, the
+    subshells and compound commands open before it. groups: the index of each `{`'s
+    `}`, by the `{`'s index.
+    """
+
+    def __init__(self, tokens: list[Token]) -> None:
+        """Read tokens once."""
+        self.heads: set[int] = set()
+        self.depths: list[int] = []
+        self.groups: dict[int, int] = {}
+        # the openers of what is open, innermost last
+        self.opened: list[int] = []
+        self.pos: bool = True
+        self.test: bool = False
+        self.target: bool = False
+        # `function` or `coproc` read: its name may come next
+        self.named: str = ""
+        self.globs: int = 0
+        self.cases: list[CaseState] = []
+        for i, t in enumerate(tokens):
+            self.depths.append(len(self.opened))
+            if isinstance(t, Word):
+                self.word(i, t, tokens)
+            else:
+                self.operator(i, t, tokens)
+
+    def close(self, i: int, tokens: list[Token]) -> None:
+        """Close what is open innermost at the closer tokens[i]."""
+        if not self.opened:
+            return
+        k = self.opened.pop()
+        if _bare(tokens[k], "{") and _bare(tokens[i], "}"):
+            self.groups[k] = i
+
+    def operator(self, i: int, t: str, tokens: list[Token]) -> None:
+        """Read the operator t at index i of tokens."""
+        case = self.cases[-1] if self.cases else ""
+        prev = tokens[i - 1] if i else None
+        if self.test:
+            return
+        if isinstance(t, Redirect):
+            self.target = True
+        elif case in ("pattern", "patterns"):
+            self.pattern(t, prev)
+        else:
+            if case == "body" and (t == ";;" or (t == "&" and prev == ";")):
+                self.cases[-1] = "pattern"
+            if t == "(":
+                self.opened.append(i)
+            elif t == ")":
+                self.close(i, tokens)
+            self.pos, self.named = True, ""
+
+    def pattern(self, t: str, prev: Token | None) -> None:
+        """Read the operator t among a clause's patterns, after the token prev.
+
+        `|` joins them, an extglob's parentheses nest, the first `)` outside them ends
+        them.
+        """
+        glob = isinstance(prev, Word) and prev.text.endswith(tuple("@!*+?"))
+        if t == "(" and (self.globs or glob):
+            self.globs += 1
+        elif t == ")" and self.globs:
+            self.globs -= 1
+        elif t == ")":
+            self.cases[-1], self.pos = "body", True
+            return
+        if t in ("(", ")"):
+            self.cases[-1] = "patterns"
+
+    def word(self, i: int, t: Word, tokens: list[Token]) -> None:
+        """Read the word t at index i of tokens."""
+        case = self.cases[-1] if self.cases else ""
+        if self.test:
+            if _bare(t, "]]"):
+                self.test, self.pos = False, True
+        elif self.target:
+            self.target = self.pos = False
+        elif case == "subject" or (case == "in" and _bare(t, "in")):
+            self.cases[-1] = "in" if case == "subject" else "pattern"
+        elif case == "pattern" and _bare(t, "esac"):
+            _ = self.cases.pop()
+            self.close(i, tokens)
+            self.pos = True
+        elif case in ("in", "pattern", "patterns"):
+            if case != "in":
+                self.cases[-1] = "patterns"
+        elif self.named == "function":
+            self.named, self.pos = "", True
+        elif self.pos:
+            self.heads.add(i)
+            self.reserved(i, t, tokens)
+
+    def reserved(self, i: int, t: Word, tokens: list[Token]) -> None:
+        """Read the word t at index i of tokens, where a reserved word may stand."""
+        case = self.cases[-1] if self.cases else ""
+        prev = tokens[i - 1] if i else None
+        self.pos = self.named == "coproc" or _bare(t, *KEYWORDS)
+        self.named = ""
+        if _bare(t, *OPENERS):
+            self.opened.append(i)
+        elif _bare(t, "}", "fi", "done") or (_bare(t, "esac") and case == "body"):
+            self.close(i, tokens)
+        if _bare(t, "case"):
+            self.cases.append("subject")
+        elif _bare(t, "esac") and case == "body":
+            _ = self.cases.pop()
+        elif _bare(t, "[["):
+            self.test = True
+        elif _bare(t, "function", "coproc"):
+            self.named = t.text
+            self.pos = t.text == "coproc"
+        elif _bare(prev, "time", "-p") and _bare(t, "-p", "--"):
+            self.pos = True
+
+
+def _header(tokens: list[Token], i: int) -> tuple[Word, int] | None:
+    """Return the name of a function whose definition starts at tokens[i].
+
+    With it, the index after the header; None when no definition starts there.
+    """
+    t = tokens[i]
+    if _bare(t, "function"):
+        name = tokens[i + 1] if i + 1 < len(tokens) else None
+        j = i + 4 if tokens[i + 2 : i + 4] == ["(", ")"] else i + 2
+    elif not _bare(t, *KEYWORDS, *NOT_COMMANDS, "coproc"):
+        name, j = t, i + 3
+        if tokens[i + 1 : j] != ["(", ")"]:
+            return None
+    else:
+        return None
+    if not isinstance(name, Word) or not name.static:
+        return None
+    return name, j
+
+
+def _items(tokens: list[Token], depths: list[int]) -> tuple[list[int], list[int]]:
+    """Return where the next list operator and the next item end stand at depth 0.
+
+    For each index of tokens, the index of the first of ITEM_OPS and of ITEM_ENDS at or
+    after it outside every subshell and compound command; len(tokens) for none.
+    """
+    n = len(tokens)
+    ops, ends = [n] * (n + 1), [n] * (n + 1)
+    for k in range(n - 1, -1, -1):
+        t = tokens[k]
+        listed = depths[k] == 0 and isinstance(t, str) and not isinstance(t, Redirect)
+        ops[k] = k if listed and t in ITEM_OPS else ops[k + 1]
+        ends[k] = k if listed and t in ITEM_ENDS else ends[k + 1]
+    return ops, ends
+
+
+def _body(tokens: list[Token], close: int | None, j: int) -> str:
+    """Return the text of the `{ }` group from tokens[j] to tokens[close].
+
+    Empty when close is None or a redirect follows the `}`: the shell performs that
+    redirect each time the function runs, so the group alone is not all it runs.
+    """
+    if close is None or any(
+        isinstance(t, Redirect) for t in tokens[close + 1 : close + 2]
+    ):
+        return ""
+    open_, end = tokens[j], tokens[close]
+    if not (isinstance(open_, Word) and isinstance(end, Word) and open_.source):
+        return ""
+    return open_.source[open_.start : end.end]
+
+
+def _alone(
+    tokens: list[Token], items: tuple[list[int], list[int]], i: int, j: int
+) -> bool:
+    """Return whether the definition at tokens[i] is a list item run in its process.
+
+    items as _items returns them; j, the index of its compound command. It follows
+    the text's start, a `;` or a newline, and no pipe joins it and no `&` ends its item.
+    """
+    n = len(tokens)
+    first, last = items[0][j], items[1][j]
+    return (
+        (i == 0 or tokens[i - 1] in ("\n", ";"))
+        and (first == n or tokens[first] not in ("|", "|&"))
+        and (last == n or tokens[last] != "&")
+    )
+
+
+def _defs(
+    tokens: list[Token],
+    text: str,
+    out: dict[int, FunctionDef],
+    seen: set[int],
+    *,
+    own: bool,
+) -> None:
+    """Add each function tokens define to out by its start, then those of their subs.
+
+    own: whether tokens are text's own list, not a substitution's; seen, the ids of the
+    token lists read already.
+    """
+    seen.add(id(tokens))
+    found = _Heads(tokens)
+    n = len(tokens)
+    items = _items(tokens, found.depths) if own else None
+    for i in sorted(found.heads):
+        header = _header(tokens, i)
+        if header is None or header[0].source is not text:
+            continue
+        name, j = header
+        while j < n and tokens[j] == "\n":
+            j += 1
+        body = _body(tokens, found.groups.get(j), j) or text[name.end :]
+        top = items is not None and found.depths[i] == 0 and _alone(tokens, items, i, j)
+        _ = out.setdefault(name.start, FunctionDef(name.text, body, name.start, top))
+    for t in tokens:
+        if isinstance(t, Word):
+            for sub in t.subs:
+                if id(sub) not in seen:
+                    _defs(sub, text, out, seen, own=False)
+
+
+def function_defs(text: str) -> list[FunctionDef]:
+    """Return each shell function text defines, nested ones too, in the text's order.
+
+    Read from scan()'s tokens as bash's parser reads a definition: `f() …`,
+    `function f …` and `function f() …` where a command starts, then its compound
+    command; quoted text, a `case` pattern and a `[[ ]]` operand define nothing. A
+    definition inside a `$( )` is listed, never top. Raises as scan() does.
+    """
+    out: dict[int, FunctionDef] = {}
+    _defs(scan(text)[0], text, out, set(), own=True)
+    return sorted(out.values(), key=lambda d: d.start)
 
 
 OUTPUTS = {">", ">>", ">|", "&>", "&>>"}

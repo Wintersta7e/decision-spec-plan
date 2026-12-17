@@ -44,13 +44,12 @@ VERB_ROWS: list[tuple[str, Row]] = [
     ("gh pr merge 5", A("mr-merge", REPO, None, "!5")),
     ("gh pr merge --squash", A("mr-merge", REPO, None, "@feat-x")),
     ("gh pr merge", A("mr-merge", REPO, None, "@feat-x")),
+    ("gh pr merge feat-y", A("mr-merge", REPO, None, "@feat-y")),
     ("gh pr close 5", A("mr-close", REPO, None, "!5")),
-    ("gh pr reopen 5", A("mr-close", REPO, None, "!5")),
     ("gh issue create -t x", A("issue-create", REPO, None, None)),
     ("gh issue edit 3 -t x", A("issue-edit", REPO, None, "#3")),
     ("gh issue comment 3 -b x", A("issue-comment", REPO, None, "#3")),
     ("gh issue close 3", A("issue-close", REPO, None, "#3")),
-    ("gh issue reopen 3", A("issue-close", REPO, None, "#3")),
     # a CI run's workflow, run or job word is its item: no grant names one
     ("gh workflow run ci.yml --ref main", A("ci-run", REPO, "main", "ci.yml")),
     ("gh workflow run --ref main ci.yml", A("ci-run", REPO, "main", "ci.yml")),
@@ -65,14 +64,11 @@ VERB_ROWS: list[tuple[str, Row]] = [
     ("glab mr note 5 -m x", A("mr-comment", REPO, None, "!5")),
     ("glab mr approve 5", A("mr-approve", REPO, None, "!5")),
     ("glab mr merge 5", A("mr-merge", REPO, None, "!5")),
-    ("glab mr merge", A("mr-merge", REPO, None, "@feat-x")),
     ("glab mr close 5", A("mr-close", REPO, None, "!5")),
-    ("glab mr reopen 5", A("mr-close", REPO, None, "!5")),
     ("glab issue create -t x", A("issue-create", REPO, None, None)),
     ("glab issue update 3", A("issue-edit", REPO, None, "#3")),
     ("glab issue note 3 -m x", A("issue-comment", REPO, None, "#3")),
     ("glab issue close 3", A("issue-close", REPO, None, "#3")),
-    ("glab issue reopen 3", A("issue-close", REPO, None, "#3")),
     ("glab ci run", A("ci-run", REPO, None, None)),
     ("glab ci run -b main", A("ci-run", REPO, "main", None)),
     ("glab ci run --mr", A("ci-run", REPO, None, None)),
@@ -114,19 +110,64 @@ VERB_ROWS: list[tuple[str, Row]] = [
     ("git push origin :refs/heads/old", A("delete-ref", REPO, "old", None)),
     ("git push -d origin refs/tags/v1", A("delete-ref", REPO, "v1", None)),
 ]
+# each does more than one act: each act is its own action, and needs a grant of its own
+LIST_ROWS: list[tuple[str, list[Row]]] = [
+    (
+        "gh pr merge 5 --delete-branch",
+        [A("mr-merge", REPO, None, "!5"), A("delete-ref", REPO, None, None)],
+    ),
+    (
+        "gh pr merge 5 -sd",
+        [A("mr-merge", REPO, None, "!5"), A("delete-ref", REPO, None, None)],
+    ),
+    (
+        "gh pr create -t x && gh pr merge 1",
+        [A("mr-create", REPO, "feat-x", None), A("mr-merge", REPO, None, "!1")],
+    ),
+    (
+        "gh pr merge -d",
+        [A("mr-merge", REPO, None, "@feat-x"), A("delete-ref", REPO, None, None)],
+    ),
+    (
+        "gh pr close 5 -c x",
+        [A("mr-close", REPO, None, "!5"), A("mr-comment", REPO, None, "!5")],
+    ),
+    (
+        "gh issue close 3 --comment x",
+        [A("issue-close", REPO, None, "#3"), A("issue-comment", REPO, None, "#3")],
+    ),
+]
 # each is held and names no action
 NONE_ROWS = [
     "gh pr merge $N",
-    "gh pr create -t x && gh pr merge 1",
     "python3 -c \"exec('x'); print('gh release create v1')\"",
     "npm publish",
     "gh repo create o/n",
     "gh -R o/r pr merge 1",  # no host: the CLI's default is not guessed
     "glab -R g/s/r mr merge 1",  # a group path or a host
-    "gh pr merge feat-y",  # a branch or URL names a request the reader cannot
     "gh pr merge --subject 5",  # 5 may be the option's value
-    "gh pr merge 5 --delete-branch",
-    "gh pr merge 5 -sd",
+    "gh pr merge 5 --admin",  # past the branch's protections: always asked
+    # no grant verb names a reopen, a review asking changes or a comment delete
+    "gh pr reopen 5",
+    "gh issue reopen 3",
+    "glab mr reopen 5",
+    "glab issue reopen 3",
+    "gh pr review 5 --request-changes -b x",
+    "gh pr review 5 -rb x",
+    "gh pr comment 5 --delete-last --yes",
+    # glab may find a fork's request from a branch name, its own or a word
+    "glab mr merge",
+    "glab mr merge feat-y",
+    "glab mr merge feat-y --remove-source-branch",
+    # `R` in a short cluster names another repository
+    "gh pr merge 5 -sR o/r",
+    "glab mr merge 5 -yRo/r",
+    # a second request word, or a comma list
+    "glab mr close 5 6",
+    "gh pr close 5 6",
+    "glab mr close deps/x,7",
+    "gh pr merge https://example.net/o/r/pull/5/files",  # no request URL
+    "gh pr merge 'feat*'",  # a glob word
     "gh issue close",
     "gh release create",
     "gh workflow run ci.yml --ref $R",
@@ -262,23 +303,30 @@ class HeldAction(support.Sandbox):
         for name in (*FORGE_ENV, *PROXY_VARS):
             _ = os.environ.pop(name, None)
 
-    def action(self, command: str, repo: Path) -> Row | None:
-        """Return the action of command's hold in repo; it must be held as outward."""
+    def action(self, command: str, repo: Path) -> list[Row] | None:
+        """Return the actions of command's hold in repo; it must be held as outward."""
         from dsp_route import outward  # the hook imports it lazily (TID253)
 
         held = outward.line_state(command, str(repo))
         assert held is not None, command
         assert held.state == "outward", held
-        a = outward.held_action(held, str(repo))
-        return None if a is None else (a.verb, a.repo, a.ref, a.item)
+        found = outward.held_actions(held, str(repo))
+        actions = [a for _, a in found or [] if a is not None]
+        if found is None or len(actions) != len(found):
+            return None
+        return [(a.verb, a.repo, a.ref, a.item) for a in actions]
 
     def test_verb_map(self) -> None:
         """AC-P14-3-14: each verb-map row names its verb, repository, ref and item."""
         for command, want in VERB_ROWS:
             with self.subTest(command):
-                assert self.action(command, self.repo) == want
-        print(f"{len(VERB_ROWS)} verb-map rows")  # noqa: T201
+                assert self.action(command, self.repo) == [want]
+        for command, wants in LIST_ROWS:
+            with self.subTest(command):
+                assert self.action(command, self.repo) == wants
+        print(f"{len(VERB_ROWS)} verb-map rows, {len(LIST_ROWS)} list rows")  # noqa: T201
         assert VERB_ROWS
+        assert LIST_ROWS
 
     def test_none_rows(self) -> None:
         """AC-P14-3-14: a loose, computed, two-part or unmapped line names no action."""
@@ -302,12 +350,12 @@ class HeldAction(support.Sandbox):
         # the CLI resolves the remote to another repository unless it says `base`
         assert self.action("gh pr merge 3", self.resolved) is None
         assert self.action("glab mr merge 3", self.resolved) is None
-        merged = ("mr-merge", REPO, None, "!3")
+        merged = [("mr-merge", REPO, None, "!3")]
         assert self.action("gh pr merge 3", self.based) == merged
         assert self.action("glab mr merge 3", self.based) == merged
         # a lone command with the forge CLI's own variables still names its action
         line = "GH_HOST=h.example.net GH_REPO=o/r gh pr merge 3"
-        want = ("mr-merge", "h.example.net/o/r", None, "!3")
+        want = [("mr-merge", "h.example.net/o/r", None, "!3")]
         assert self.action(line, self.repo) == want
         assert self.action("gh pr merge 3 2>&1", self.repo) == merged
         # a proxy in the hook's own environment takes the body too
@@ -339,12 +387,12 @@ class HeldAction(support.Sandbox):
             assert held.line
             assert not popen.called
             try:
-                got = outward.held_action(held, cwd)
+                got = outward.held_actions(held, cwd)
             except Spawned:
                 got = None
             assert popen.called
-        assert got is None
-        assert outward.held_action(held, cwd) is not None
+        assert got is None or [a for _, a in got] == [None]
+        assert self.action("gh pr merge 5", self.repo) is not None
 
 
 class Spawned(Exception):  # noqa: N818

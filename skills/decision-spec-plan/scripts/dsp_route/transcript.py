@@ -669,6 +669,99 @@ class Source(NamedTuple):
     kind: str  # "prompt" or "answer"
     result: str  # an answer's tool_result text; "" for a prompt
     answers: Mapping[str, object]  # an answer's whole answers map; {} for a prompt
+    asked: str = ""  # the question it answers (_bound, an answer's key); else ""
+    # an answer's selected option's description, None when the record gives it not
+    # once (_option); else ""
+    about: str | None = ""
+    others: tuple[str, ...] = ()  # an answer's other options' labels; else ()
+
+
+# A record as _bound walks it: "system", "compact" (a compaction's boundary), "end"
+# (the lead's finished turn, with its text) or "other"; that text; its parentUuid.
+Link = tuple[str, str, str | None]
+
+
+def _link(record: Mapping[str, object]) -> Link:
+    """Return record as _bound walks it (Link): kind, a finished turn's text, parent.
+
+    Only what the walk reads is kept, so the map of a long transcript stays small.
+    """
+    kind, said = str(record.get("type") or ""), ""
+    message = as_dict(record.get("message")) or {}
+    if kind == "system" and record.get("subtype") == "compact_boundary":
+        kind = "compact"
+    elif kind == "assistant" and message.get("stop_reason") == "end_turn":
+        kind, said = "end", _blocks_text(message.get("content")).strip()
+    elif kind != "system":
+        kind = "other"
+    parent = record.get("parentUuid")
+    return kind, said, parent if isinstance(parent, str) else None
+
+
+def _bound(record: Mapping[str, object], links: Mapping[str, Link]) -> str:
+    """Return the text of the lead's finished turn a typed prompt answers, else "".
+
+    Its `parentUuid` chain (links: each record's Link by its uuid), through `system`
+    records only, must reach an assistant record that ended its turn (`end_turn`) with
+    text. Why: only an unbroken chain proves the user saw that text last; a user or
+    attachment record (another prompt, a tool result, a queued prompt) on it, a
+    compaction (`compact_boundary`), a missing or revisited parent, or a record without
+    its ids proves no question.
+    """
+    if not isinstance(record.get("uuid"), str):
+        return ""
+    kind, said, parent = "system", "", _link(record)[2]
+    seen: set[str] = set()
+    while kind == "system":
+        if parent is None or parent in seen or parent not in links:
+            return ""
+        seen.add(parent)
+        kind, said, parent = links[parent]
+    return said if kind == "end" else ""
+
+
+def _answer_sources(
+    record: Mapping[str, object], result: Mapping[str, object], stamp: str
+) -> list[Source]:
+    """Return an answer record's sources: each label, bound to the question it answers.
+
+    Each label of a multi-select answer on its own, with its option's description and
+    the other options' labels (_option); result is its `toolUseResult`.
+    """
+    answers = as_dict(result.get("answers")) or {}
+    said = result_text(record)
+    return [
+        Source(s, stamp, "answer", said, answers, q, *_option(result, q, s))
+        for q, v in answers.items()
+        for s in as_list(v) or [v]
+        if isinstance(s, str)
+    ]
+
+
+def _option(
+    result: Mapping[str, object], question: str, label: str
+) -> tuple[str | None, tuple[str, ...]]:
+    """Return the description of question's option labelled label, the others' labels.
+
+    result is an AskUserQuestion `toolUseResult`, its `questions` as asked. The
+    description is None unless the question is asked once there, one option carries
+    label and its description is text. Why: a question or a label the record does not
+    hold, or holds twice, once read as no description, so as no doubt.
+    """
+    found = [
+        q
+        for asked in as_list(result.get("questions")) or []
+        if (q := as_dict(asked) or {}).get("question") == question
+    ]
+    if len(found) != 1:
+        return None, ()
+    options = [as_dict(o) or {} for o in as_list(found[0].get("options")) or []]
+    labels = [o.get("label") for o in options]
+    others = tuple(x for x in labels if isinstance(x, str) and x != label)
+    if labels.count(label) != 1:
+        return None, others
+    about = options[labels.index(label)].get("description")
+    return (about if isinstance(about, str) else None), others
 
 
 def user_sources(session: str, *, whole: bool = False) -> list[Source]:
@@ -680,14 +773,20 @@ def user_sources(session: str, *, whole: bool = False) -> list[Source]:
     own). Why: the questions and their options, the lead's own text, hook output and
     agent returns are words the user never said, and a quote found there would record
     a ruling they never gave. No words without a UUID-shaped session id that names
-    exactly one transcript: an id such as `*` would read every session's words.
+    exactly one transcript: an id such as `*` would read every session's words. Each
+    source's `asked` binds it to its question: a typed prompt's, the lead's text it
+    answers (_bound); an answer's, its question; a queued prompt's, none (the user
+    typed it before the lead's text it follows).
     """
     words: list[Source] = []
     if not SESSION_ID.fullmatch(session):
         return words
     paths = list(PROJECTS.glob(f"*/{glob.escape(session)}.jsonl"))
+    links: dict[str, Link] = {}
     for path in paths if len(paths) == 1 else ():
         for r in read_records(path):
+            if isinstance(uuid := r.get("uuid"), str):
+                links[uuid] = _link(r)
             message = as_dict(r.get("message")) or {}
             if r.get("type") == "assistant":
                 if message.get("stop_reason") == "end_turn" and not whole:
@@ -698,21 +797,14 @@ def user_sources(session: str, *, whole: bool = False) -> list[Source]:
             stamp = _text(r.get("timestamp")) or ""
             result = as_dict(r.get("toolUseResult"))
             if result is not None:
-                answers = as_dict(result.get("answers")) or {}
-                said = result_text(r)
-                for v in answers.values():
-                    labels = as_list(v) or [v]  # each label of a multi-select answer
-                    words += [
-                        Source(s, stamp, "answer", said, answers)
-                        for s in labels
-                        if isinstance(s, str)
-                    ]
+                words += _answer_sources(r, result, stamp)
                 continue
-            attachment = as_dict(r.get("attachment")) or {}
-            prompt = attachment.get("prompt") or message.get("content")
+            attachment = as_dict(r.get("attachment"))
+            prompt = (attachment or {}).get("prompt") or message.get("content")
             text = REMINDER.sub("", _blocks_text(prompt))
             if not is_return(text):
-                words.append(Source(text, stamp, "prompt", "", {}))
+                asked = "" if attachment is not None else _bound(r, links)
+                words.append(Source(text, stamp, "prompt", "", {}, asked))
     return words
 
 

@@ -14,6 +14,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import time
 import types
 import typing
 import unittest
@@ -24,6 +25,26 @@ from typing_extensions import override
 import shell_cmd
 import support
 from dsp_route import commands
+from reading_rows import (
+    DIFF_HELD,
+    EVAL_ALIKE,
+    EVAL_ALIKE_KNOWN,
+    EVAL_OPERAND_DATA,
+    EVAL_OPERAND_HELD,
+    HELD_ROWS,
+    HEREDOC_DATA,
+    HEREDOC_SUBST_HELD,
+    OVER_HOLD,
+    PARAM_SUBST_HELD,
+    SCRIPTS,
+    SECOND_EVAL_DATA,
+    SECOND_EVAL_HELD,
+    SUBSCRIPT_HELD,
+    fill,
+    forms,
+    many_readings,
+    wrap,
+)
 from support import decision_index, ev, jstr
 
 # The proxy variables an HTTP client reads: one in the environment the tests run in
@@ -224,17 +245,18 @@ class OutwardActions(support.Route):
         )
         # a container's computed command is unreadable, not visibly outward: it runs
         _ = self.hook("silent", leadbash("s1", "docker exec c $ACTION"))
-        # ...and so does a line the reader fails on
+        # ...and so does a line the reader fails on, but for one nested past its depth:
+        # read flat, an outward action in it is asked
         deep = "$(" * 1500 + "gh -R npm pr merge 5" + ")" * 1500
-        _ = self.hook("silent", leadbash("s1", deep))
+        _ = self.hook("ask:nested too deep to read", leadbash("s1", deep))
 
     def _read_as_bash(self) -> None:
         """The command read as bash reads it, and a script file it runs read too."""
         t = self.T
         # the text names the action it matched, past the excerpt of a long command
-        # (live: the excerpt showed no gh at all)
+        # (live: the excerpt showed no gh at all); it is its own segment, quoted alone
         _ = self.hook(
-            "ask:`gh pr close 9` in `echo",
+            "ask:`gh pr close 9` acts on",
             leadbash("s1", "echo x; " * 30 + "gh pr close 9"),
         )
         # read as bash reads the command: wrapped forms count, quoted text does not, and
@@ -248,11 +270,11 @@ class OutwardActions(support.Route):
         )
         _ = self.hook("silent", leadbash("s1", "echo 'gh pr close 5'"))
         # a body filled by one assignment, or static text fed to a shell, is read; a
-        # line the reader fails on runs
+        # line nested past the reader's depth is read flat
         _ = self.hook("ask:eval", leadbash("s1", "X='gh pr close 5'; eval $X"))
         _ = self.hook("ask:bash", leadbash("s1", "echo 'gh pr close 5' | bash"))
         deep = "$(" * 1500 + "gh pr close 5" + ")" * 1500
-        _ = self.hook("silent", leadbash("s1", deep))
+        _ = self.hook("ask:gh pr close 5` \\(read flat", leadbash("s1", deep))
         # ...and only then: a command that names gh or push for anything else passes
         # (a stub gh, a JS .push(, a plain push held 5 agents' local work on 2026-10-31)
         # (a `gh` subcommand off the read-only list is asked: `gh cache delete` writes)
@@ -1067,7 +1089,7 @@ UNKNOWN_ROWS = (
         "K6",
         "printf '%s' \"$X\" > p.sh; bash p.sh",
         "",
-        "bash p.sh` in `printf '%s' \"$X\" > p.sh; bash p.sh",
+        "bash p.sh",
     ),
     (
         "K7",
@@ -1169,14 +1191,83 @@ class UnknownPasses(support.Route):
                 _ = self.hook("silent", self.bash(command, "", agent))
 
     def test_excerpt_bounds(self) -> None:
-        """A long line's held part quotes its first 120 characters (AC-P13-3-4)."""
-        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+        """A part quotes 120 characters of its segment (AC-P13-3-4, AC-P15-2-15)."""
+        from dsp_route import outward  # the hook imports it lazily (TID253)
 
         line = "ls; eval $X " + "a" * 288
-        held = line_state(line)
+        seg = line[4:]
+        held = outward.line_state(line)
         assert len(line) == 300  # noqa: PLR2004 - the design's line
         assert held is not None
-        assert held.part.endswith(f"` in `{line[:120]}")
+        assert held.part == seg[:120], held
+        # a part past 120 characters into its segment: the head, then the part
+        far = "A=" + "x" * 130 + " gh pr merge 1"
+        held = outward.line_state(far)
+        assert held is not None
+        p = far.index("gh pr")
+        assert held.part == f"gh pr merge 1` in `{far[:60]} … {far[p : p + 55]}", held
+        # a part with no offset quotes the line's head
+        excerpt = outward._excerpt  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        assert excerpt("x", line) == f"x` in `{line[:120]}"
+
+    def test_excerpt_cost(self) -> None:
+        """A line of 800 outward parts: its excerpts cost at most 3× the line head's.
+
+        In this process's CPU time, best of 3, every cache emptied first: the base is
+        the reading and a head-of-line excerpt for each part.
+        """
+        from dsp_route import outward  # the hook imports it lazily (TID253)
+
+        line = "; ".join(f"gh pr merge {n}" for n in range(800))
+        excerpt = outward._excerpt  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        excerpts = outward._part_excerpts  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+        def base() -> None:
+            for c in commands.read_line(line).cmds:
+                if outward.outward_kind(c):
+                    _ = excerpt(" ".join(c.argv), line, c.origin)
+
+        def best(run: typing.Callable[[], object]) -> float:
+            times: list[float] = []
+            for _ in range(3):
+                for module in (shell_cmd, commands, outward):
+                    namespace: dict[str, object] = vars(module)
+                    for value in list(namespace.values()):
+                        clear: object = getattr(value, "cache_clear", None)
+                        if callable(clear):
+                            _ = clear()
+                start = time.process_time()
+                _ = run()
+                times.append(time.process_time() - start)
+            return min(times)
+
+        head = best(base)
+        held = best(lambda: outward.line_state(line))
+        parts = outward._outward_parts  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        every = best(
+            lambda: excerpts([c for c, _ in parts(commands.read_line(line))], line)
+        )
+        print(f"head {head:.3f}s held {held:.3f}s every part {every:.3f}s")  # noqa: T201
+        self.ok("base measured", head > 0, head)
+        self.ok("the held part", held <= 3 * head, (held, head))
+        self.ok("every part", every <= 3 * head, (every, head))
+
+    def test_excerpt_raise_holds(self) -> None:
+        """A segment that cannot be cut quotes the line's head; the line still holds."""
+        from dsp_route import outward  # the hook imports it lazily (TID253)
+
+        line = "cat >> r.md <<'EOF'\n- x\nEOF\ngh pr merge 1"
+
+        def boom(*_: object) -> tuple[str, int]:
+            raise ValueError(line)
+
+        with mock.patch.object(outward, "_segment", boom):
+            held = outward.line_state(line)
+        head = " ".join(line.split())[:120]
+        self.ok("still held", held is not None and held.state == "outward", held)
+        self.ok(
+            "head excerpt", held and held.part == f"gh pr merge 1` in `{head}", held
+        )
 
 
 # Runner lines and their class, read through the one runner grammar beside a `pub.sh`
@@ -2599,11 +2690,8 @@ class LineState(unittest.TestCase):
         assert (held.state, held.kind) == ("unknown", "K3")
         held = line_state("cargo build && npm publish")
         assert held is not None
-        assert (held.state, held.kind, held.part) == (
-            "outward",
-            "O2",
-            "npm publish` in `cargo build && npm publish",
-        )
+        # the part is its segment: quoted alone
+        assert (held.state, held.kind, held.part) == ("outward", "O2", "npm publish")
         assert line_state("cargo test && git status; echo eval") is None
 
     def test_every_class(self) -> None:
@@ -3399,6 +3487,275 @@ class LoopbackHead(support.Route):
         _ = self.hook("ask:publishes", bash_at("bash pub.sh publish", scripts))
 
 
+# A command an alias of the same text names: bash applies no alias without
+# `expand_aliases`, nor on the line that defines it, so the command as written may run
+ALIAS_HELD = (
+    ("alias @H@=x; @X@", "a1"),
+    ("alias @H@=x\n@X@", "a2"),
+    ("shopt -s expand_aliases; alias @H@=x; @X@", "a3"),
+    ("shopt -s expand_aliases\nalias @H@=x\n@X@", "a4"),
+    ("alias x=@H@; x @R@", "a5"),
+    ("alias @H@='cd x && true'; @X@", "a6"),
+)
+
+
+class AddedReadings(support.Route):
+    """AC-P15-2-2, -2-7: a command substitution bash runs inside a `${…}` operand.
+
+    Each row is filled with a merge: the lead is asked, an agent refused.
+    """
+
+    MERGE: typing.ClassVar[str] = "gh pr merge 1"
+
+    def rows_dir(self) -> pathlib.Path:
+        """A directory holding the rows' scripts, each filled with the merge."""
+        d = self.T / "rows"
+        for name, text in SCRIPTS.items():
+            self.write(d / name, fill(text, self.MERGE)).chmod(0o755)
+        return d
+
+    def held(self, rows: tuple[tuple[str, str], ...]) -> None:
+        """Each row filled: the lead's call asked, an agent's refused, as O1."""
+        from dsp_route.hook import OUTWARD_ACTS  # imported lazily (TID253)
+
+        d = self.rows_dir()
+        act = re.escape(OUTWARD_ACTS["O1"])
+        for text, _ in rows:
+            command = fill(text, self.MERGE)
+            _ = self.hook(f"ask:{act}", bash_at(command, d))
+            _ = self.hook(f"deny:{act}", bash_at(command, d, "aexec-x-1"))
+
+    def test_param_substitution_held(self) -> None:
+        """A substitution in a `${…}` operand, in every context: held."""
+        self.held(PARAM_SUBST_HELD)
+        n = len(PARAM_SUBST_HELD)
+        self.ok(f"{n} rows", n == 25)  # noqa: PLR2004 - the table's rows
+
+    def test_over_hold(self) -> None:
+        """A substitution bash does not run here is held all the same (documented)."""
+        self.held(OVER_HOLD)
+        n = len(OVER_HOLD)
+        self.ok(f"{n} rows", n == 13)  # noqa: PLR2004 - the table's rows
+
+    def test_alias_read_as_written(self) -> None:
+        """A command an alias names is read as written and as aliased: either holds."""
+        self.held(ALIAS_HELD)
+        n = len(ALIAS_HELD)
+        self.ok(f"{n} rows", n == 6)  # noqa: PLR2004 - the table's rows
+
+    def test_eval_operands(self) -> None:
+        """A merge in a `trap` action or `mapfile -C` callback: held; no code: silent.
+
+        A computed action is not read: K3, and the hook stays silent.
+        """
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        self.held(EVAL_OPERAND_HELD)
+        d = self.rows_dir()
+        for text, _ in EVAL_OPERAND_DATA:
+            command = fill(text, self.MERGE)
+            _ = self.hook("silent", bash_at(command, d))
+            _ = self.hook("silent", bash_at(command, d, "aexec-x-1"))
+        computed = 'trap "$a" EXIT'
+        held = line_state(computed)
+        self.ok("a computed action is K3", held and held.kind == "K3", held)
+        _ = self.hook("silent", bash_at(computed, d))
+        n = len(EVAL_OPERAND_HELD), len(EVAL_OPERAND_DATA)
+        self.ok(f"{n} rows", n == (8, 6))
+
+    def test_eval_alike(self) -> None:
+        """A partly computed `trap` action or `mapfile` callback: read as its `eval`.
+
+        After a computed option too: each row's state and class are the `eval`'s, a
+        merge, its value unknown (its visible words read as the direct line's are) or
+        set earlier in the line (filled). A wholly computed string stays K3.
+        """
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        whole = line_state('eval "$CMD"')
+        got = (whole.state, whole.kind) if whole else None
+        self.ok("a wholly computed eval is K3", got == ("unknown", "K3"), whole)
+        self.held(EVAL_ALIKE)
+        for table, read in (
+            (EVAL_ALIKE, ("outward", "O1")),
+            (EVAL_ALIKE_KNOWN, ("outward", "O1")),
+        ):
+            (control, _), *rows = table
+            want = line_state(fill(control, self.MERGE))
+            expect = (want.state, want.kind) if want else None
+            self.ok(f"the eval is read as {read}", expect == read, want)
+            for text, rid in rows:
+                held = line_state(fill(text, self.MERGE))
+                got = (held.state, held.kind) if held else None
+                self.ok(f"{rid}: read as the eval", got == expect, held)
+            self.ok(f"{len(rows)} rows", len(rows) == 4)  # noqa: PLR2004 - the table's rows
+
+    def test_alias_of_eval_stays_unread(self) -> None:
+        """An alias whose expansion begins with `eval`, or named so: K3, never filled.
+
+        Only the builtin itself marks its string as one `eval` runs, never the text the
+        reader describes the alias by.
+        """
+        from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
+
+        for name in ("e", "eval", "trap"):
+            line = f"shopt -s expand_aliases\nalias {name}='eval \"$X\"; true'\n{name}"
+            held = line_state(line)
+            got = (held.state, held.kind) if held else None
+            self.ok(f"alias {name}: K3", got == ("unknown", "K3"), held)
+
+    def test_second_evaluation(self) -> None:
+        """A merge in text bash evaluates a second time: held; never evaluated: silent.
+
+        AC-P15-2-33: a prompt expansion, `PS4` under `set -x`, an arithmetic operand or
+        `-i` value, a `printf -v`/`read`/`unset` subscript.
+        """
+        self.held(SECOND_EVAL_HELD)
+        d = self.rows_dir()
+        for text, _ in SECOND_EVAL_DATA:
+            command = fill(text, self.MERGE)
+            _ = self.hook("silent", bash_at(command, d))
+            _ = self.hook("silent", bash_at(command, d, "aexec-x-1"))
+        n = len(SECOND_EVAL_HELD), len(SECOND_EVAL_DATA)
+        self.ok(f"{n} rows", n == (13, 2))
+
+    def test_subscript_shape(self) -> None:
+        """A merge in a subscript, wherever the line uses it as a name: held."""
+        self.held(SUBSCRIPT_HELD)
+        n = len(SUBSCRIPT_HELD)
+        self.ok(f"{n} rows", n == 17)  # noqa: PLR2004 - the table's rows
+
+    def test_unset_subscript(self) -> None:
+        """AC-P15-2-33: a merge in an `unset` subscript alone: the lead asked, as O1."""
+        rows = tuple(r for r in SECOND_EVAL_HELD if r[1] in ("U1", "U2"))
+        self.held(rows)
+        self.ok(f"{len(rows)} rows", len(rows) == 2)  # noqa: PLR2004 - U1, U2
+
+    def test_heredoc_substitution_held(self) -> None:
+        """A substitution in an unquoted heredoc body, whatever the body feeds: held."""
+        self.held(HEREDOC_SUBST_HELD)
+        n = len(HEREDOC_SUBST_HELD)
+        self.ok(f"{n} rows", n == 25)  # noqa: PLR2004 - the table's rows
+
+    def test_differential_rows_held(self) -> None:
+        """Each line the seeded shell differential found passing: held."""
+        self.held(DIFF_HELD)
+        self.ok(f"{len(DIFF_HELD)} rows", DIFF_HELD)
+
+    def test_heredoc_data(self) -> None:
+        """A body bash does not expand, or text in one running nothing: no decision."""
+        d = self.rows_dir()
+        for text, _ in HEREDOC_DATA:
+            command = fill(text, self.MERGE)
+            _ = self.hook("silent", bash_at(command, d))
+            _ = self.hook("silent", bash_at(command, d, "aexec-x-1"))
+        self.ok(f"{len(HEREDOC_DATA)} rows", HEREDOC_DATA)
+
+    def test_deep_nesting_held(self) -> None:
+        """A merge `$(` 250 and 1,000 deep, past the reader's recursion: held flat."""
+        from dsp_route.hook import OUTWARD_ACTS  # imported lazily (TID253)
+
+        d = self.rows_dir()
+        act = re.escape(OUTWARD_ACTS["O1"])
+        for depth in (250, 1000):
+            command = "echo " + "$(" * depth + self.MERGE + ")" * depth
+            for kind, agent in (("ask", ""), ("deny", "aexec-x-1")):
+                want = f"{kind}:(?s)nested too deep to read.*{act}"
+                _ = self.hook(want, bash_at(command, d, agent))
+
+    # A merge bash joins from pieces: quotes, `\`, an expansion that may be empty, a
+    # name an assignment or an operand gives
+    DEEP_JOINED: typing.ClassVar[tuple[str, ...]] = (
+        "g'h' p\"r\" merge 1",
+        'g""h pr merge 1',
+        "g$@h pr merge 1",
+        "\\g\\h pr merge 1",
+        "x=gh; $x pr merge 1",
+        "${x:-gh} pr merge 1",
+        "g${x-zz}h pr merge 1",
+        # an expansion's name ends at a quote or `\`, before they are joined
+        '"$X"gh pr merge 1',
+        "$X''gh pr merge 1",
+        "$X\\gh pr merge 1",
+        '"${X}"gh pr merge 1',
+        '$@"gh" pr merge 1',
+    )
+
+    def test_deep_nesting_joined(self) -> None:
+        """Each DEEP_JOINED merge 250 deep is held flat; so is a deep read-only `gh`.
+
+        Read flat, the line's text is joined as bash may join it; a forge name anywhere
+        in it is held, `gh pr view` too: a line this deep may over-hold, not miss.
+        """
+        from dsp_route.hook import OUTWARD_ACTS  # imported lazily (TID253)
+
+        d = self.rows_dir()
+        act = re.escape(OUTWARD_ACTS["O1"])
+        for inner in (*self.DEEP_JOINED, "gh pr view 1"):
+            command = "echo " + "$(" * 250 + inner + ")" * 250
+            for kind, agent in (("ask", ""), ("deny", "aexec-x-1")):
+                want = f"{kind}:(?s)nested too deep.*{act}"
+                _ = self.hook(want, bash_at(command, d, agent))
+
+    def test_deep_nesting_local(self) -> None:
+        """A line as deep with no outward name in it, joined, runs: no decision."""
+        d = self.rows_dir()
+        for depth in (250, 1000):
+            for inner in ("date", "git status", "echo \"$X\" 'd'ate"):
+                command = "echo " + "$(" * depth + inner + ")" * depth
+                _ = self.hook("silent", bash_at(command, d))
+                _ = self.hook("silent", bash_at(command, d, "aexec-x-1"))
+
+    def test_many_readings_held(self) -> None:
+        """A merge in an aliased `case` chain 12, 20 and 40 deep: held, read flat.
+
+        Its readings double per level; past those a line may hold, it is read flat.
+        """
+        from dsp_route.hook import OUTWARD_ACTS  # imported lazily (TID253)
+
+        d = self.rows_dir()
+        act = re.escape(OUTWARD_ACTS["O1"])
+        for levels in (12, 20, 40):
+            command = many_readings(levels, self.MERGE)
+            for kind, agent in (("ask", ""), ("deny", "aexec-x-1")):
+                want = f"{kind}:(?s)read flat: too many readings.*{act}"
+                _ = self.hook(want, bash_at(command, d, agent))
+
+    def test_many_readings_local(self) -> None:
+        """The same chain 40 deep with no outward name in it runs: no decision."""
+        d = self.rows_dir()
+        command = many_readings(40, "date")
+        _ = self.hook("silent", bash_at(command, d))
+        _ = self.hook("silent", bash_at(command, d, "aexec-x-1"))
+
+    def test_deep_reading_only_on_recursion(self) -> None:
+        """Only a reader out of depth reads the line flat: other raises leave K8."""
+        from dsp_route.outward import line_state  # imported lazily (TID253)
+
+        for error, want in ((RecursionError, "outward"), (ValueError, "unknown")):
+            with mock.patch.object(shell_cmd, "events", side_effect=error):
+                held = line_state(self.MERGE)
+            self.ok(f"{error.__name__}: {want}", held and held.state == want, held)
+
+    def test_wrapper_sweep(self) -> None:
+        """Each held row stays outward in every form it is run in."""
+        from dsp_route.outward import line_state  # imported lazily (TID253)
+
+        d = self.rows_dir()
+        n = 0
+        for text, rid in HELD_ROWS:
+            for template in forms(text):
+                command = wrap(fill(text, self.MERGE), template)
+                held = line_state(command, str(d))
+                self.ok(
+                    f"{rid} in {template!r}",
+                    held is not None and held.state == "outward",
+                    held,
+                )
+                n += 1
+        self.ok(f"{len(HELD_ROWS)} rows x wrappers: {n} lines read", n > 0)
+
+
 # A forge CLI's token, config and lint reads: each changes nothing on the host
 FORGE_TOKEN_READS = (
     "gh auth token",
@@ -3598,6 +3955,64 @@ class HoldSources(support.Route):
             f"ask:{re.escape('(a `python3` body the check could not read)')}",
             tool("Bash", "python3 -c \"exec('x'); print('gh release create v1')\""),
         )
+
+    def gate_tree(self) -> pathlib.Path:
+        """T/wt: scripts/check.sh merging at line 3, s a link to the skill's scripts.
+
+        A line names the link by absolute path: a relative program path names no file
+        the reader can resolve where it reads what a command writes.
+        """
+        wt = self.T / "wt"
+        check = self.write(
+            wt / "scripts/check.sh", "#!/bin/sh\necho start\ngh pr merge 1\n"
+        )
+        check.chmod(0o755)
+        if not (wt / "s").is_symlink():
+            (wt / "s").symlink_to(commands.SKILL_SCRIPTS)
+        return wt
+
+    def test_excerpt_names_segment(self) -> None:
+        """AC-P15-2-14: a hold quotes the part's own segment, not the line's head."""
+        gate = self.gate_tree() / "s/gate.py"
+        line = (
+            "cat >> r.md <<'EOF'\n- note one\nEOF\n"
+            f"cd wt && python3 {gate} .dev/x p1 -- './scripts/check.sh'"
+        )
+        out = self.hook(
+            f"ask:{re.escape('check.sh:3')}.*{re.escape(f'in `python3 {gate}')}",
+            bash_at(line, self.T),
+        )
+        self.ok("no heredoc head", "cat >>" not in out, out)
+
+    def test_line_at_stamping(self) -> None:
+        """AC-P15-2-16: a part read at depth carries its line-level command's offset.
+
+        The offset is the least start of the command's words read from the line: a
+        script a shell runs starts at its file's word.
+        """
+        wt = self.gate_tree()
+        gate = wt / "s/gate.py"
+        _ = self.write(wt / "s.sh", "echo a\nbash scripts/check.sh\n")
+        rows = (
+            # a script's part, read two scripts deep
+            ("echo x; bash s.sh", "s.sh"),
+            # a gate.py `--` operand's script
+            (f"ls && python3 {gate} .dev/x p1 -- './scripts/check.sh'", "python3"),
+            # a body read word by word: its interpreter does not start the line
+            ("echo a; python3 -c \"print('gh pr merge 3')\" | cat", "python3"),
+        )
+        for line, head in rows:
+            reading = commands.read_line(line, str(wt))
+            merges = [c for c in reading.cmds if c.argv[:3] == ["gh", "pr", "merge"]]
+            self.ok(f"read {line}", merges, reading)
+            self.ok(
+                f"stamped {line}",
+                all(c.line_at == line.index(head) for c in merges),
+                [(c.argv, c.line_at) for c in merges],
+            )
+        missed = commands.read_line("echo x; bash nope.sh", str(wt)).unknown
+        self.ok("unknown stamped", [u.line_at for u in missed] == [13], missed)
+        self.ok("no offset", commands.Unknown("K3", "x").line_at is None)
 
 
 if __name__ == "__main__":

@@ -461,6 +461,7 @@ DISCIPLINE: dict[str, str] = {
     "round_hold": "a review round past the cap costs tokens, never publishes",
     "_record_round": "it only records an allowed review dispatch",
     "setup": "it only names a setup step the lead runs itself",
+    "wait_line": "it only says what to do while the lead's own job runs",
     "reattach": "it only re-attaches a resumed lead's route",
     "after_end": "it only guides the lead after the route ended",
 }

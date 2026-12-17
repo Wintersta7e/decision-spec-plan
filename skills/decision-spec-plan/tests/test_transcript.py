@@ -16,6 +16,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from typing import Required, TypedDict
 
@@ -488,6 +489,131 @@ class AnsweredByUser(unittest.TestCase):
         assert said("Tag", ANSWERED) == stamp(5)
         answers = [s for kind, s, _ in replies([lead], 15, "w2") if kind == "answer"]
         assert answers == [stamp(3), stamp(4), stamp(5)]
+
+
+# 4x the records in linear time take about 4x as long: 8 leaves room for noise
+LINEAR_BOUND = 8
+
+
+def system(n: int, subtype: str = "turn_duration") -> dict[str, object]:
+    """A system record the host writes between turns, at stamp(n)."""
+    return {"type": "system", "subtype": subtype, "timestamp": stamp(n)}
+
+
+def queued(n: int, prompt: str) -> dict[str, object]:
+    """A prompt the user queued while the lead worked, at stamp(n)."""
+    return {
+        "type": "attachment",
+        "timestamp": stamp(n),
+        "attachment": {
+            "type": "queued_command",
+            "prompt": prompt,
+            "origin": {"kind": "human"},
+        },
+    }
+
+
+def chain(*records: dict[str, object]) -> list[dict[str, object]]:
+    """Records each given a uuid, its parentUuid the one before it (None first)."""
+    out: list[dict[str, object]] = []
+    for i, r in enumerate(records):
+        parent = f"u{i - 1}" if i else None
+        out.append({**r, "uuid": f"u{i}", "parentUuid": parent})
+    return out
+
+
+class Bound(unittest.TestCase):
+    """AC-P15-3-6: a typed reply is bound to the lead text it answers, or to nothing."""
+
+    def sources(self, records: list[dict[str, object]]) -> list[transcript.Source]:
+        """user_sources over records, the lead session's whole transcript."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old = transcript.PROJECTS
+        transcript.PROJECTS = pathlib.Path(tmp.name)
+        self.addCleanup(setattr, transcript, "PROJECTS", old)
+        lead = pathlib.Path(tmp.name, "p", f"{ANSWERED}.jsonl")
+        lead.parent.mkdir()
+        _ = lead.write_text("".join(json.dumps(r) + "\n" for r in records))
+        return transcript.user_sources(ANSWERED, whole=True)
+
+    def bound(self, *records: dict[str, object]) -> str:
+        """The last source's question, records chained."""
+        return self.sources(chain(*records))[-1].asked
+
+    def test_end_turn_binds(self) -> None:
+        """A prompt right after the lead's finished turn, or past system records."""
+        q = "Merge #5 now?"
+        assert self.bound(text(1, q), typed(2, "yes")) == q
+        assert self.bound(text(1, q), system(2), system(3), typed(4, "yes")) == q
+
+    def test_broken_chain_binds_nothing(self) -> None:
+        """A user or queued record, a compaction or an open turn on the chain: ""."""
+        q = text(1, "Merge #5 now?")
+        rows = {
+            "a user record": (q, typed(2, "wait"), typed(3, "yes")),
+            "a queued prompt on the chain": (q, queued(2, "x"), typed(3, "yes")),
+            "a queued prompt itself": (q, queued(2, "yes")),
+            "a compaction": (q, system(2, "compact_boundary"), typed(3, "yes")),
+            "a tool call's turn": (
+                {**q, "message": {"role": "assistant", "stop_reason": "tool_use"}},
+                typed(2, "yes"),
+            ),
+            "a turn with no text": (text(1, " "), typed(2, "yes")),
+        }
+        for what, records in rows.items():
+            with self.subTest(what):
+                assert self.bound(*records) == "", what
+
+    def test_ids_missing_binds_nothing(self) -> None:
+        """A missing or revisited parent, or a fixture with no ids: ""."""
+        q = text(1, "Merge #5 now?")
+        lost = chain(q, typed(2, "yes"))
+        lost[1]["parentUuid"] = "u9"
+        assert self.sources(lost)[-1].asked == ""
+        loop = chain(q, system(2), typed(3, "yes"))
+        loop[1]["parentUuid"] = "u1"
+        assert self.sources(loop)[-1].asked == ""
+        assert self.sources([q, typed(2, "yes")])[-1].asked == ""
+
+    def test_answer_binds_its_key(self) -> None:
+        """A selected label binds the question it answers."""
+        found = self.sources(chain(text(1, "x"), asked(2, "Merge #5?", "Yes")))
+        assert [(s.text, s.asked) for s in found] == [("Yes", "Merge #5?")]
+
+    def test_five_fields_build(self) -> None:
+        """A Source built from its first five fields still builds, asked ""."""
+        s = transcript.Source("go", stamp(1), "prompt", "", {})
+        assert s.asked == ""
+
+    def test_bind_cost(self) -> None:
+        """Binding adds O(records): 4x the transcript costs under 8x the time."""
+        times: list[float] = []
+        for groups in (1, 4):
+            records: list[dict[str, object]] = []
+            pad = "p" * 200
+            for i in range(groups * 2000):
+                said = text(1, f"Merge #{i}? {pad}")
+                records += [said, system(2), system(3), typed(4, f"yes {pad}")]
+            lines = [
+                {**r, "uuid": f"u{k}", "parentUuid": f"u{k - 1}" if k else None}
+                for k, r in enumerate(records)
+            ]
+            found = self.sources(lines)
+            assert all(s.asked.startswith("Merge #") for s in found)
+            best = min(_timed(ANSWERED) for _ in range(3))
+            times.append(best)
+        size = sum(len(json.dumps(r)) for r in lines)
+        print(f"bind: {times[0]:.3f}s, {times[1]:.3f}s at {size} bytes")  # noqa: T201
+        assert size > 0
+        assert times[1] / times[0] < LINEAR_BOUND, times
+
+
+def _timed(session: str) -> float:
+    """The seconds user_sources takes over session's whole transcript."""
+    start = time.perf_counter()
+    _ = transcript.user_sources(session, whole=True)
+    return time.perf_counter() - start
 
 
 if __name__ == "__main__":

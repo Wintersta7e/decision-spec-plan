@@ -162,7 +162,10 @@ class BudgetGrant(Records):
         over = [*under, record("b", 100, T2)]
         self.ok("a figure past it: no told line", told(marker, over) is None)
         rows = grants.grants_line(marker, 3.0, {}, over)
-        want = ["G1 budget ceiling 95M — spend 3.0M — exceeded by b 100M"]
+        want = [
+            "G1 budget ceiling 95M — spend 3.0M — exceeded by b 100M",
+            "grants: 1 from the user's words, 0 answering the lead's question",
+        ]
         self.ok("the report names the record past the ceiling", rows == want, rows)
 
 

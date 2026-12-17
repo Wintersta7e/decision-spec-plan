@@ -16,7 +16,7 @@ from typing import NamedTuple, cast
 
 import shell_cmd
 
-from . import common
+from . import argflow, common
 from .common import SKILL_DIR, parse_json
 from .spawns import AWK_PIPES, SPAWNS, UNREADABLE, BodyReading, classify
 
@@ -104,6 +104,10 @@ DATA_ONLY = frozenset(
     {"echo", "printf", "grep", "egrep", "fgrep", "rg", "test", "["}
     | {"true", "false", ":"}
 )
+# Filters an outward step's output may be piped through: they read only their stdin or
+# the files they name, write only their stdout, and run no program. The push guard's
+# lone push and the grant reader's granted step both read this one set.
+PIPE_FILTERS: frozenset[str] = frozenset({"tail", "head", "grep", "rg", "cat", "wc"})
 # The options whose value a program runs as a command (_pre): on each file it searches,
 # for its host name, as its pager or to ask for a password. ag, ack and wget take a
 # long option by any prefix of its name, rg only by the whole name.
@@ -781,12 +785,18 @@ class Unknown(NamedTuple):
 
     kind is K1 (a script it cannot open), K2 (a shell fed a program's output), K3 (a
     computed name or body), K8 (the line it fails on) or another class of outward.py's
-    REASONS; deep, whether a K1 script lies past SCRIPT_DEPTH.
+    REASONS; deep, whether a K1 script lies past SCRIPT_DEPTH; flat, a K8 line's
+    shell_cmd.flat_texts when it is nested too deep to read, else empty; readings,
+    whether it is read flat for holding too many readings instead; line_at, the offset
+    in the Bash line of the line's own command it was read from, None when not known.
     """
 
     kind: str
     part: str
     deep: bool = False
+    flat: tuple[str, ...] = ()
+    readings: bool = False
+    line_at: int | None = None
 
 
 class Reading(NamedTuple):
@@ -850,7 +860,9 @@ class _Text(NamedTuple):
     the command sets: how many do, and each value one gives it (_assign); unfilled,
     each name the line also sets to a value the reader cannot name (_unnamed, a
     `source`); attrs, the declared attribute a later assignment of a name follows
-    (_attrs). With tri, a part the reader cannot read is named as its class
+    (_attrs); bodies, the function-body commands and proof steps the reading may
+    still spend (argflow.filled_calls, argflow.runs_argument), shared by every script
+    it reads. With tri, a part the reader cannot read is named as its class
     (read_line), and a script or name it cannot open is no longer word-read.
     """
 
@@ -861,6 +873,7 @@ class _Text(NamedTuple):
     fills: dict[str, tuple[int, list[tuple[str, ...]]]]
     unfilled: set[str]
     attrs: dict[str, frozenset[str]]
+    bodies: list[int]
     tri: bool = False
 
 
@@ -887,10 +900,17 @@ def _home(text: str) -> str:
         return text
 
 
-def _read(command: str) -> list[shell_cmd.Event] | None:
-    """Return the command's events; None if unreadable."""
+def _read(command: str, *, deep: bool = False) -> list[shell_cmd.Event] | None:
+    """Return the command's events; None if unreadable.
+
+    deep: a command nested deeper than the reader recurses raises RecursionError.
+    """
     try:
         return shell_cmd.events(command)
+    except RecursionError:
+        if deep:
+            raise
+        return None
     except Exception:  # noqa: BLE001 — unreadable text falls back to the text check
         return None
 
@@ -1465,6 +1485,24 @@ def _filled(
             return None
         out.append(value)
     return " ".join(out)
+
+
+# what _visible writes for an expansion whose value is unknown: a name no line sets
+UNKNOWN_VALUE = "${__unknown_value__}"
+
+
+def _visible(words: Sequence[shell_cmd.Word]) -> str | None:
+    """Return the text `eval` of words runs, each expansion an unknown word, or None.
+
+    `eval "gh pr merge $N"` runs `gh pr merge` and one word not known: read as the
+    direct line is. None when no word holds static text (`eval "$CMD"`): nothing in
+    it can be read. A separator a value may hold is not guessed.
+    """
+    if not any(k != "exp" and s for w in words for k, s in w.parts):
+        return None
+    return " ".join(
+        "".join(UNKNOWN_VALUE if k == "exp" else s for k, s in w.parts) for w in words
+    )
 
 
 def _computed(
@@ -2179,7 +2217,14 @@ def _dir_after(c: shell_cmd.Cmd, here: str | None) -> str | None:
     return os.path.normpath(pathlib.Path(here or "", path))
 
 
-def _tools(c: shell_cmd.Cmd, *, tri: bool = False) -> list[shell_cmd.Cmd] | None:
+def _tools(
+    c: shell_cmd.Cmd,
+    *,
+    tri: bool = False,
+    text: str = "",
+    depth: int = 0,
+    bodies: list[int] | None = None,
+) -> list[shell_cmd.Cmd] | None:
     """Return each `git` command in c and its first host tool or publisher, from there.
 
     None when a git subcommand is computed. Every `git` word counts (`sudo -u git git
@@ -2188,25 +2233,44 @@ def _tools(c: shell_cmd.Cmd, *, tri: bool = False) -> list[shell_cmd.Cmd] | None
     time). Each is named by its program (program_name: `gh.exe` is `gh`) and keeps its
     own words and c's wrappers (via; one c's own program runs adds that program), an
     HTTP client its stdin too. With tri, a DATA_ONLY program's words are searched for
-    none.
+    none, and a call to a function text defines adds the tools of each command its body
+    runs whose program the call's words name (argflow.filled_calls, depth levels deep,
+    bodies the reading's body commands left to read).
+    With tri, a tool word in an argument of such a call that the function provably
+    never runs (argflow.runs_argument) is skipped and the scan goes on to the next one;
+    only the word is skipped, a substitution in an argument is still read as its own
+    command.
     """
     out: list[shell_cmd.Cmd] = []
+    if tri and bodies is not None and c.words and c.words[0].static:
+        for f in argflow.filled_calls(c, text, depth, bodies):
+            out += _tools(f, tri=True) or []
     names = [program_name(w) for w in c.argv]
     if tri and names[:1] and names[0] in DATA_ONLY:
         return out
     tools = (*HOSTS, *PUBLISHERS, *RELEASERS, *HTTP_TOOLS)
+    seen: set[str] = set()
     for i, name in enumerate(names):
-        if name == "git" or (name in tools and name not in names[:i]):
-            named = shell_cmd.Cmd([], [shell_cmd.literal(name), *c.words[i + 1 :]])
-            if (g := shell_cmd.git_args(named)) and g[1] is None:
-                return None
-            tool = shell_cmd.Cmd([], c.words[i:])
-            # run by the program before it, the tool is not known to run here
-            tool.via = (*c.via, names[0]) if i else c.via
-            if name in HTTP_TOOLS:  # its stdin, which httpie sends as a body
-                tool.after, tool.fed, tool.fed_text = c.after, c.fed, c.fed_text
-                tool.redirects = c.redirects
-            out.append(tool)
+        if name != "git" and (name not in tools or name in seen):
+            continue
+        if (
+            tri
+            and i
+            and bodies is not None
+            and not argflow.runs_argument(c, i, text, depth, DATA_ONLY, budget=bodies)
+        ):
+            continue  # an argument the function provably never runs
+        seen.add(name)
+        named = shell_cmd.Cmd([], [shell_cmd.literal(name), *c.words[i + 1 :]])
+        if (g := shell_cmd.git_args(named)) and g[1] is None:
+            return None
+        tool = shell_cmd.Cmd([], c.words[i:])
+        # run by the program before it, the tool is not known to run here
+        tool.via = (*c.via, names[0]) if i else c.via
+        if name in HTTP_TOOLS:  # its stdin, which httpie sends as a body
+            tool.after, tool.fed, tool.fed_text = c.after, c.fed, c.fed_text
+            tool.redirects = c.redirects
+        out.append(tool)
     return out
 
 
@@ -2377,7 +2441,7 @@ def _reads_stdin(words: Sequence[shell_cmd.Word]) -> bool:
         isinstance(e, shell_cmd.Opaque)
         and e.script is None
         and e.option is None
-        and _part(e).partition(" ")[0] in shell_cmd.SHELLS
+        and e.shell is not None
         and (not e.words or e.words[0].static)
     )
 
@@ -2829,7 +2893,7 @@ def _body_reading(
     One that starts no process runs nothing; one whose every start is a call the
     reader reads runs those calls' lines (_spawn_lines), each named as the body it
     came from, K7 for a call whose command it builds. Either is kept in covered, to be
-    read word by word unless its interpreter is the whole line (_unseen).
+    read word by word unless its interpreter starts the line (_unseen).
     """
     lang = program_name(c.name)
     if r.text is None:
@@ -4617,7 +4681,8 @@ def _one(
         return *more, here
     if (more := _nested(read, script, text, here, _part(c))) is not None:
         return *more, here
-    tools = _tools(c, tri=read.tri)
+    depth = SCRIPT_DEPTH - read.depth
+    tools = _tools(c, tri=read.tri, text=read.command, depth=depth, bodies=read.bodies)
     _proxies(tools or [], c, read, env)
     runner = _runner(c, read, here, env)
     ran, unknown = runner if runner is not None else _runs(c, read, here, env)
@@ -4667,7 +4732,8 @@ def _unread(
     """Return what the tri reading makes of text a shell runs from no readable file.
 
     A script it cannot open is K1 (`deep` past SCRIPT_DEPTH), a `<(…)` one K2. An
-    `eval` or shell `-c` body filled by one assignment is read (_filled), else K3. A
+    `eval` (a `trap` action, a `mapfile` callback) or shell `-c` body filled by one
+    assignment is read (_filled), else K3. A
     shell's stdin fed static text runs that text as its script, else K2. A wrapper
     option the reader does not know (`env --frobnicate`) is K4; any other (an alias of
     a command list) K3.
@@ -4678,15 +4744,19 @@ def _unread(
             return [], [Unknown("K2", part)]
         deep = e.script.static and read.depth >= SCRIPT_DEPTH
         return [], [Unknown("K1", part, deep=deep)]
-    program = part.partition(" ")[0]
-    shell = program in shell_cmd.SHELLS
+    shell = e.shell is not None
+    evaluated = e.evaluated_by is not None
     if e.option is None and (
-        program == "eval" or (shell and e.words and not e.words[0].static)
+        evaluated or (shell and e.words and not e.words[0].static)
     ):
-        body = e.words if program == "eval" else e.words[:1]
-        if (text := _filled(body, env, read.command)) is not None:
-            return _walk(shell_cmd.events(text), read, here, dict(env))
-        return [], [Unknown("K3", part)]
+        body = e.words if evaluated else e.words[:1]
+        filled = _filled(body, env, read.command)
+        text = filled if filled is not None or not evaluated else _visible(body)
+        if text is None:
+            return [], [Unknown("K3", part)]
+        ran, unknown = _walk(shell_cmd.events(text), read, here, dict(env))
+        # what is visible of a string not filled is read beside its K3
+        return ran, unknown if filled is not None else [Unknown("K3", part), *unknown]
     if e.option is None and shell and e.fed_text is not None:
         fed = _nested(read, shell_cmd.literal("-"), e.fed_text, here, part)
         return fed or ([], [])
@@ -4713,20 +4783,23 @@ def _opaque(
     return [body] if body else [], [Unknown("K3", _part(e))]
 
 
-def _walk(
+def _walk(  # noqa: PLR0913 - the line is the one place a part's offset is known
     found: Sequence[shell_cmd.Event],
     read: _Text,
     cwd: str | None,
     env: dict[str, str],
     *,
     text: str | None = None,
+    line: str | None = None,
 ) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
     """Return the commands of the events found, and each part that could not be read.
 
     A part that cannot be read leaves the rest read: dropped whole to the word reader,
     which reads no script, `echo ls | bash; bash pub.sh` passed its publish. text, the
     text found when no part of it runs twice: its targets are read past a `cd` and
-    filled by its assignments (_targets).
+    filled by its assignments (_targets). line, the Bash line the events are the
+    line's own of: each part an event reads takes the event's offset there (line_at),
+    so a part read from a script keeps its call's place.
     """
     out: list[shell_cmd.Cmd] = []
     unknown: list[Unknown] = []
@@ -4761,9 +4834,31 @@ def _walk(
                     read.writes.blind.append(_part(event))
         finally:
             _ = where.pop()
+        if line is not None:
+            ran, missed = _stamped(ran, missed, _event_offset(event, line))
         out += ran
         unknown += missed
     return out, unknown
+
+
+def _event_offset(e: shell_cmd.Cmd | shell_cmd.Opaque, command: str) -> int | None:
+    """Return the least start of an event's words read from command, None when none is.
+
+    Its assignments' and its own words, and an opaque event's script word.
+    """
+    words = [w for _, w in e.assigns] + e.words
+    if isinstance(e, shell_cmd.Opaque) and e.script is not None:
+        words.append(e.script)
+    return min((w.start for w in words if w.source == command), default=None)
+
+
+def _stamped(
+    cmds: list[shell_cmd.Cmd], unknown: list[Unknown], at: int | None
+) -> tuple[list[shell_cmd.Cmd], list[Unknown]]:
+    """Return cmds and unknown with each one's line_at set to at."""
+    for c in cmds:
+        c.line_at = at
+    return cmds, [u._replace(line_at=at) for u in unknown]
 
 
 def _lines(
@@ -4781,9 +4876,12 @@ def _lines(
     a loop, a function or a repeating runner may run a part again after a later one
     (_repeats: `for …; do bash ./p.sh; cp …; done`, `xargs sh -c 'bash ./p.sh; echo x >
     "$F"'`), a script it read from disk is K6 if another part may write;
-    and so is one a later writer may run beside (_at_once).
+    and so is one a later writer may run beside (_at_once). A tri reading of a whole
+    line (read_line's) nested deeper than the reader or the walk recurses raises
+    RecursionError instead, for read_line to read it flat.
     """
-    if (found := _read(command)) is None:
+    deep = tri and within is None
+    if (found := _read(command, deep=deep)) is None:
         return None
     written = {} if within is None else within.written
     writes = (
@@ -4798,10 +4896,19 @@ def _lines(
             written[name] = text if name not in written else joined
         runs, writers = len(writes.runs), len(writes.writers)
         later, named = len(writes.later), len(writes.named)
-        read = _Text(command, depth, written, writes, {}, set(), {}, tri)
+        caps = [argflow.FILL_MAX, argflow.PROOF_MAX]
+        bodies = caps if within is None else within.bodies
+        read = _Text(command, depth, written, writes, {}, set(), {}, bodies, tri)
         # the command's own `NAME=value` assignments (`G=gh; $G pr merge 5`)
         repeats = _repeats(command, found)
-        cmds, unknown = _walk(found, read, cwd, {}, text=None if repeats else command)
+        cmds, unknown = _walk(
+            found,
+            read,
+            cwd,
+            {},
+            text=None if repeats else command,
+            line=command if within is None else None,
+        )
         if tri and repeats:
             # run again, a part may run after any writer: one of names too
             others = [*writes.writers[writers:], *(p for p, _ in writes.named[named:])]
@@ -4815,6 +4922,10 @@ def _lines(
             unknown += _at_once(writes.order)
             more = _unseen(command, found, writes.covered, unknown)
             cmds, unknown = cmds + more[0], unknown + more[1]
+    except RecursionError:
+        if deep:
+            raise
+        return None
     except Exception:  # noqa: BLE001 — a part the walk fails on leaves the line unread
         return None
     return Reading(cmds, unknown)
@@ -4829,34 +4940,32 @@ def _unseen(
     """Return the word reading of each covered body whose output something may run.
 
     A body read as starting no process, or only its calls, is read word by word
-    (_said) unless its interpreter is the whole line (_lone): any other part, pipe,
-    redirect or substitution may run what it prints or change what its name runs.
+    (_said) unless its interpreter starts the line (_lone): a part before it, a pipe,
+    `&`, redirect or substitution may run what it prints or change what its name runs.
     Every one is read so where the line runs unseen text: a script it cannot open
     (K1), a shell fed a program's output (K2), a computed body (K3) or one a writer
-    may change (K6).
+    may change (K6). Each part read takes its interpreter's offset in the line.
     """
     unseen = any(u.kind in ("K1", "K2", "K3", "K6") for u in unknown)
     out: list[shell_cmd.Cmd] = []
     more: list[Unknown] = []
     for text, part, lang, c in covered:
         if unseen or not _lone(c, found, command):
-            cmds, missed = _said(text, part, lang)
+            said = _said(text, part, lang)
+            cmds, missed = _stamped(*said, _event_offset(c, command))
             out, more = out + cmds, more + missed
     return out, more
 
 
 def _lone(c: shell_cmd.Cmd, found: Sequence[shell_cmd.Event], command: str) -> bool:
-    """Return whether c is the whole line: one Python interpreter, by its bare name.
+    """Return whether c starts the line: one Python interpreter, by its bare name.
 
-    The line, command, holds c alone and starts with it: no list, pipe, `&`, group,
-    subshell, `!`, `time` or substitution; no assignment, wrapper or computed word.
-    Its words are LONE_PYTHON, LONE_OPTIONS, then `-c` and the body, or `-` with one
-    quoted heredoc as its only stdin; its other redirects are LONE_REDIRECTS.
+    The line, command, starts with c (_starts_line): no group, subshell, `!`, `time`
+    or substitution; no assignment, wrapper or computed word. Its words are
+    LONE_PYTHON, LONE_OPTIONS, then `-c` and the body, or `-` with one quoted heredoc
+    as its only stdin; its other redirects are LONE_REDIRECTS.
     """
-    if len(found) != 1 or found[0][1] is not c or len(c.at) != 1:
-        return False
-    first = c.words[0]
-    if first.source != command or command[: first.start].strip():
+    if not _starts_line(c, found, command):
         return False
     if c.at[0][0].background or c.after or c.assigns or c.via or c.loose:
         return False
@@ -4881,6 +4990,43 @@ def _lone(c: shell_cmd.Cmd, found: Sequence[shell_cmd.Event], command: str) -> b
             if op not in ("<<", "<<-")
         )
     )
+
+
+def _starts_line(
+    c: shell_cmd.Cmd, found: Sequence[shell_cmd.Event], command: str
+) -> bool:
+    """Return whether c is the line's first part, and no later part may see its output.
+
+    c is the first event of the line, command, at its top level with nothing before
+    it. Every later part follows `;`, `&&`, `||` or a newline: no part of the line is
+    piped or backgrounded, so none reads what c prints; and no text outside c's words
+    and heredoc bodies may rebind a name (shell_cmd.REDEFINES).
+    """
+    if not found or found[0][1] is not c or len(c.at) != 1:
+        return False
+    if any(e.at and (e.at[0][1] > 0 or e.at[0][0].background) for _, e in found if e):
+        return False
+    first = c.words[0]
+    return not (
+        first.source != command
+        or command[: first.start].strip()
+        or shell_cmd.REDEFINES.search(_outside(c, command))
+    )
+
+
+def _outside(c: shell_cmd.Cmd, command: str) -> str:
+    """Return command with c's words and the bodies of c's heredocs cut out.
+
+    A body not found as written in the line stays in.
+    """
+    out = command
+    for w in sorted(c.words, key=lambda w: w.start, reverse=True):
+        if w.source == command:
+            out = out[: w.start] + " " + out[w.end :]
+    for _, w in c.redirects:
+        if w.heredoc:
+            out = out.replace(w.heredoc, " ", 1)
+    return out
 
 
 def _repeats(command: str, found: Sequence[shell_cmd.Event]) -> bool:
@@ -4959,11 +5105,36 @@ def read_line(command: str, cwd: str | None = None) -> Reading:
     Read as bash_commands reads it, but a part it cannot read is named with its class
     (Unknown) instead of sending the line to the word reader, which held nothing
     without a visible verb (`bash pub.sh`). Never raises: a line the reader or the walk
-    fails on is K8, whole.
+    fails on is K8, whole; one nested deeper than they recurse, or holding more extra
+    readings than the scan reads (shell_cmd.TooManyReadingsError), is also read flat
+    (flat_commands), so an outward command anywhere in it is still found.
     """
-    found = _lines(command, cwd, 0, tri=True)
-    if found is None:
-        return Reading([], [Unknown("K8", " ".join(command.split()))])
+    whole = Unknown("K8", " ".join(command.split()))
+    try:
+        found = _lines(command, cwd, 0, tri=True)
+    except RecursionError as e:
+        many = isinstance(e, shell_cmd.TooManyReadingsError)
+        flat = whole._replace(flat=shell_cmd.flat_texts(command), readings=many)
+        origin = FLAT_READINGS if many else FLAT_ORIGIN
+        return Reading(flat_commands(command, origin), [flat])
+    return Reading([], [whole]) if found is None else found
+
+
+# The origin a command read from a line too deep to read names (flat_commands).
+FLAT_ORIGIN = "read flat: the line is nested too deep to read"
+# The origin one read from a line holding too many readings names.
+FLAT_READINGS = "read flat: too many readings"
+
+
+def flat_commands(command: str, origin: str = FLAT_ORIGIN) -> list[shell_cmd.Cmd]:
+    """Return each command text_commands finds (_word_runs) in the line's flat words.
+
+    For a line nested deeper than the reader recurses (shell_cmd.flat_words). Each is
+    read loosely and names origin.
+    """
+    found = _word_runs(shell_cmd.flat_words(command), 0)
+    for c in found:
+        c.origin = origin
     return found
 
 
@@ -4986,6 +5157,14 @@ def text_commands(command: str) -> list[shell_cmd.Cmd]:
     except Exception:  # noqa: BLE001 — the blank-split words alone
         read = []
     words = [*read, *map(_text_word, command.split())]
+    return _word_runs(words, len(read)) + _body(words[len(read) :])
+
+
+def _word_runs(words: Sequence[shell_cmd.Word], read: int) -> list[shell_cmd.Cmd]:
+    """Return a loose command from each git, HOSTS, PUBLISHERS, ... word on.
+
+    read, how many of words the reader read: the rest are another copy of them.
+    """
     # a NAME=value word is read as its value (`X='gh pr close 5'`)
     names = [program_name(re.sub(r"^[A-Za-z_]\w*=", "", w.text)) for w in words]
     out: list[shell_cmd.Cmd] = []
@@ -4996,13 +5175,13 @@ def text_commands(command: str) -> list[shell_cmd.Cmd]:
             # which may be the command it runs (`uv run git $X`)
             # A run ends where the reader's words do: the blank-split copy after them
             # repeats the command, words before this one too
-            end = min(len(read) if i < len(read) else len(names), i + TEXT_WORDS + 1)
+            end = min(read if i < read else len(names), i + TEXT_WORDS + 1)
             ends = HOSTS if name in PUBLISHERS else ("git", *HOSTS)
             end = next((k for k in range(i + 1, end) if names[k] in ends), end)
             cmd = shell_cmd.Cmd([], [shell_cmd.literal(name), *words[i + 1 : end]])
             cmd.loose = True  # words in no known order: outward_kind reads them loosely
             out.append(cmd)
-    return out + _body(words[len(read) :])
+    return out
 
 
 def _shell_body(words: Sequence[shell_cmd.Word], i: int) -> int | None:

@@ -14,18 +14,42 @@
 The bash checks skip when bash is absent.
 """
 
+import ast
+import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import ClassVar
 
+import pytest
 from typing_extensions import override
 
 import shell_cmd
+from reading_rows import (
+    BASH_SETUP,
+    EVAL_ALIKE_KNOWN,
+    HELD_ROWS,
+    HEREDOC_DATA,
+    OVER_HOLD,
+    SCRIPTS,
+    fill,
+    many_readings,
+)
 
 BASH = shutil.which("bash") or ""
+# the shells a row is run under, by name: each its argv before the script; dash where
+# it is installed
+SHELLS: dict[str, tuple[str, ...]] = {
+    "bash": (BASH, "--noprofile", "--norc"),
+    "bash --posix": (BASH, "--noprofile", "--norc", "--posix"),
+    **({"dash": (dash,)} if (dash := shutil.which("dash")) else {}),
+}
 # a backslash: the `$'\u…'` cases are built with it, so no `\u` sits in a string literal
 BS = chr(92)
 # the shells fed a file on stdin, and the commands run through an alias, read by hand
@@ -362,10 +386,11 @@ class Unwrapping(unittest.TestCase):
         ]
         for text, want in rows:
             with self.subTest(text):
+                # the shell's own event; a trap's or callback's `source` is its own
                 found = [
                     c
                     for _, c in shell_cmd.events(text)
-                    if isinstance(c, shell_cmd.Opaque)
+                    if isinstance(c, shell_cmd.Opaque) and not c.sourced
                 ]
                 assert len(found) == 1
                 script = found[0].script
@@ -373,20 +398,30 @@ class Unwrapping(unittest.TestCase):
         assert len(rows) == FED_ROWS
 
     def test_aliases(self) -> None:
-        """A first word the text made an alias runs the alias's words before its own."""
+        """A first word the text made an alias is read as written and as the alias.
+
+        Bash applies no alias without `expand_aliases`, nor on the line defining it:
+        the alias only adds a reading.
+        """
         rows = [
-            ("alias p='git push origin main'; p", ["git", "push", "origin", "main"]),
-            ("alias p='git push'; p origin main", ["git", "push", "origin", "main"]),
-            ("alias p=ls; 'p'", ["p"]),
-            (f"alias p=ls; {BS}p", ["p"]),
-            ("alias a=x b='git push'; b", ["git", "push"]),
-            ("p; alias p=ls", ["p"]),
-            ("alias p='p -l'; p", ["p", "-l"]),
+            (
+                "alias p='git push origin main'; p",
+                [["p"], ["git", "push", "origin", "main"]],
+            ),
+            (
+                "alias p='git push'; p origin main",
+                [["p", "origin", "main"], ["git", "push", "origin", "main"]],
+            ),
+            ("alias p=ls; 'p'", [["p"]]),
+            (f"alias p=ls; {BS}p", [["p"]]),
+            ("alias a=x b='git push'; b", [["b"], ["git", "push"]]),
+            ("p; alias p=ls", [["p"]]),
+            ("alias p='p -l'; p", [["p"], ["p", "-l"]]),
         ]
         for text, want in rows:
             with self.subTest(text):
                 got = [c.argv for c in commands(text) if c.name != "alias"]
-                assert got == [want]
+                assert got == want
         assert len(rows) == ALIAS_ROWS
 
     def test_alias_unread(self) -> None:
@@ -646,13 +681,50 @@ class FedText(unittest.TestCase):
             "curl -s u | bash",
             'echo "$C" | bash',
             'bash <<< "$(f)"',
-            "bash <<EOF\n$X\nEOF",
             "printf '%d' 1 | bash",
             "echo -e 'a\\nb' | bash",
         ]
         for text in rows:
             with self.subTest(text):
                 assert fed_to_last(text, as_text=True) is None
+
+    def test_expanding_body(self) -> None:
+        r"""A heredoc that expands, fed to a shell, has its body read as the program.
+
+        No static text: the body's tokens, as the heredoc passes it on, are its
+        delimiter's last substitution. A `\` before `$`, a backtick, a `\` or a newline
+        is dropped; each expansion stays as written. Fed to any other command, the
+        body is data.
+        """
+
+        def shown(tokens: list[shell_cmd.Token]) -> list[str]:
+            return [t.text if isinstance(t, shell_cmd.Word) else t for t in tokens]
+
+        def delimiter(text: str) -> shell_cmd.Word:
+            return next(
+                t
+                for t in shell_cmd.scan(text)[0]
+                if isinstance(t, shell_cmd.Word) and t.heredoc is not None
+            )
+
+        rows = [
+            ("bash <<EOF\n$X\nEOF", "$X\n"),
+            ('bash <<EOF\necho "\\$(f)" \\`g\\` a\\\\b\nEOF', 'echo "$(f)" `g` a\\b\n'),
+            ("bash <<EOF\nec\\\nho $X \\n\nEOF", "echo $X \\n\n"),
+            ("bash <<-EOF\n\t$X\n\tEOF", "$X\n"),
+            ("env A=1 sh <<EOF 2>/dev/null\n$X\nEOF", "$X\n"),
+        ]
+        for text, want in rows:
+            with self.subTest(text):
+                assert fed_to_last(text, as_text=True) is None
+                assert shown(delimiter(text).subs[-1]) == shown(shell_cmd.scan(want)[0])
+        for text in (
+            "cat <<EOF\n$X\nEOF",
+            "bash <<'EOF'\n$X\nEOF",
+            "bash 3<<EOF\n$X\nEOF",
+        ):
+            with self.subTest(text):
+                assert delimiter(text).subs == []
 
     def test_files_unchanged(self) -> None:
         """A file fed on stdin is the same word with text as without it."""
@@ -766,6 +838,485 @@ class Redirects(unittest.TestCase):
         for text, want in REDIRECT_WIDE:
             got = [t.text for t, _ in shell_cmd.redirects(text, every_string=True)]
             assert got == want, f"{text!r}: {got}"
+
+
+# The modules a reader runs, whose functools caches each timed run empties.
+CACHED = (
+    "shell_cmd",
+    "push_guard",
+    "dsp_route.outward",
+    "dsp_route.commands",
+    "dsp_route.argflow",
+)
+# Each reader's best of 3 reads of the line on stdin, in a coverage-free interpreter, in
+# seconds of that process's CPU time, the garbage collector on: the reader's own cost,
+# not the load other work puts on the machine. argv = scripts dir, cwd.
+PROBE = f"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import push_guard
+from dsp_route import outward
+text = sys.stdin.read()
+readers = (outward.line_state, push_guard.walk)
+for name, reader in zip(("outward.line_state", "push_guard.walk"), readers):
+    best = float("inf")
+    for _ in range(3):
+        for module in {CACHED!r}:
+            for value in list(vars(sys.modules[module]).values()):
+                getattr(value, "cache_clear", lambda: None)()
+        start = time.process_time()
+        reader(text, sys.argv[2])
+        best = min(best, time.process_time() - start)
+    print(name, best)
+"""
+
+
+def clear_caches() -> None:
+    """Empty every functools cache of the modules a reader runs: reads start afresh.
+
+    A module not imported yet has no cache to empty.
+    """
+    for module in CACHED:
+        if module not in sys.modules:
+            continue
+        namespace: dict[str, object] = vars(sys.modules[module])
+        for value in list(namespace.values()):
+            clear: object = getattr(value, "cache_clear", None)
+            if callable(clear):
+                _ = clear()
+
+
+class Checks(unittest.TestCase):
+    """A test whose checks are named subTests."""
+
+    def ok(self, msg: str, cond: object, detail: object = "") -> None:
+        """One check of the test: a subTest named msg that holds cond."""
+        with self.subTest(msg):
+            if not cond:
+                self.fail(f"{msg}\n{detail}"[:4000])
+
+
+class ReadTime(Checks):
+    """Each reader reads a line in time linear in its substitutions.
+
+    A line of N substitutions, side by side or nested, is read in-process at 1,000 and
+    10,000; the second takes under RATIO times the first's CPU time: about 15 when
+    linear, 60 and more when quadratic. Without coverage's tracing, 10,000 read in
+    under 1.5 s of CPU time, times the load average per half of the cores when that is
+    above 1: the higher of the load before the probes and after the probe timed.
+    """
+
+    RATIO: ClassVar[int] = 30
+    SECONDS: ClassVar[float] = 1.5
+    SHAPES: ClassVar[dict[str, Callable[[int], str]]] = {
+        "echo": lambda n: "echo " + " ".join(["$(date)"] * n),
+        "param": lambda n: "echo " + " ".join(["${x:-$(date)}"] * n),
+        "backtick": lambda n: "echo " + " ".join(["`date`"] * n),
+        "body": lambda n: (
+            "cat <<EOF\n" + "".join("x `date`\n" for _ in range(n)) + "EOF"
+        ),
+        # past the readers' recursion: read flat
+        "deep": lambda n: "echo " + "$(" * n + "git push origin x" + ")" * n,
+    }
+
+    def bound(self, *loads: float) -> float:
+        """Return SECONDS scaled by the highest load sampled, past half of the cores."""
+        return self.SECONDS * max(1.0, max(loads) / ((os.cpu_count() or 2) / 2))
+
+    def test_substitutions_read_linearly(self) -> None:
+        """10,000 : 1,000 < RATIO, each shape and reader; < 1.5 s scaled at 10,000."""
+        import push_guard
+        from dsp_route import outward
+
+        cwd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cwd)
+        readers: dict[str, Callable[[str, str], object]] = {
+            "outward.line_state": outward.line_state,
+            "push_guard.walk": push_guard.walk,
+        }
+
+        def best(reader: Callable[[str, str], object], text: str) -> float:
+            """The fastest of 3 reads of text in CPU seconds, each from empty caches.
+
+            CPU time, not wall-clock: other work on the cores (an xdist worker beside
+            this one) stretches the wall-clock of one point and not the other.
+            """
+            times: list[float] = []
+            for _ in range(3):
+                clear_caches()
+                start = time.process_time()
+                _ = reader(text, cwd)
+                times.append(time.process_time() - start)
+            return min(times)
+
+        for shape, line in self.SHAPES.items():
+            for name, reader in readers.items():
+                t1, t10 = best(reader, line(1000)), best(reader, line(10000))
+                r = t10 / t1
+                msg = f"{name} {shape}: {t1:.3f} s / {t10:.3f} s = {r:.1f}"
+                msg += f" (< {self.RATIO})"
+                self.ok(msg, r < self.RATIO)
+        if int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")) > 1:
+            self.skipTest(
+                "the absolute bound runs serially only: xdist shares the cores"
+            )
+        if "CI" in os.environ:
+            self.skipTest("the absolute bound holds on the gate machine, not on CI's")
+        # CPU time swells when other work contends for the cores: the bound grows with
+        # the load past half of them, sampled before the probes and after each one, as
+        # it may rise during one
+        load = os.getloadavg()[0]
+        for shape, line in self.SHAPES.items():
+            got = probe(line(10000), cwd)
+            after = os.getloadavg()[0]
+            bound = self.bound(load, after)
+            print(f"absolute bound {bound:.2f} s CPU at load {load:.1f}, {after:.1f}")  # noqa: T201
+            self.ok(f"bound {bound:.2f} s > 0", bound > 0)
+            for name, s in got.items():
+                self.ok(
+                    f"{name} {shape} at 10,000: {s:.3f} s CPU (< {bound:.2f} s)",
+                    s < bound,
+                )
+            self.ok(f"{shape}: both readers timed", len(got) == len(readers))
+
+    def test_nesting_reads_linearly(self) -> None:
+        """A `${…}` nested 400 deep reads in under RATIO times the time of 40 deep.
+
+        Bare, double-quoted, and double-quoted with a `'` in each operand: the line
+        bash and `sh` read apart. Each depth is read in its own process: a read
+        exponential in the depth fails on the timeout instead of holding the suite.
+        """
+        cwd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cwd)
+        shapes: dict[str, Callable[[int], str]] = {
+            "bare": lambda d: "echo " + "${a:-\\}" * d + "x" + "}" * d,
+            "quoted": lambda d: 'echo "' + "${a:-\\}" * d + "x" + "}" * d + '"',
+            "quote in each": lambda d: 'echo "' + "${a:-'\\}" * d + "x" + "}" * d + '"',
+        }
+        for shape, line in shapes.items():
+            low, high = (probe(line(d), cwd) for d in (40, 400))
+            for name, t10 in high.items():
+                r = t10 / low[name]
+                msg = f"{name} {shape}: {low[name]:.4f} s / {t10:.4f} s = {r:.1f}"
+                self.ok(f"{msg} (< {self.RATIO})", r < self.RATIO)
+            self.ok(f"{shape}: both readers timed", len(high) == len(low) == 2)  # noqa: PLR2004 - two readers
+
+    def test_case_nesting_reads_in_bound(self) -> None:
+        """50 `$(case x in x) …` nested read in the load-scaled bound.
+
+        A body holding `case` is read twice; were each read anew at every level, the
+        time would double per level and the probe's timeout would fail the test.
+        """
+        cwd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cwd)
+        line = "echo " + "$(case x in x) " * 50 + "x" + ";; esac)" * 50
+        load = os.getloadavg()[0]
+        got = probe(line, cwd)
+        after = os.getloadavg()[0]
+        bound = self.bound(load, after)
+        print(f"bound {bound:.2f} s CPU at load {load:.1f}, {after:.1f}")  # noqa: T201
+        self.ok(f"bound {bound:.2f} s > 0", bound > 0)
+        for name, s in got.items():
+            self.ok(f"{name} 50 deep: {s:.3f} s CPU (< {bound:.2f} s)", s < bound)
+        self.ok("both readers timed", len(got) == 2)  # noqa: PLR2004 - two readers
+
+    def test_many_readings_read_in_bound(self) -> None:
+        """An aliased `$(T case x in x) …` 12, 20 and 40 deep reads in the bound.
+
+        Each level holds the next one in both its readings, so the readings double per
+        level: past the readings a line may hold, the readers read it flat instead.
+        """
+        cwd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cwd)
+        load = os.getloadavg()[0]
+        for levels in (12, 20, 40):
+            got = probe(many_readings(levels, "git push origin x"), cwd)
+            after = os.getloadavg()[0]
+            bound = self.bound(load, after)
+            print(f"bound {bound:.2f} s CPU at load {load:.1f}, {after:.1f}")  # noqa: T201
+            self.ok(f"bound {bound:.2f} s > 0", bound > 0)
+            for name, s in got.items():
+                msg = f"{name} {levels} deep: {s:.3f} s CPU (< {bound:.2f} s)"
+                self.ok(msg, s < bound)
+            self.ok(f"{levels}: both readers timed", len(got) == 2)  # noqa: PLR2004 - two readers
+
+    def test_split_heredoc_ends_spend_readings(self) -> None:
+        """Each heredoc bash and dash end apart reads the line on once more.
+
+        One extra reading each: past the readings a line may hold, scan() raises, and
+        the readers read the line flat.
+        """
+        line = "cat <<E1\nE\\\n1\n"
+        x = "git push origin x"
+        tokens, _ = shell_cmd.scan(line * shell_cmd.READINGS + x)
+        self.ok(f"{shell_cmd.READINGS} split ends read", tokens)
+        with pytest.raises(shell_cmd.TooManyReadingsError):
+            _ = shell_cmd.scan(line * (shell_cmd.READINGS + 1) + x)
+
+
+def probe(text: str, cwd: str) -> dict[str, float]:
+    """Each reader's best time on text, read by PROBE in a process without coverage.
+
+    A read that does not end in 60 s fails the calling test.
+    """
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("COVERAGE_", "COV_CORE_"))
+    }
+    scripts = str(Path(shell_cmd.__file__).parent)
+    try:
+        out = subprocess.run(
+            [sys.executable, "-I", "-c", PROBE, scripts, cwd],
+            input=text,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+            check=True,
+        ).stdout
+    except subprocess.TimeoutExpired:
+        msg = f"no read within 60 s: {text[:60]}…"
+        raise AssertionError(msg) from None
+    return {name: float(s) for name, s in (row.split() for row in out.splitlines())}
+
+
+# the command a row runs under bash: it leaves a file behind
+RAN = 'touch "$T/ran"'
+
+
+def bash_ran(text: str, rid: str = "", shell: tuple[str, ...] = SHELLS["bash"]) -> bool:
+    """Whether bash (or shell), running the row text (its setup first), ran its command.
+
+    The row's scripts sit beside it, filled and executable; PATH is the system's only,
+    HOME the row's directory, and stdin two lines.
+    """
+    with tempfile.TemporaryDirectory(prefix="row-") as tmp:
+        d = Path(tmp)
+        for name, script in SCRIPTS.items():
+            _ = (d / name).write_text(fill(script, RAN))
+            (d / name).chmod(0o755)
+        _ = (d / "row.sh").write_text(BASH_SETUP.get(rid, "") + fill(text, RAN) + "\n")
+        _ = subprocess.run(
+            [*shell, "row.sh"],
+            cwd=d,
+            env={"PATH": "/usr/bin:/bin", "T": tmp, "HOME": tmp},
+            input="a\nb\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return (d / "ran").exists()
+
+
+class ShapesUnderBash(Checks):
+    """AC-P15-2-8: each row is a real shape: a shell runs a held row's command only."""
+
+    def test_shapes_are_real(self) -> None:
+        """Held rows run their command under some shell of SHELLS; over-holds never."""
+        version = (
+            subprocess.run(
+                [BASH, "--version"], capture_output=True, text=True, check=False
+            ).stdout
+            if BASH
+            else ""
+        )
+        m = re.search(r"version (\d+)", version)
+        self.ok("bash 5 or later", m and int(m[1]) >= 5, version[:200])  # noqa: PLR2004 - bash 5
+        if not m:
+            return
+        tables = {
+            "held": (HELD_ROWS, True),
+            "known eval": (EVAL_ALIKE_KNOWN, True),
+            "over-hold": (OVER_HOLD, False),
+            "data": (HEREDOC_DATA, False),
+        }
+        counts: list[str] = []
+        for kind, (rows, runs) in tables.items():
+            for text, rid in rows:
+                ran = any(bash_ran(text, rid, shell) for shell in SHELLS.values())
+                self.ok(f"{kind} {rid}: a shell runs it: {runs}", ran == runs)
+            counts.append(f"{len(rows)} {kind}")
+            self.ok(f"{kind} rows: {len(rows)}", rows)
+        self.ok("rows run under the shells: " + ", ".join(counts), counts)
+
+    def test_every_shell_read(self) -> None:
+        """What bash, `bash --posix` or dash runs of a double-quoted `${…}` is read.
+
+        Inside one, bash reads a `'` as a quote, `sh` and `bash --posix` as text.
+        """
+        rows = {
+            "p1": f'echo "${{x:-\'}}"; {RAN}; echo "\'}}"',
+            "q5": f"echo \"${{x:-'}}' $({RAN}) '}}'}}\"",
+            "q1": f"echo ${{x:-'}}' $({RAN}) '}}'}}",
+        }
+        runs = 0
+        for rid, text in rows.items():
+            got = [c.argv[0] for c in commands(text)]
+            for name, shell in SHELLS.items():
+                if bash_ran(text, rid, shell):
+                    runs += 1
+                    self.ok(f"{rid} under {name}: read", "touch" in got, got)
+        self.ok(f"{len(SHELLS)} shells, {runs} runs", runs >= len(rows))
+
+    def test_early_end_still_read(self) -> None:
+        """Where bash ends a `${…}` at an earlier `}`, the command after it is read.
+
+        A bare `{` nests nothing; a `'` in an unquoted operand quotes a `$(`.
+        """
+        rows = (
+            f"echo ${{y:-{{}}; {RAN}; echo }}",
+            f"echo ${{x:-'$(' }}; {RAN}; echo ')'}}",
+        )
+        for text in rows:
+            got = [c.argv[0] for c in commands(text)]
+            self.ok(f"{text}: its command read", "touch" in got, got)
+            self.ok(f"{text}: bash runs it", bash_ran(text))
+        self.ok(f"{len(rows)} rows", rows)
+
+
+# Each `.subs` use under scripts/: (file, function, context) -> (count, verdict), the
+# verdict saying whether the use reads more now that `${…}` operands carry
+# substitutions.
+VERDICTS: dict[tuple[str, str, str], tuple[int, str]] = {
+    ("dsp_route/commands.py", "_lone", "Load"): (1, "unchanged"),
+    ("dsp_route/outward.py", "_split", "Load"): (1, "reads more"),
+    ("push_guard.py", "_quiet", "Load"): (1, "reads more"),
+    ("push_guard.py", "collect", "Load"): (1, "reads more"),
+    ("shell_cmd.py", "__init__", "Store"): (1, "unchanged"),
+    ("shell_cmd.py", "_brace", "Load"): (1, "reads more"),
+    ("shell_cmd.py", "_closed_body", "Store"): (1, "reads more"),
+    ("shell_cmd.py", "_brace", "Store"): (1, "reads more"),
+    ("shell_cmd.py", "_operand_quote", "Store"): (1, "reads more"),
+    ("shell_cmd.py", "_dollar", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "_rebase", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "_expanding_subs", "Load"): (2, "reads more"),
+    ("shell_cmd.py", "_fed_text", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "heredoc_bodies", "Store"): (3, "reads more"),
+    ("shell_cmd.py", "heredoc_bodies", "Load"): (3, "reads more"),
+    ("shell_cmd.py", "stream", "Store"): (1, "reads more"),
+    ("shell_cmd.py", "stream", "Load"): (1, "reads more"),
+    ("shell_cmd.py", "_requote", "Store"): (1, "reads more"),
+    ("shell_cmd.py", "_requote", "Load"): (1, "reads more"),
+    ("shell_cmd.py", "_joined", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "_joined", "Store"): (1, "unchanged"),
+    ("shell_cmd.py", "_parse", "Load"): (1, "reads more"),
+    ("shell_cmd.py", "_printed", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "_split_assign", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "_split_assign", "Store"): (1, "unchanged"),
+    ("shell_cmd.py", "_tail", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "_tail", "Store"): (1, "unchanged"),
+    ("shell_cmd.py", "collect", "Load"): (4, "reads more"),
+    ("shell_cmd.py", "lone_fed", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "nested", "Load"): (1, "unchanged"),
+    ("shell_cmd.py", "nested", "Store"): (1, "unchanged"),
+    ("shell_cmd.py", "scan", "Load"): (1, "reads more"),
+    ("shell_cmd.py", "_second_evaluation", "Load"): (2, "reads more"),
+    ("shell_cmd.py", "apply", "Store"): (1, "reads more"),
+    ("shell_cmd.py", "_defs", "Load"): (1, "reads more"),
+    ("dsp_route/argflow.py", "word", "Load"): (1, "reads more"),
+}
+
+
+class SubsAudit(Checks):
+    """AC-P15-2-9: every use of a word's substitutions has a verdict."""
+
+    def test_subs_uses(self) -> None:
+        """Each `.subs` node under scripts/, by file, function and context, is known."""
+        scripts = Path(shell_cmd.__file__).parent
+        files = sorted(scripts.rglob("*.py"))
+        self.ok(f"{len(files)} files read", files)
+        found: dict[tuple[str, str, str], int] = {}
+
+        def visit(node: ast.AST, path: str, fn: str) -> None:
+            """Count node's `.subs` attributes, each under its innermost function."""
+            for child in ast.iter_child_nodes(node):
+                inner = (
+                    child.name
+                    if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef)
+                    else fn
+                )
+                if isinstance(child, ast.Attribute) and child.attr == "subs":
+                    key = (path, fn, type(child.ctx).__name__)
+                    found[key] = found.get(key, 0) + 1
+                visit(child, path, inner)
+
+        for f in files:
+            rel = f.relative_to(scripts).as_posix()
+            visit(ast.parse(f.read_text(encoding="utf-8")), rel, "")
+        total = sum(found.values())
+        self.ok(f"{total} `.subs` nodes", total)
+        for key, count in found.items():
+            want = VERDICTS.get(key)
+            self.ok(f"{key}: {count} with a verdict", want and want[0] == count, want)
+        gone = VERDICTS.keys() - found.keys()
+        self.ok("every verdict's use still found", not gone, gone)
+
+
+SCRIPT_DEFS = "#!/bin/bash\n# a comment line\nf() {\n  a\n}\nf x\n"
+# The function-header regexes the readers have: `alias`/`function` redefinitions in
+# shell_cmd, and commands' redefinition and bound-name checks
+HEADER_REGEXES = 3
+# text -> (name, body, start, top) of each definition, in the text's order
+FUNCTION_DEFS: dict[str, list[tuple[str, str, int, bool]]] = {
+    "f() { a; }": [("f", "{ a; }", 0, True)],
+    "function f { a; }": [("f", "{ a; }", 9, True)],
+    "function f() { a; }": [("f", "{ a; }", 9, True)],
+    "f ( ) { a; }": [("f", "{ a; }", 0, True)],
+    "f() { g() { b; }; g; }": [
+        ("f", "{ g() { b; }; g; }", 0, True),
+        ("g", "{ b; }", 6, False),
+    ],
+    SCRIPT_DEFS: [("f", "{\n  a\n}", SCRIPT_DEFS.index("f()"), True)],
+    "f() { echo }; }": [("f", "{ echo }; }", 0, True)],
+    "f() { echo '}'; }; g() { :; }": [
+        ("f", "{ echo '}'; }", 0, True),
+        ("g", "{ :; }", 19, True),
+    ],
+    "f() { case x in }) :;; esac; b; }": [
+        ("f", "{ case x in }) :;; esac; b; }", 0, True)
+    ],
+    "f() { [[ x && } ]]; b; }": [("f", "{ [[ x && } ]]; b; }", 0, True)],
+    "f() { ( } ); b; }": [("f", "() { ( } ); b; }", 0, True)],
+    "f() { :; } >o; g": [("f", "() { :; } >o; g", 0, True)],
+    "x && f() { a; }": [("f", "{ a; }", 5, False)],
+    "f() { a; } & g": [("f", "{ a; }", 0, False)],
+    "f() { a; } | g": [("f", "{ a; }", 0, False)],
+    "if x; then f() { a; }; fi": [("f", "{ a; }", 11, False)],
+    "echo $(f() { a; })": [("f", "{ a; }", 7, False)],
+    "echo 'f() { x; }'": [],
+    "echo f": [],
+}
+
+
+class FunctionDefs(Checks):
+    """AC-P15-2-22: the functions a text defines, read from its tokens."""
+
+    def test_function_defs(self) -> None:
+        """Name, body, start and top of each definition, nested and quoted ones too."""
+        for text, want in FUNCTION_DEFS.items():
+            got = [tuple(d) for d in shell_cmd.function_defs(text)]
+            self.ok(repr(text), got == want, got)
+        sub = shell_cmd.function_defs('f() ( "$@" ); f x')
+        self.ok("a subshell body", len(sub) == 1 and '"$@"' in sub[0].body, sub)
+        self.ok("its name and top", [(d.name, d.top) for d in sub] == [("f", True)])
+
+    def test_header_regex_count(self) -> None:
+        """No function-header regex beyond the three the readers have."""
+        scripts = Path(shell_cmd.__file__).parent
+        files = sorted(scripts.rglob("*.py"))
+        found = [
+            f"{f.name}:{node.lineno}"
+            for f in files
+            for node in ast.walk(ast.parse(f.read_text(encoding="utf-8")))
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and r"\(\s*\)" in node.value
+        ]
+        print(f"{len(files)} files scanned, {len(found)} header regexes", found)  # noqa: T201
+        self.ok("files scanned", files)
+        self.ok("at most three header regexes", len(found) <= HEADER_REGEXES, found)
 
 
 if __name__ == "__main__":
