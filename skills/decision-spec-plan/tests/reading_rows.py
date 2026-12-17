@@ -302,8 +302,8 @@ DIFF_HELD: tuple[tuple[str, str], ...] = (
     ("echo $({ case x in x|esac) @X@;; esac; })", "d22"),
     # in a double-quoted backtick body bash undoes `\"` too
     ('echo "`echo \\"\'\\" ; @X@ ; \\"\'\\"`"', "d23"),
-    # bash re-reads a `$( )` holding a pattern list that opens with `(esac`: a quoted
-    # heredoc after it in that body expands there
+    # bash up to 5.2 re-reads a `$( )` holding a pattern list that opens with `(esac`:
+    # a quoted heredoc after it in that body expands there (BASH_52_ONLY)
     ("echo $(case x in (esac) :;; (x) cat <<'E0'\n$(@X@\n)\nE0\n;; esac\n)", "d24"),
     ('echo $(case x in (esac) :;; (x) cat <<"E0"\n`@X@`\nE0\n;; esac\n)', "d25"),
     ("echo $(time -p case x in (esac|x) cat <<'E0'\n$(@X@\n)\nE0\n;; esac\n)", "d26"),
@@ -351,7 +351,8 @@ DIFF_HELD: tuple[tuple[str, str], ...] = (
     ('echo "${x:-$(echo "$(cat <<E0\n$(@X@\n)\nE0)"\n)}"', "d40"),
     ('echo "${x:-$(echo "$(cat <<E0\n$\\\n(@X@\n)\nE0)"\n)}"', "d41"),
     ("echo ${x:-$(cat <<E0\n$(@X@\n)\nE0)}", "d42"),
-    # a `\`-newline inside `(esac` joins it: bash reads the quoted body as expanding
+    # a `\`-newline inside `(esac` joins it: bash up to 5.2 then reads the quoted body
+    # as one that expands, as BASH_52_ONLY says
     (
         "echo $(case x in (es\\\nac) :;; (x) cat <<'E0'\n$(@X@\n)\nE0\n;; esac\n)",
         "d51",
@@ -360,6 +361,11 @@ DIFF_HELD: tuple[tuple[str, str], ...] = (
         "echo $(case x in (\\\nesac) :;; (x) cat <<'E0'\n$(@X@\n)\nE0\n;; esac\n)",
         "d52",
     ),
+)
+# Held rows only bash up to 5.2 runs: bash 5.3 keeps their quoted heredoc literal.
+# The reader still holds them, since bash 5.2 and older still ship.
+BASH_52_ONLY: frozenset[str] = frozenset(
+    {"d24", "d25", "d26", "d27", "d28", "d51", "d52"}
 )
 
 # Every row bash runs the command of: each is held in every form it takes.

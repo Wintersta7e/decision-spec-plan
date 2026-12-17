@@ -32,6 +32,7 @@ from typing_extensions import override
 
 import shell_cmd
 from reading_rows import (
+    BASH_52_ONLY,
     BASH_SETUP,
     EVAL_ALIKE_KNOWN,
     HELD_ROWS,
@@ -1122,10 +1123,11 @@ class ShapesUnderBash(Checks):
             if BASH
             else ""
         )
-        m = re.search(r"version (\d+)", version)
+        m = re.search(r"version (\d+)\.(\d+)", version)
         self.ok("bash 5 or later", m and int(m[1]) >= 5, version[:200])  # noqa: PLR2004 - bash 5
         if not m:
             return
+        bash_52 = (int(m[1]), int(m[2])) < (5, 3)
         tables = {
             "held": (HELD_ROWS, True),
             "known eval": (EVAL_ALIKE_KNOWN, True),
@@ -1136,6 +1138,10 @@ class ShapesUnderBash(Checks):
         for kind, (rows, runs) in tables.items():
             for text, rid in rows:
                 ran = any(bash_ran(text, rid, shell) for shell in SHELLS.values())
+                if kind == "held" and rid in BASH_52_ONLY:
+                    rule = f"runs on bash < 5.3 only, bash {m[1]}.{m[2]}"
+                    self.ok(f"{kind} {rid}: {rule}: {bash_52}", ran == bash_52)
+                    continue
                 self.ok(f"{kind} {rid}: a shell runs it: {runs}", ran == runs)
             counts.append(f"{len(rows)} {kind}")
             self.ok(f"{kind} rows: {len(rows)}", rows)
