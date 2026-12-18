@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.10.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.9.1...v1.10.0) (2026-12-18)
+
+
+### Features
+
+* **project-upkeep:** give the skill rules it cannot talk its way past ([d8769ca](https://github.com/Wintersta7e/decision-spec-plan/commit/d8769ca4918f66ecb55d13e582e3bd8cd0e42424))
+* **project-upkeep:** ship a second plugin, no gate discount ([decb997](https://github.com/Wintersta7e/decision-spec-plan/commit/decb997e1b52fd7b68e99a41d6537282a435dae5))
+* **shell-cmd,outward,grants,hook:** stop cashing a yes as a blank check ([325b3c6](https://github.com/Wintersta7e/decision-spec-plan/commit/325b3c633e6298ad552efc26d47b16ec00c6783a))
+* **upkeep-check:** catch the CLAUDE.md line that outlived its file ([771c431](https://github.com/Wintersta7e/decision-spec-plan/commit/771c4318fc52be42e9a280b151f34391461ad239))
+* **upkeep-evidence:** notice the ritual you retype every session ([9a255b1](https://github.com/Wintersta7e/decision-spec-plan/commit/9a255b18bd3b0efb461c8ad249f35b327fea97cb))
+
 ## [1.9.1](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.9.0...v1.9.1) (2026-12-11)
 
 

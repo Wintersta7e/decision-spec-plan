@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "project-upkeep",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "description": "Keeps a project's CLAUDE.md, AGENTS.md and project skills current with its repository: checks them, applies only edits that lose nothing, proposes skills from repeated work, and never commits.",
   "author": {
     "name": "Wintersta7e",
