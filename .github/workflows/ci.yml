@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +51,8 @@ jobs:
         run: pip install -r requirements-dev.txt
       - name: Hook and checker suite, random order, branch coverage gate
         run: make cov
+        env:
+          PYTEST_ADDOPTS: -n auto
 
   installed:
     name: installed-copy suite
