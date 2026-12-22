@@ -1811,11 +1811,27 @@ class PushWordFlow(support.Route):
             'read D < f; git -C "$D" $S',
             'read D < f; cd "$D" && git pu',
             'read D < f; cd "$D" && bash ship.sh',
+            'read D < f; cd "$D" && ./ship.sh',
+            'read D < f; cd "$D" && bin/ship',
+            'read D < f; cd "$D" && . ./env.sh',
+            'read D < f; cd "$D" && xargs ./ship.sh < f',
+            'read D < f; cd "$D" && find . -exec ./ship.sh {} +',
+            'read D < f; cd "$D" && env ./ship.sh',
+            'read D < f; cd "$D" && docker run i ./ship.sh',
+            'read D < f; cd "$D" && $X',
+            'read D < f; cd "$D" && make; git push',
+            'read D < f; cd "$D" && python3 -c \'import os; os.system("git push")\'',
         ):
             _ = self.guard(HELD, self.R, cmd)
         for cmd in (
             'read D < f; git -C "$D" status',
             'read D < f; cd "$D" && git status',
+            # a program on PATH is read in no directory: this one adds no doubt
+            'read D < f; cd "$D" && make -j2 test',
+            'read D < f; cd "$D"; ls; python3 -m pytest -q | tail -3',
+            'read D < f; cd "$D" && /usr/bin/env',
+            'read D < f; cd "$D"; [ -f x ] && :',
+            'W=/x; cd "$W" || exit 9; ulimit -v 9; for v in a b; do echo $v; done',
         ):
             _ = self.guard(0, self.R, cmd)
 
