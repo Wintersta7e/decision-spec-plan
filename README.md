@@ -349,14 +349,17 @@ Start a new session afterwards: hooks load at session start. Then add this to
 ```json
 {
   "env": { "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1" },
-  "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 300000 } }
+  "modelSettings": {
+    "claude-opus-5-6": { "autoCompactWindow": 300000 },
+    "claude-opus-5-5": { "autoCompactWindow": 300000 }
+  }
 }
 ```
 
 | Setting | Why |
 |---|---|
 | `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` | Required: the route dispatches agent teams |
-| `autoCompactWindow: 300000` for the lead's model | Without it, leads grew to about 965k context, where each turn costs about 0.1M |
+| `autoCompactWindow: 300000` for the lead's model | Without it, leads grew to about 965k context, where each turn costs about 0.1M. The key is the exact model ID and a new model does not inherit it: add an entry for each model you lead with |
 | `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` | Headless runs (`claude -p`) only: keeps background agents alive while the lead waits |
 | `DSP_UPKEEP=0` | Optional: turns off the one line a route end prints naming the project-upkeep skill |
 

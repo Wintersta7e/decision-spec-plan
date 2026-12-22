@@ -73,6 +73,9 @@ agents and 17 leads (2026-10-17): task group 0.59, integrator 0.60, harvester 0.
 0.64, decision agent 0.65, plan author 0.66, spec author and register folder 0.68, lead 0.69,
 reconciler 0.72, framing or seam review 0.74, markers 0.93; a mechanical (Sonnet) role ×0.83 more. The `failure-modes` evidence stays in the older units.
 Run sets H, G and the r5 clean room were measured in today's units.
+Opus 5.6 and Sonnet 5.6 cost the same per token as 5.5, so the units stand (read 2026-12-22). Every
+measurement here predates them, and an effort level does not buy the same amount of thinking on both:
+treat the medians as unmeasured on 5.6 until a route on it replaces them.
 
 **Run sets, per role** (converted):
 
