@@ -2055,6 +2055,81 @@ class PushWordFlow(support.Route):
         )
 
 
+class ComputedParts(support.Route):
+    """A computed path to a named program, or a computed `-C`, that can be no push."""
+
+    # the first four: live holds of 2026-12-22, none of which pushes
+    RUNS: ClassVar[tuple[str, ...]] = (
+        "$HOME/g/bin/python3 -V",
+        "for v in a b; do B=$HOME/g/$v/bin; $B/python3 --version; done",
+        "git -C $W status",
+        "for d in a b; do git -C /x/$d log -1; done",
+        "$V/bin/ruff check .",
+        '"$V/bin/pytest" -q',
+        "$V/bin/python3.12 -c 'print(1)'",
+        "$V/bin/python3 - <<'EOF'\nprint(1)\nEOF",
+        'git -C "$W" -C $X --no-pager diff',
+        "git -C $W status; echo push",
+    )
+    # still unread, or a push, a runner or a config that could make one
+    HOLDS: ClassVar[tuple[str, ...]] = (
+        "$PY -m pytest",
+        "$V/bin/$P x",
+        "$V/bin/run.sh",
+        "$V/tool x",
+        "$V/bin/deploy",
+        "$HOME/bin/deploy --now",
+        "$V/bin/python3x",
+        "$B/python3 -c \"import os; os.system('git push')\"",
+        "$S/ship.sh",
+        "$V/bin/git $C",
+        "$V/bin/git push origin main",
+        "$V/bin/git -c alias.x=$A x",
+        "$V/bin/python3 -c \"import os; os.system('git push')\"",
+        "$V/bin/bash -c 'git push'",
+        "$V/bin/bash $F",
+        "ls | $V/bin/xargs git",
+        "A=/x/bin/y$V git $C",
+        "git -C $W $C",
+        "git -C $W push",
+        "git -C $W send-pack x main",
+        "git -C $W pu",
+        "git -C $W -c $X status",
+        "git -C $W --git-dir=$G status",
+        "git -c alias.st=$A -C $W st",
+        "git -C $W submodule foreach 'git push'",
+        "git -C $W submodule foreach ./x",
+        "git -C $W rebase -x ./x main",
+        "git -C $W commit -m x",
+    )
+
+    def test_runs(self) -> None:
+        """Neither value can make the part a push: it runs."""
+        for cmd in self.RUNS:
+            for cwd in (self.R, OUTSIDE):
+                _ = self.guard(0, cwd, cmd)
+
+    def test_holds(self) -> None:
+        """A part that may push for what the walk cannot read stays held."""
+        for cmd in self.HOLDS:
+            _ = self.guard(HELD, self.R, cmd)
+
+    def test_one_line_per_reason(self) -> None:
+        """A hold met many times is named once, with how often; a route counts once."""
+        for sid in ("s8", "s9"):  # two more sessions of the same route
+            entry = self.HOME / ".claude/dsp-routes" / f"{sid}.json"
+            path = json.dumps({"marker": str(self.MK(self.R))})
+            self.addCleanup(self.rm, self.write(entry, path))
+        r = self.guard(HELD, OUTSIDE, "$A x; $B x; $C x; git -c a.b=c push origin main")
+        self.ok(
+            "one line for the three computed names",
+            r.out.count("a command name the command computes") == 1
+            and "a command name the command computes (3 times)" in r.out,
+            r.out,
+        )
+        self.ok("one live route", "(1 live)" in r.out, r.out)
+
+
 class AddedReadings(support.Route):
     """AC-P15-2-2, -2-7: a push bash runs inside a `${…}` operand is held."""
 
