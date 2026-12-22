@@ -6,8 +6,6 @@ of its own.
 """
 
 import json
-import multiprocessing
-import multiprocessing.synchronize
 import shutil
 import time
 import unittest
@@ -233,7 +231,8 @@ class Budget(support.Route):
             r = self.py(RS, "--budget", "x", "--help", merge=True)
             self.ok(
                 "--budget --help names --agents and its alias --groups",
-                support.grep(r.out, "--agents AGENTS, --groups AGENTS", F=True),
+                # Python 3.13 prints the value once: `--agents, --groups AGENTS`
+                support.grep(r.out, "--agents( AGENTS)?, --groups AGENTS", E=True),
                 r.out,
             )
             r = self.budget("a3", "--estimate", "10", "--agents", "1", "--tasks", "9")
@@ -1231,18 +1230,13 @@ class BaseMoved(support.Sandbox):
         _ = self.hook("silent", dispatch())
 
 
-def _save_many(planning: Path, go: "multiprocessing.synchronize.Event", n: int) -> None:
-    """Save SAVES records of writer n once go is set, each with its own `at`."""
-    _ = go.wait()
-    for i in range(SAVES):
-        at = f"2026-11-{1 + n:02d}T00:00:{i:02d}Z"
-        common.save_budget(
-            planning,
-            {},
-            common.Budget(label="r", estimate=1.0, phase="1", at=at, session="s"),
-        )
-
-
+# argv: planning dir, writer n, count: saves count records, each with its own `at`
+SAVE_MANY = """import pathlib
+from dsp_route import common
+for i in range(int(sys.argv[3])):
+    at = f"2026-11-{1 + int(sys.argv[2]):02d}T00:00:{i:02d}Z"
+    b = common.Budget(label="r", estimate=1.0, phase="1", at=at, session="s")
+    common.save_budget(pathlib.Path(sys.argv[1]), {}, b)"""
 WRITERS, SAVES = 6, 15
 
 
@@ -1253,22 +1247,14 @@ class BudgetSaves(support.Sandbox):
         """Six processes saving at once lose no record, and leave no temp file."""
         planning = self.T / "parallel"
         planning.mkdir()
-        fork = multiprocessing.get_context("fork")
-        go = fork.Event()
-        writers = [
-            fork.Process(target=_save_many, args=(planning, go, n))
-            for n in range(WRITERS)
-        ]
-        for w in writers:
-            w.start()
-        go.set()
-        for w in writers:
-            w.join()
+        codes = support.at_once(
+            SAVE_MANY, [(planning, n, SAVES) for n in range(WRITERS)]
+        )
         kept = common.budgets(planning, {}, "1")
         self.ok(
             f"{len(kept)} of {WRITERS * SAVES} records kept",
-            len(kept) == WRITERS * SAVES and all(w.exitcode == 0 for w in writers),
-            [w.exitcode for w in writers],
+            len(kept) == WRITERS * SAVES and not any(codes),
+            codes,
         )
         left = sorted(f.name for f in planning.iterdir())
         self.ok(

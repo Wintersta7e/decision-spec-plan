@@ -685,6 +685,38 @@ class Sandbox(unittest.TestCase):
         )
 
 
+def at_once(code: str, argvs: Iterable[tuple[object, ...]]) -> list[int]:
+    """Run code in one process per argv, all let go at one moment: their exit codes.
+
+    Processes of their own with the scripts on sys.path, not forks: a test worker has
+    threads, and a fork of it may deadlock (Python 3.15 warns so).
+    """
+    start = (
+        f"import sys; sys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "print('ready', flush=True); sys.stdin.readline()\n"
+    )
+    procs = [
+        subprocess.Popen(
+            [PY, "-c", start + code, *map(str, argv)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for argv in argvs
+    ]
+    for p in procs:
+        assert p.stdout is not None
+        assert cast("str", p.stdout.readline()) == "ready\n"
+    for p in procs:
+        assert p.stdin is not None
+        p.stdin.close()  # ends the readline: go
+    codes = [p.wait(timeout=60) for p in procs]
+    for p in procs:
+        assert p.stdout is not None
+        p.stdout.close()
+    return codes
+
+
 class Route(Sandbox):
     """The suite's main fixture: repository R, its planning dir P, and a route on it.
 
