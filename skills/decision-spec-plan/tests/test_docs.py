@@ -22,9 +22,8 @@ in_checkout = unittest.skipUnless(
     (REPO / ".git").exists() and (REPO / "skills" / PLUGIN.name).resolve() == PLUGIN,
     "not in a repo checkout",
 )
-# characters of SKILL.md. A compaction re-attaches a skill body "capped at 5,000 tokens
-# per skill", and the file is above that (about 2.7 characters a token): "truncation
-# keeps the start of the file", and the SessionStart hook's re-read restores the rest
+# characters of SKILL.md: every turn re-sends it. A compaction re-attached it whole in
+# all 78 cases measured on 2.1.337-2.1.356; an earlier Claude Code kept only its start
 SKILL_LIMIT = 19300
 # the guarded events hooks.json runs in the background: none can block the session
 ASYNC = [
@@ -842,8 +841,7 @@ class PluginFiles(support.Sandbox):
             )
 
     def test_skill_fits_a_compaction(self) -> None:
-        """SKILL.md stays under its limit (SKILL_LIMIT says what a compaction keeps)."""
-        # failure-modes F61: the limit keeps the file near the 5,000-token re-attach cap
+        """SKILL.md stays under its limit (SKILL_LIMIT, failure-modes F61)."""
         n = len((PLUGIN / "SKILL.md").read_text(encoding="utf-8"))
         self.ok(f"SKILL.md is {n} characters (limit {SKILL_LIMIT})", n <= SKILL_LIMIT)
 
@@ -868,8 +866,8 @@ class PluginFiles(support.Sandbox):
     def test_skill_limit_stated_once(self) -> None:
         """README, INSTALL and F61 state SKILL.md's limit as the test's constant.
 
-        INSTALL and F61 also state the real cap: a compaction re-attaches a skill body
-        capped at 5,000 tokens, never a cut at 20,000 characters.
+        INSTALL and F61 also say a compaction re-attached it whole, and name neither cap
+        an earlier Claude Code cut it at (20,000 characters, 5,000 tokens).
         """
         stated = f"{SKILL_LIMIT:,} characters"
         fm = PLUGIN / "references/failure-modes.md"
@@ -891,9 +889,9 @@ class PluginFiles(support.Sandbox):
             self.ok(f"{name} states {stated!r}", stated in text)
             self.ok(f"{name}: no '19,000 characters'", "19,000 characters" not in text)
             if name != "README.md":
-                cap = "5,000 tokens"
-                self.ok(f"{name} states {cap!r}", cap in text)
-                self.ok(f"{name}: no 'at 20,000'", "at 20,000" not in text)
+                self.ok(f"{name}: attached whole", "whole in all 78" in text)
+                for cap in ("5,000 tokens", "at 20,000"):
+                    self.ok(f"{name}: no {cap!r}", cap not in text)
         self.ok(f"limit mirrors checked in {len(texts)} texts", texts)
 
     def test_a_failing_hook_lets_the_call_through(self) -> None:
