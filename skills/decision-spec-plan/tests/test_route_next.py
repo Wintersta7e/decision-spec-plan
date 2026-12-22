@@ -95,6 +95,37 @@ class Next(_Next):
             jline({"type": "assistant", "message": {"stop_reason": stop}}) + "\n",
         )
 
+    def test_known_red(self) -> None:
+        """A red gate the lead ruled known in the lane's rulings file takes a group."""
+        brief = self.write(self.P / "GROUP-BRIEF-p1.md", "# brief\n")
+        self.addCleanup(self.rm, brief)
+        sha = self.rev(self.LANE)
+        log = self.write(
+            self.P / "lanes/p1-01-gate.log", f"sha={sha} dirty=0\nexit=1\n"
+        )
+        self.addCleanup(self.rm, log)
+        rulings = self.P / "lanes/p1-01-rulings.md"
+        self.addCleanup(self.rm, rulings)
+        for text in ("", "R1: the Known red: line is not used here\n", "Known red:\n"):
+            _ = self.write(rulings, text)
+            out = self.next_().out
+            self.ok(
+                f"red, rulings {text!r}: no call, and how to rule it known",
+                "p1-01: red gate at its SHA" in out
+                and f"`Known red: <the failing tests>` in {rulings}" in out
+                and "exec-p1-01-g1" not in out,
+                out,
+            )
+        _ = self.write(rulings, "R1: red on main too.\nKnown red: test_a, test_b\n")
+        r = self.next_()
+        self.ok(
+            "ruled known: the lane's call, at its next task",
+            "exec-p1-01-g1" in self.calls(r.out)
+            and "p1-01: red gate" not in r.out
+            and str(rulings) in str(self.calls(r.out)["exec-p1-01-g1"]["prompt"]),
+            r.out,
+        )
+
     def test_next(self) -> None:
         """Each lane gets its call or the reason it takes none."""
         brief = self.P / "GROUP-BRIEF-p1.md"

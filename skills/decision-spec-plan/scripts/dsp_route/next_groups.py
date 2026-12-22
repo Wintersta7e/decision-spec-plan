@@ -2,7 +2,8 @@
 """--next: the Agent call of each lane that can take a task group now (execution.md).
 
 A lane takes one when every plan it waits for is merged (an earlier wave's too), no
-`exec-<plan-id>-` agent of it is out, its gate is not red or running, and its plan has
+`exec-<plan-id>-` agent of it is out, its gate is not running or red (a red one the
+lead ruled known, KNOWN_RED in the lane's rulings file, counts as run), and its plan has
 a task left: from the checkpoint's `Next task:` line, or the plan's first task before
 any checkpoint. A green lane is ready for its integrator only at `Next task: none`. At
 rung S with no plan index, the one plan file is the index. Each
@@ -32,6 +33,9 @@ ADAPT = "\u2039ADAPT"  # the brief templates' slot, `<ADAPT` in angle quotes
 TASK = re.compile(r"^#{2,3} Task (\d+)\b", re.MULTILINE)
 DOC = re.compile(r"^#{2,3} Task (\d+)\b.*\[doc\]\s*$", re.MULTILINE)
 HEADING = re.compile(r"^(#{1,6})\s")
+# the lead's ruling, in the lane's rulings file, that the gate's failures are not the
+# lane's: red before it, or red elsewhere
+KNOWN_RED = re.compile(r"^Known red: *\S", re.MULTILINE)
 
 
 def _leads(session: str) -> tuple[list[pathlib.Path], pathlib.Path | None]:
@@ -148,29 +152,34 @@ def _done(checkpoint: pathlib.Path) -> bool:
 
 def _why_not(
     lane: "Lane | None",
-    waits: list[str],
-    merged: set[str],
+    left: list[str],
     out: list[str],
     *,
     done: bool,
+    rulings: pathlib.Path,
 ) -> str | None:
     """Return why the lane takes no group now, None when it takes one.
 
     A green lane whose checkpoint names a next task (not done) takes its group: called
-    ready, its next group was never dispatched.
+    ready, its next group was never dispatched. So does a red one ruled known in rulings
+    (KNOWN_RED).
     """
     if lane and lane["state"] == "merged":
         return "merged"
-    if left := [w for w in waits if w not in merged]:
+    if left:
         return f"waits for {', '.join(left)}"
     if out:
         return f"out: {', '.join(out)}"
     state = lane["state"] if lane else "queued"
     if state == "ready" and not done:
         return None
+    ruled = rulings.read_text(errors="replace") if rulings.exists() else ""
+    if state == "red" and KNOWN_RED.search(ruled):
+        return None
     return {
         "red": "red gate at its SHA — rule it before another group (dsp-deep's "
-        "no-progress rule)",
+        "no-progress rule); failures that are not the lane's: a line `Known red: "
+        f"<the failing tests>` in {rulings}",
         "gating": "its gate log has no `exit=` yet",
         "ready": "green gate — merged by the wave's integrator (prompts.md §5) once "
         "every lane of the wave is ready",
@@ -417,7 +426,14 @@ def next_groups(a: RouteArgs) -> int:
             if age is not None and n.startswith(f"{EXEC}{plan}-")
         ]
         checkpoint = base / "lanes" / f"{lane['id'] if lane else plan}-checkpoint.md"
-        why = _why_not(lane, _waits(state, plan), merged, out, done=_done(checkpoint))
+        rulings = base / "lanes" / f"{lane['id'] if lane else plan}-rulings.md"
+        why = _why_not(
+            lane,
+            [w for w in _waits(state, plan) if w not in merged],
+            out,
+            done=_done(checkpoint),
+            rulings=rulings,
+        )
         if why:
             lines.append(f"{plan}: {why}")
         elif lane:

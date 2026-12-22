@@ -78,7 +78,9 @@ run `criteria_check.py` on the one spec file.)
   (`--group-size 2` when the tasks run an end-to-end or GUI suite): send each Agent call it prints
   as it stands — add only a `model` you announced for groups (each call names `effort: "high"`)
   and the archived ruling ids a task needs. Each other lane gets a line saying why it takes none: an agent out, a red gate, a plan it waits for, ready for the
-  integrator. The calls name `<planning-dir>/GROUP-BRIEF-p<P>.md`, which you write once before
+  integrator. A gate red only for failures the lane did not cause (proven red at its base SHA too) takes
+  a line `Known red: <the failing tests>` in `<planning-dir>/lanes/<plan-id>-rulings.md`; `--next` then
+  prints the lane's call, and any other failing test is the lane's own. The calls name `<planning-dir>/GROUP-BRIEF-p<P>.md`, which you write once before
   the phase's first group from `briefs/group-brief.md` — one standing brief a phase: a later wave or
   fix round appends its section under a heading naming it, never a brief that points to another —
   holding the house rules, the commit-message rules
