@@ -35,11 +35,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
+      # coverage is measured on 3.11 alone: tracing makes the suite 2.7 times slower on 3.12,
+      # 1.4 times on 3.11
       matrix:
-        python-version: ["3.11", "3.12"]
+        include:
+          - python-version: "3.11"
+            target: cov
+          - python-version: "3.12"
+            target: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,9 +55,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install tools
         run: pip install -r requirements-dev.txt
-      - name: Hook and checker suite, random order, branch coverage gate
-        run: make cov
+      - name: Hook and checker suite, random order, on 3.11 with the branch coverage gate
+        run: make "$TARGET"
         env:
+          TARGET: ${{ matrix.target }}
           PYTEST_ADDOPTS: -n auto
 
   installed:
