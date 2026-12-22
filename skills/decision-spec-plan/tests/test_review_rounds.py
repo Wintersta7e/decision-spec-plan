@@ -8,8 +8,6 @@ branch moves on a far remote.
 
 import fcntl
 import json
-import multiprocessing
-import multiprocessing.synchronize
 import re
 import shutil
 import subprocess
@@ -57,15 +55,12 @@ sys.meta_path.insert(0, Finder())
 """
 
 
-def _record_pair(
-    planning: Path, go: "multiprocessing.synchronize.Event", head: str, seat: str
-) -> None:
-    """Record seat's dispatch at head once go is set."""
-    from dsp_route import rounds
-
-    _ = go.wait()
-    cyc = rounds.Cycle("main", [], head)
-    rounds.record_round(planning, cyc, f"p1-push{int(head[:8], 16)}", seat)
+# argv: planning dir, head, seat: records the seat's dispatch at head
+RECORD = """import pathlib
+from dsp_route import rounds
+planning, head, seat = sys.argv[1:]
+cyc = rounds.Cycle("main", [], head)
+rounds.record_round(pathlib.Path(planning), cyc, f"p1-push{int(head[:8], 16)}", seat)"""
 
 
 class Rounds(support.Route):
@@ -224,26 +219,14 @@ class ReviewRounds(Rounds):
 
         planning = self.T / "parallel"
         planning.mkdir(exist_ok=True)
-        fork = multiprocessing.get_context("fork")
-        go = fork.Event()
-        writers = [
-            fork.Process(
-                target=_record_pair, args=(planning, go, f"{h + 1:040x}", seat)
-            )
-            for h in range(HEADS)
-            for seat in ("a", "b")
-        ]
-        for w in writers:
-            w.start()
-        go.set()
-        for w in writers:
-            w.join()
+        pairs = [(f"{h + 1:040x}", seat) for h in range(HEADS) for seat in "ab"]
+        codes = support.at_once(RECORD, [(planning, *pair) for pair in pairs])
         kept = rounds.load(planning)["rounds"]
         whole = [r for r in kept if sorted(cast("list[str]", r["seats"])) == ["a", "b"]]
         self.ok(
             f"{len(whole)} whole rounds of {HEADS}",
-            len(kept) == len(whole) == HEADS and all(w.exitcode == 0 for w in writers),
-            kept,
+            len(kept) == len(whole) == HEADS and not any(codes),
+            (codes, kept),
         )
 
     def test_count_survives_resets(self) -> None:

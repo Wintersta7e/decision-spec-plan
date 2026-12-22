@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 """read_script and run_script answer None for a path the user cannot look into.
 
-pathlib's `is_dir()` raises PermissionError where `os.path.isdir()` answers False, so a
-command whose cwd sits under an unreadable directory must still read as "no script",
-never as a crash of the guard that asked.
+Before Python 3.14 pathlib's `is_dir()` raises PermissionError where `os.path.isdir()`
+answers False, so a command whose cwd sits under an unreadable directory must still read
+as "no script", never as a crash of the guard that asked.
 """
 
 import os
@@ -50,8 +50,8 @@ class UnreadableCwd(unittest.TestCase):
         if os.geteuid() == 0:
             self.skipTest("root searches any directory")
         cwd = self.locked / "sub"
-        with pytest.raises(PermissionError):  # the precondition: pathlib raises here
-            _ = cwd.is_dir()
+        with pytest.raises(PermissionError):  # the precondition: no search permission
+            _ = cwd.stat()
         word = shell_cmd.words("./ship.sh")[0]
         assert shell_cmd.read_script(word, cwd) is None
         assert shell_cmd.run_script(word, cwd) is None
