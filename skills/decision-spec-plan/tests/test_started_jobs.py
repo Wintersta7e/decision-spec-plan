@@ -107,3 +107,14 @@ class RepeatedResults(unittest.TestCase):
             blob("t2", started),
         )
         assert self.jobs(*records) == [("bsh9", "npm test", "/t/tasks/bsh9.output")]
+
+    def test_moved_to_the_background(self) -> None:
+        """A foreground command moved to the background is a job, in either wording."""
+        out = "Output is being written to: /t/tasks/bsh7.output."
+        outcome: dict[str, object] = {"stdout": "", "backgroundTaskId": "bsh7"}
+        for text in (
+            f"Command timed out and was moved to the background (ID: bsh7). {out}",
+            f"Was moved to the background (ID: bsh7) after running for 180s. {out}",
+        ):
+            got = self.jobs(call("t3", "make"), result("t3", text, outcome))
+            assert got == [("bsh7", "make", "/t/tasks/bsh7.output")], text

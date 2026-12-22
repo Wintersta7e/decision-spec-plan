@@ -1062,9 +1062,11 @@ def _started_job(record: Record, block: Record, what: str | None) -> Job | None:
         if not own:
             return None
         job = re.escape(str(own))
-    # run_in_background, or a foreground command moved there at its timeout
+    # run_in_background, or a foreground command moved there at its timeout or, an
+    # unnamed or headless agent's, after 180 s
     if m := re.search(
-        rf"(?:in background with ID: |moved to the background \(ID: )({job})\)?\. "
+        rf"(?:in background with ID: |moved to the background \(ID: )({job})"
+        r"\)?(?: after running for \d+s)?\. "
         r"Output is being written to: (\S+?\.output)",
         text,
     ):
