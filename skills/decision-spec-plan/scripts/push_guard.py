@@ -97,6 +97,10 @@ a script that cannot be read now (computed, missing), and `git send-pack` or
 each also as a command line, and a file fed to it are read as the command is; a file
 fed to a shell (`bash < f`, `cat f | bash`) and an alias the command defines are read.
 A `cd` to a fresh `mktemp` directory leaves the push in no route's repository.
+While the command names no push, a computed path whose last part names an interpreter
+or a check tool (`$V/bin/python3`, `$V/bin/ruff`: CHECK_TOOLS) is read as that program,
+and a git subcommand that only reads (RUNNER_READS) runs in a computed `-C` directory
+(`git -C $W status`): a directory in either variable makes neither a push.
 
 Where git runs no shim (a project's hooks directory, `system`-scope hooks, an install
 the user declined) the reader is the only check: it holds the forms above, but a push a
@@ -846,15 +850,15 @@ def session_route(session: str) -> str | None:
 
 def live_routes() -> int:
     """Return how many registered routes have their marker, else how many gates."""
-    n = 0
+    markers: set[str] = set()  # one route, however many sessions share it
     for f in REGISTRY.glob("*.json"):
         try:
             marker = _json_object(f.read_text(errors="replace")).get("marker")
         except ValueError:
             continue
         if isinstance(marker, str) and marker and _is_file(marker):
-            n += 1
-    return n or len(common.gate_markers())
+            markers.add(marker)
+    return len(markers) or len(common.gate_markers())
 
 
 def route_marker(repo: StrPath, session: str) -> str | None:
@@ -1897,6 +1901,22 @@ def plain_first(command: str, found: Sequence[Event]) -> bool:
     )
     spans = [(t.start, t.end) if isinstance(t, Word) else None for t in head]
     return spans == [(w.start, w.end) for w in c.words]
+
+
+# the programs a computed path is read as by its last part, beside an interpreter: check
+# tools of a virtual environment. Any other (`$S/ship.sh`, `$HOME/bin/deploy`) may be a
+# script that pushes, its text unread
+CHECK_TOOLS = frozenset(
+    {"basedpyright", "coverage", "mypy", "pip", "pyright", "pytest", "ruff"}
+)
+
+
+def _computed_program(word: Word) -> str | None:
+    """Return the interpreter or check tool a computed path names in its static end."""
+    if not word.parts or word.parts[-1][0] == "exp" or "=" in word.text:
+        return None
+    _, slash, name = word.parts[-1][1].rpartition("/")
+    return name if slash and (name in CHECK_TOOLS or interpreter_named(name)) else None
 
 
 def _unquoted(word: Word) -> bool:
@@ -2993,6 +3013,20 @@ class _Walk:
             if unread:
                 self.stack[-1] = (None, env, failed)
 
+    def _computed_name(self, cmd: Cmd, here: str | None, env: Env) -> str | None:
+        """Return the program cmd's computed name is read as, else None, held if unread.
+
+        None too for a name the walk cannot compute anyway in a command naming no push.
+        """
+        pushes = self.pushing or names_push(cmd.words, env, here, self.named)
+        if not pushes and (program := _computed_program(cmd.words[0])):
+            return program
+        if pushes or self._hidden(cmd.words[0], env):
+            self.pushes.append(
+                Push(dir=here, form="a command name the command computes")
+            )
+        return None
+
     def _command(self, c: Cmd) -> None:
         """Walk a simple command: after a failed `cd`, a computed name, assignments."""
         here, env, failed = self.stack[-1]
@@ -3028,15 +3062,10 @@ class _Walk:
             c.at,
         )
         if cmd.words and (assigned or not cmd.words[0].static):
-            if (
-                self.pushing
-                or names_push(cmd.words, env, here, self.named)
-                or self._hidden(cmd.words[0], env)
-            ):
-                self.pushes.append(
-                    Push(dir=here, form="a command name the command computes")
-                )
-            return
+            program = self._computed_name(cmd, here, env)
+            if not program:
+                return
+            cmd.words[0] = literal(program)
         if not cmd.argv:
             # set in the shell: they hold for every later command
             for name, value in cmd.assigns:
@@ -3111,9 +3140,15 @@ class _Walk:
         Each unquoted expansion up to and including its subcommand, an option's value
         included, that split_command left whole: its value is unknown, holds a glob
         character or is the hook's, or IFS may differ (Seen.ifs), and it may split into
-        push (`-c $P`, `--git-dir=$G`).
+        push (`-c $P`, `--git-dir=$G`). Not a `-C` value before a static subcommand that
+        reads (RUNNER_READS), in a command that names no push.
         """
-        head = cmd.words[1 : len(cmd.words) - len(parsed[2])]
+        opts, sub, args = parsed
+        head = cmd.words[1 : len(cmd.words) - len(args)]
+        reads = sub in RUNNER_READS and git_reads(sub, [w.text for w in args], None)
+        if reads and not self.pushing:
+            dirs = [id(v) for o, v in opts if o == "-C"]
+            head = [w for w in head if id(w) not in dirs]
         split = any(not w.static and _unquoted(w) for w in head)
         if split:
             form = "a git subcommand the command computes"
@@ -4183,7 +4218,10 @@ class Guard:
                 "[push_guard] a push whose target the guard cannot read from the "
                 f"command — BLOCKED ({route}).\n"
             )
-            out += [f"  held: {s}" for s in self.forms]
+            out += [
+                f"  held: {s}" + (f" ({n} times)" if n > 1 else "")
+                for s, n in collections.Counter(self.forms).items()
+            ]
             # only a push git's own words show is surely a push: a walker form may name
             # a part that runs none
             rerun = (

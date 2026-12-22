@@ -77,7 +77,11 @@ line with a `node -e` or `ruby -e` body. After a directory change the guard cann
 (`read D < f; cd "$D"`), every later command but assignments, another `cd` and a git built-in
 that cannot push is held, an absolute program too (`…; ls`, `…; make`, `…; ./run.sh`), because a
 relative program or a relative `PATH` entry would run from there; `read D < f; cd "$D" && git
-status` runs. A git value (`git $P`, `-c $P`, `-C $D`) is read only on
+status` runs. On a line that names no push, a computed path to an interpreter or a check tool
+(`$V/bin/python3 -m pytest`, `$V/bin/ruff`; not `$S/ship.sh` or `$HOME/bin/deploy`) is read as that
+program, and a `RUNNER_READS` subcommand runs in a computed directory (`git -C $W status`,
+`git -C /x/$d log` in a loop); a wholly computed name or subcommand (`$PY`, `git $C`) stays held.
+Any other git value (`git $P`, `-c $P`, a `-C $D` before another subcommand) is read only on
 a line of plain assignments, external programs and `cd`, `echo`, `true`, `false`, `:`, `pwd`,
 `test`, `printf` without `-v` or `git`, with no arithmetic, `[[`, special `${…}`, subscript,
 substitution or compound command outside quoted text and quoted heredocs; elsewhere — a
@@ -86,8 +90,8 @@ nameref — the git command holds. A plain `cd` the line runs first runs before 
 a value, so it reads the hook's `HOME` and variables on any line (`cd ~/p && X=$(date) && …`
 runs where `~/p` is); one after a part that may set them does not, nor one with a redirect
 or inside a function, loop, `{ }`, `( )`, `if` or `case`. `$_` and `$PWD`
-are never read (`git -C "$PWD" push` holds), and an unquoted git word before the subcommand
-whose value is unknown, unset or a glob holds (`git -c $UNSET status`). Known limit: a value
+are never read (`git -C "$PWD" push` holds), and any other unquoted git word before the
+subcommand whose value is unknown, unset or a glob holds (`git -c $UNSET status`). Known limit: a value
 holding an extended glob (`@(push)`) is read as one word, which bash under `extglob` may match
 to a file named `push`. A hook planted, or a hooks directory changed, by an
 earlier command is not seen: the guard checks pushes made in error, it is no sandbox against the
