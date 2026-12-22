@@ -117,7 +117,7 @@ GATES_PUSH = (
     "`'pu'+'sh'`",
     "`@(push)`",
     *("a directory change the guard cannot read", '`read D < f; cd "$D"`'),
-    "a relative program or a relative `PATH` entry",
+    "a script by a relative path",
     "a command git runs from its config",
 )
 GATES_PUSH_OLD = "a push is checked only as a command of its own"

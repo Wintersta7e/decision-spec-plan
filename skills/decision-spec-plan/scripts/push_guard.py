@@ -2274,6 +2274,23 @@ GIT_BUILTINS = frozenset(
 )
 
 
+def unread_program(c: Cmd | Opaque) -> bool:
+    """Whether part c runs a program the guard reads in no directory at all.
+
+    A static name on PATH or an absolute path that is no git, shell, runner or program
+    that runs its words (_proven), or an interpreter: `make` in a directory the walk
+    knows is not read either. A relative path is: the script there.
+    """
+    if isinstance(c, Opaque) or not c.words or not c.words[0].static:
+        return False
+    text = c.words[0].text
+    if "/" in text and not text.startswith("/"):
+        return False
+    if text in ("[", ":"):  # builtins, no plain program name (PLAIN_PROGRAM)
+        return True
+    return c.name != "git" and (interpreter_named(c.name) or _proven(c.words, set()))
+
+
 def reads_anywhere(c: Cmd | Opaque) -> bool:
     """Whether part c pushes nothing whatever directory it runs in.
 
@@ -2633,6 +2650,7 @@ class _Walk:
                     self.seen.lost
                     and self.stack[-1][0] is None
                     and not reads_anywhere(c)
+                    and (self.pushing or not unread_program(c))
                 ):
                     # in a directory a value the walk does not know chose: any one
                     self.pushes.append(Push(dir=None))

@@ -74,13 +74,16 @@ shell under `watch`, `flock`, `uv`, `nix`, `direnv`, `op` or another runner the 
 follow; a `push` word in a part that writes a file (`echo … > f`, `tee` with or without a file)
 beside a runner, a script it cannot read, an unread interpreter body or a computed name, or on a
 line with a `node -e` or `ruby -e` body. After a directory change the guard cannot read
-(`read D < f; cd "$D"`), every later command but assignments, another `cd` and a git built-in
-that cannot push is held, an absolute program too (`…; ls`, `…; make`, `…; ./run.sh`), because a
-relative program or a relative `PATH` entry would run from there; `read D < f; cd "$D" && git
-status` runs. On a line that names no push, a computed path to an interpreter or a check tool
+(`read D < f; cd "$D"`) a later command is held where the guard would have read something in that
+directory: a script by a relative path (`./run.sh`, `bash ship.sh`), a runner or wrapper of one, a git
+command that may be an alias or push. A program on `PATH` or by an absolute path (`ls`, `make`,
+`python3 -m pytest`), read the same in any directory, runs, as do assignments, another `cd` and a git
+built-in that cannot push, unless the line names a push; a relative `PATH` entry is not considered.
+On a line that names no push, a computed path to an interpreter or a check tool
 (`$V/bin/python3 -m pytest`, `$V/bin/ruff`; not `$S/ship.sh` or `$HOME/bin/deploy`) is read as that
 program, and a `RUNNER_READS` subcommand runs in a computed directory (`git -C $W status`,
-`git -C /x/$d log` in a loop); a wholly computed name or subcommand (`$PY`, `git $C`) stays held.
+`git -C /x/$d log` in a loop), the variable taken for a directory: one whose value spells a push
+is not seen; a wholly computed name or subcommand (`$PY`, `git $C`) stays held.
 Any other git value (`git $P`, `-c $P`, a `-C $D` before another subcommand) is read only on
 a line of plain assignments, external programs and `cd`, `echo`, `true`, `false`, `:`, `pwd`,
 `test`, `printf` without `-v` or `git`, with no arithmetic, `[[`, special `${…}`, subscript,
