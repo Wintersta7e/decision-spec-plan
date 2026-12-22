@@ -42,6 +42,16 @@ for k in range(int(sys.argv[3])):
               "tool_use_id": f"{sys.argv[2]}-{k}"}, {"run": "r1"}, 1.0, None)
 print(len(gave_up))"""
 
+# argv: scripts; stdin: a payload. The hook as Claude Code runs it, which also prints
+# when its lock tries ran out (the designed drop)
+HOOK = """import os, runpy, sys
+sys.path.insert(0, sys.argv[1])
+from dsp_route import record as r
+locked, script = r._locked, f"{sys.argv[1]}/route_state.py"
+r._locked = lambda fd: locked(fd) or os.write(1, b"gave up") < 0
+sys.argv = [script, "--hook"]
+runpy.run_path(script, run_name="__main__")"""
+
 # argv: the log, a ready file: holds the log's flock until killed
 HOLD = """import fcntl, os, pathlib, sys, time
 log = pathlib.Path(sys.argv[1])
@@ -862,16 +872,32 @@ class Folded(support.Route):
         )
 
     def test_parallel_hooks(self) -> None:
-        """8 parallel streams of 25 hook calls: every one recorded, none torn."""
+        """8 parallel streams of 25 hook calls: none torn, each loss a lock give-up.
+
+        A hook whose lock tries run out drops its line by design (LOCK_TRIES), as a
+        lock's holder off its CPU for 25 ms makes all that wait do (7 of 200 measured
+        for two such stalls). A line lost any other way, a line written twice, or more
+        than 10% dropped, fails.
+        """
         sent = {f"t{i}-{k}" for i in range(8) for k in range(25)}
 
-        def stream(i: int) -> None:
-            for k in range(25):
-                _ = self.run_hook(lead("Notification", notification_type=f"t{i}-{k}"))
+        def stream(i: int) -> list[tuple[int, str]]:
+            calls = [
+                self.run_(
+                    [PY, "-c", HOOK, SCRIPTS],
+                    input=json.dumps(
+                        lead("Notification", notification_type=f"t{i}-{k}")
+                    ),
+                    env=MON,
+                    timeout=30,
+                )
+                for k in range(25)
+            ]
+            return [(r.code, r.out) for r in calls]
 
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            for f in [pool.submit(stream, i) for i in range(8)]:
-                f.result()
+            ran = [r for rs in pool.map(stream, range(8)) for r in rs]
+        dropped = ran.count((0, "gave up"))
         written = torn = 0
         types: set[object] = set()
         for text in self.log.read_text().splitlines():
@@ -882,8 +908,14 @@ class Folded(support.Route):
                 torn += 1
         lost = len(sent) - len(types & sent)
         self.ok(
-            f"written {written}, torn {torn}, lost {lost}",
-            types == sent and torn == 0 and written == len(sent),
+            f"written {written}, torn {torn}, lost {lost}, dropped {dropped}",
+            ran.count((0, "")) == len(sent) - dropped
+            and types <= sent
+            and written == len(types)
+            and torn == 0
+            and lost == dropped
+            and dropped <= len(sent) // 10,
+            [r for r in ran if r not in ((0, ""), (0, "gave up"))],
         )
 
     def scan(self) -> dict[Path, int]:
