@@ -17,7 +17,11 @@ from support import PLUGIN, SCRIPTS
 
 REPO = PLUGIN.parents[1]
 # README.md and INSTALL.md live at the repo root: an installed copy ships neither
-in_checkout = unittest.skipUnless((REPO / ".git").exists(), "not in a repo checkout")
+# (a `.git` above such a copy is not enough: a stray empty one in /tmp passed for it)
+in_checkout = unittest.skipUnless(
+    (REPO / ".git").exists() and (REPO / "skills" / PLUGIN.name).resolve() == PLUGIN,
+    "not in a repo checkout",
+)
 # characters of SKILL.md. A compaction re-attaches a skill body "capped at 5,000 tokens
 # per skill", and the file is above that (about 2.7 characters a token): "truncation
 # keeps the start of the file", and the SessionStart hook's re-read restores the rest
