@@ -81,9 +81,10 @@ printing the one line that names the project-upkeep skill (below).
 Set an auto-compact window of about 300000 for the lead's model, e.g.
 `"modelSettings": {"claude-opus-5-6": {"autoCompactWindow": 300000}}` (or
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`). The key is the exact model ID and a new model does not inherit
-it, so add an entry for each model you lead with, `claude-opus-5-5` included. Without it leads grew
-to ~965k context, where every turn costs ~0.1M (SKILL.md, The route runs unattended). `dsp-deep`
-runs on the lead's model.
+it, so add an entry for each model you lead with, `claude-opus-5-5` included. Without it Claude Code
+compacts near 400k on most 1M models where that default has rolled out (2.1.334); before it, leads
+grew to ~965k context, where every turn costs ~0.1M (SKILL.md, The route runs unattended).
+`dsp-deep` runs on the lead's model.
 
 Headless (`claude -p`): set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`. Otherwise background agents
 are stopped 10 minutes after the lead's last turn, and the lead ends its turn to wait for them.
@@ -127,10 +128,11 @@ the agent falls back to `timeout` + `setsid`.
 server, say) to their `tools:` line.
 
 Before editing the skill, and after: `python3 -m pytest ~/.claude/skills/decision-spec-plan/tests`
-(it tests the copy it sits in; throwaway repos only; fails if SKILL.md grows past 19,300 characters
-— still above the 5,000 tokens a compaction re-attaches a skill body capped at; truncation keeps the
-start of the file, and the SessionStart hook's re-read restores the rest). The suite needs `pytest` and `typing-extensions`, which the plugin
-itself never imports: `pip install pytest typing-extensions`.
+(it tests the copy it sits in; throwaway repos only; fails if SKILL.md grows past 19,300 characters:
+every turn re-sends it. A compaction re-attached it whole in all 78 cases measured on
+2.1.337–2.1.356; should it end truncated, the SessionStart hook says to re-read it). The suite needs
+`pytest` and `typing-extensions`, which the plugin itself never imports:
+`pip install pytest typing-extensions`.
 
 ## project-upkeep
 
