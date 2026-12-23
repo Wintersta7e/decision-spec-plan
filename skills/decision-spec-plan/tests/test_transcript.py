@@ -10,6 +10,7 @@ prints nothing, so a check that flags everything fails here too.
 
 import copy
 import dataclasses
+import functools
 import json
 import os
 import pathlib
@@ -22,6 +23,7 @@ from typing import Required, TypedDict
 
 from typing_extensions import override
 
+import support
 from dsp_route import transcript
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "route_state.py"
@@ -588,7 +590,7 @@ class Bound(unittest.TestCase):
 
     def test_bind_cost(self) -> None:
         """Binding adds O(records): 4x the transcript costs under 8x the time."""
-        times: list[float] = []
+        homes: list[pathlib.Path] = []
         for groups in (1, 4):
             records: list[dict[str, object]] = []
             pad = "p" * 200
@@ -601,18 +603,19 @@ class Bound(unittest.TestCase):
             ]
             found = self.sources(lines)
             assert all(s.asked.startswith("Merge #") for s in found)
-            best = min(_timed(ANSWERED) for _ in range(3))
-            times.append(best)
+            homes.append(transcript.PROJECTS)
+        times = support.fastest(*(functools.partial(_timed, home) for home in homes))
         size = sum(len(json.dumps(r)) for r in lines)
         print(f"bind: {times[0]:.3f}s, {times[1]:.3f}s at {size} bytes")  # noqa: T201
         assert size > 0
         assert times[1] / times[0] < LINEAR_BOUND, times
 
 
-def _timed(session: str) -> float:
-    """The seconds user_sources takes over session's whole transcript."""
+def _timed(home: pathlib.Path) -> float:
+    """The seconds user_sources takes over the whole transcript kept in home."""
+    transcript.PROJECTS = home
     start = time.perf_counter()
-    _ = transcript.user_sources(session, whole=True)
+    _ = transcript.user_sources(ANSWERED, whole=True)
     return time.perf_counter() - start
 
 
