@@ -60,43 +60,38 @@ skips the hook — nor is a script a generic runner runs that the same line wrot
 (`echo … > s.sh; watch ./s.sh`), nor a command git runs from its config (`git -c
 core.fsmonitor=<cmd> status`, the `GIT_CONFIG_*` variables, a Python body that sets them in
 `os.environ`): a push it makes meets git's pre-push hook, the gate check, but not the Bash hook,
-so no grant note or ask comes with it. Held though it may push nothing: a git command a runner runs
-(`xargs`, `parallel`, `find -exec`, a runner's `sh -c` body) unless its subcommand is a static
-read on `RUNNER_READS` (`log`, `show`, `diff`, `status`, `blame`, `ls-files`, `ls-tree`,
-`cat-file`, `rev-parse`, `rev-list`, `check-ignore`, `check-attr`, `show-ref`, `for-each-ref`,
-`describe`, `shortlog`, `add`, `rm`, `mv`) with no git option but `-C <dir>` or `--no-pager`
-before it — so `xargs git checkout`, `xargs git commit`, `xargs git grep` (its `-O` runs a
-command) and a replace-string in git's subcommand position hold; a runner running a shell, an
-interpreter, a wrapper (`env`, `nice`, `sudo`, `timeout`, …), a runner, `docker` or `busybox`;
-an `xargs` option outside GNU's table; `parallel` with any option or a command word that is not
-plain; `find` with a computed word that is not its first path or a test's value; a program word that is the replace-string or holds
-`{`; any shell under `watch`, `flock`, `uv`, `nix`, `direnv`, `op` or another runner the guard cannot
-follow; a `push` word in a part that writes a file (`echo … > f`, `tee` with or without a file)
-beside a runner, a script it cannot read, an unread interpreter body or a computed name, or on a
-line with a `node -e` or `ruby -e` body. After a directory change the guard cannot read
-(`read D < f; cd "$D"`) a later command is held where the guard would have read something in that
-directory: a script by a relative path (`./run.sh`, `bash ship.sh`), a runner or wrapper of one, a git
-command that may be an alias or push. A program on `PATH` or by an absolute path (`ls`, `make`,
-`python3 -m pytest`), read the same in any directory, runs, as do assignments, another `cd` and a git
-built-in that cannot push, unless the line names a push; a relative `PATH` entry is not considered.
-On a line that names no push, a computed path to an interpreter or a check tool
-(`$V/bin/python3 -m pytest`, `$V/bin/ruff`; not `$S/ship.sh` or `$HOME/bin/deploy`) is read as that
-program, and a `RUNNER_READS` subcommand runs in a computed directory (`git -C $W status`,
-`git -C /x/$d log` in a loop), the variable taken for a directory: one whose value spells a push
-is not seen; a wholly computed name or subcommand (`$PY`, `git $C`) stays held.
-`find`'s first path and a test's value (`find "$S" -name "$P"`) are taken for a path and a value: an
-action set where the walk cannot see it (`read E; find "$E" …`) is not held.
-Any other git value (`git $P`, `-c $P`, a `-C $D` before another subcommand) is read only on
-a line of plain assignments, external programs and `cd`, `echo`, `true`, `false`, `:`, `pwd`,
+so no grant note or ask comes with it.
+
+The Bash hook holds only a push the command shows: a git command that pushes (`push`, `send-pack`,
+`http-push`, or an alias of this repository, a shell alias's body included), or `git` and a push word
+on one line of text that is not proved data, in any order (`sudo git $O push`,
+`echo push | xargs git`, `run(['git', *o, 'push'])` in a program body). A script file it reads counts
+as its text. With a push word anywhere in the command, a git subcommand or option the line computes
+(`read P <<< push; git $P`) and an alias its config change may define (`git config alias.p push;
+git p`) are held too. `git stash push` is no push. Known over-hold: a program that only quotes a push
+(a test's string in a `python3 -c` body) reads like one that runs it.
+
+**A command that may push but shows none runs** (since 1.10.2): a computed program, subcommand,
+script or directory (`$PY -m pytest`, `git $C`, `$S/ship.sh`, `cd "$D" && ./ship.sh`), a runner fed
+input the guard cannot see (`xargs git < f`, `find . -exec $X`, `parallel`), a script it cannot read,
+an alias in another repository's or user's config (`sudo git p`, `git --git-dir=… p`), a push
+joined from pieces (`A=pushx; git ${A%x}`, `G='git'` on another line of a program, a changed `IFS`),
+a whole command a builtin sets (`read C <<< 'git push'; $C`), a script named on a runner's input
+(`ls ship.sh | xargs sh`). Git's pre-push hook checks what such a
+command pushes. Two cases have no second check: git runs no such hook there (above), or the hidden
+push also switches it off (`--no-verify`, `core.hooksPath`, `git send-pack`, a runner that
+drops `CLAUDECODE` or pushes from another host). Before 1.10.2 these
+were held: of 562 holds in two weeks of real use, 554 were on commands that showed no push.
+
+A shown push needs a target the guard can read. A git value (`git $P`, `-c $P`, a `-C $D`) is read
+only on a line of plain assignments, external programs and `cd`, `echo`, `true`, `false`, `:`, `pwd`,
 `test`, `printf` without `-v` or `git`, with no arithmetic, `[[`, special `${…}`, subscript,
-substitution or compound command outside quoted text and quoted heredocs; elsewhere — a
-builtin, `if`, `$(mktemp -d)`, `{fd}>`, `&>`, `set -e`, a line that names `IFS` or declares a
-nameref — the git command holds. A plain `cd` the line runs first runs before anything can set
-a value, so it reads the hook's `HOME` and variables on any line (`cd ~/p && X=$(date) && …`
-runs where `~/p` is); one after a part that may set them does not, nor one with a redirect
-or inside a function, loop, `{ }`, `( )`, `if` or `case`. `$_` and `$PWD`
-are never read (`git -C "$PWD" push` holds), and any other unquoted git word before the
-subcommand whose value is unknown, unset or a glob holds (`git -c $UNSET status`). Known limit: a value
+substitution or compound command outside quoted text and quoted heredocs; elsewhere the value is
+unknown. A plain `cd` the line runs first runs before anything can set a value, so it reads the
+hook's `HOME` and variables on any line (`cd ~/p && X=$(date) && …` runs where `~/p` is); one after
+a part that may set them does not, nor one with a redirect or inside a function, loop, `{ }`, `( )`,
+`if` or `case`. `$_` and `$PWD`
+are never read (`git -C "$PWD" push` holds). Known limit: a value
 holding an extended glob (`@(push)`) is read as one word, which bash under `extglob` may match
 to a file named `push`. A hook planted, or a hooks directory changed, by an
 earlier command is not seen: the guard checks pushes made in error, it is no sandbox against the

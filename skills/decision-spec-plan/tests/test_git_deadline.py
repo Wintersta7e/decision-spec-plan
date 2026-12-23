@@ -37,7 +37,7 @@ DEADLINE = 0.5  # the hook deadline the guard rows run under
 SLEEP = 3  # the seconds the sleeping git waits before it runs
 FAST = 2  # the seconds a held run may take past the deadline, at least
 CALIBRATED = 20  # the bound's multiple of a guard run on a fast git, timed just before
-BASH_ROWS = 3
+BASH_ROWS = 6
 SAFETY_ROWS = 6  # the --hook rows run in process
 SLEEPING_ROWS = 4  # the --hook rows run on the sleeping git
 HELD = 2  # the exit code of a held Bash call
@@ -278,13 +278,16 @@ class GuardDeadline(support.Route):
         return DEADLINE + max(FAST, CALIBRATED * calibration)
 
     def test_bash_hook(self) -> None:
-        """Past the deadline a route blocks any command; with no route it passes."""
+        """Past the deadline a route blocks a spelled push; any other passes."""
         bound = self.bound()
         home = self.T / "no-route"
         home.mkdir(exist_ok=True)
         rows: list[tuple[str, str, dict[str, str], int]] = [
-            ("route: git sv origin main", "git sv origin main", {}, HELD),
-            ("route: ./x.sh runs git sv", "./x.sh", {}, HELD),
+            ("route: a push after git sv", "git sv; git push origin main", {}, HELD),
+            ("route: a quoted value", "git -c a.b='c d' push origin main", {}, HELD),
+            ("route: a split word", 'git \\\n pu"sh" origin main', {}, HELD),
+            ("route: git sv origin main", "git sv origin main", {}, 0),
+            ("route: ./x.sh runs git sv", "./x.sh", {}, 0),
             ("no route: git sv && ls", "git sv && ls", {"HOME": str(home)}, 0),
         ]
         for name, command, env, want in rows:
@@ -365,7 +368,7 @@ class OneDeadline(support.Route):
 
         env, _log = self.git_shim(self.T / "slow", sleep=SLEEP)
         event = {
-            "tool_input": {"command": "git sv origin main"},
+            "tool_input": {"command": "git sv; git push origin main"},
             "cwd": str(self.R),
             "session_id": "s1",
         }

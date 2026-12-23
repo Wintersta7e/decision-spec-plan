@@ -58,9 +58,10 @@ After that:
 - If Claude tries to turn the gate off, or to edit its marker or its entry under
   `~/.claude/dsp-routes/`, it waits for your approval. A subagent's attempt is refused.
 - A bypass (`DSP_SKIP_PUSH_GUARD=1`) needs your approval. A subagent's is refused.
-- A push the guard cannot read (`sudo`, `ssh`, `git --git-dir=…`, a `cd "$(…)"` first) is held in
-  every repository on the account while any gate is on, as during a route. Push as plain
-  `git push <remote> <ref>`.
+- A push whose target the guard cannot read (`sudo git push`, `git --git-dir=… push`, a
+  `cd "$(…)"` first) is held in every repository on the account while any gate is on, as during a
+  route. Push as plain `git push <remote> <ref>`. A command that shows no push runs, even if the
+  guard cannot read all of it: git's pre-push hook checks anything it does push.
 
 Gate logs live under `.git/dsp-gate/lanes/`, where no commit picks them up. If `core.hooksPath` is
 set (husky and the like), nothing is written there. The command prints how to add the hook to that
