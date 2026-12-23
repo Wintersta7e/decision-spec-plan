@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.10.1](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.10.0...v1.10.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **activate:** make an ended route take its luggage with it ([c5fe8f3](https://github.com/Wintersta7e/decision-spec-plan/commit/c5fe8f393d190112a7bf8d1360ad882b60997689))
+* **next-groups:** let a lane past a test that was red before it was born ([21c4283](https://github.com/Wintersta7e/decision-spec-plan/commit/21c4283aaed672e3102c1aec333f476f3ca8597a))
+* **push-guard:** stop arresting python for having a variable in its path ([74769ab](https://github.com/Wintersta7e/decision-spec-plan/commit/74769ab781109b19d27598b0f37e23ba3f85d355))
+* **push-guard:** stop calling find a git subcommand to its face ([a7c3e98](https://github.com/Wintersta7e/decision-spec-plan/commit/a7c3e98c2bb55e640fb9b128d00cc18f5338722d))
+* **push-guard:** stop suspecting make of leading a double life ([3574b06](https://github.com/Wintersta7e/decision-spec-plan/commit/3574b06c655a787254d7328570b2b2fb4edc4691))
+* **transcript:** admit that an evicted job is still a job ([29ebb2f](https://github.com/Wintersta7e/decision-spec-plan/commit/29ebb2fa39e13894d84b66a315e891d5a7706279))
+
 ## [1.10.0](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.9.1...v1.10.0) (2026-12-18)
 
 
