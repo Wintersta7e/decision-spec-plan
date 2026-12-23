@@ -54,6 +54,7 @@ cov:
 
 # the suite as an installed plugin runs it: no pyproject.toml, no repo around it; a fresh
 # private temp dir, so no other user can plant a file the suite would run. Each plugin runs
-# alone, so an import of the other plugin's modules fails here
+# alone, so an import of the other plugin's modules fails here; then its docs tests run with
+# both side by side in one skills/ folder, as a user who installs the pair has them
 installed:
-	for s in $(SKILLS); do (d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && cp -R "$$s" "$$d"/ && cd "$$d" && python3 -m pytest -q -p no:cacheprovider "$${s##*/}/tests") || exit 1; done
+	for s in $(SKILLS); do (d=$$(mktemp -d) && trap 'rm -rf "$$d"' EXIT && cp -R "$$s" "$$d"/ && mkdir "$$d/skills" && cp -R $(SKILLS) "$$d/skills"/ && cd "$$d" && python3 -m pytest -q -p no:cacheprovider "$${s##*/}/tests" && python3 -m pytest -q -p no:cacheprovider "skills/$${s##*/}"/tests/test_*docs*.py) || exit 1; done
