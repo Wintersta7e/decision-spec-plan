@@ -1383,6 +1383,17 @@ class PushWordFlow(support.Route):
             "xargs -I{} fish -c 'git {} origin main' < f",
             "find . -name x -exec sh -c 'git log' \\;",
             "find . -exec {} \\;",
+            "find . -exec $X {} +",
+            # a word that may be an action: by its place, or by the value the line shows
+            "find . $A",
+            "find -exec$C sh x \\;",
+            'find . "$E" sh x \\;',
+            "E=-exec; find $E sh x \\;",
+            "A='x -exec sh x ;'; find . -name $A",
+            "A='-exec git push origin main ;'; find . $A",
+            "A='. -exec git push origin main ;'; find $A",
+            "A='. -exec git push origin main ;'; B=$A; find $B",
+            "find $S -exec bash {} +",
             "xargs --repl={} git {} origin main < f",
             "xargs -I og git log < f",
             "parallel -j2 git log ::: a",
@@ -1403,15 +1414,18 @@ class PushWordFlow(support.Route):
         ]
         for cmd in held + unrun:
             r = self.guard(HELD, self.R, cmd)
-            self.ok(
-                f"{cmd}: computed", "subcommand the command computes" in r.out, r.out
-            )
+            self.ok(f"{cmd}: named", "runs, which may be a push" in r.out, r.out)
         for cmd in held:
             self.pushes(cmd)
         for cmd in (
             "cat f | xargs -I{} git log {}",
             "xargs git show < f",
             "find . -name '*.py' -exec git add {} +",
+            # a path or pattern in a variable runs nothing
+            'find "$S" -name x',
+            "find $S/a -newer $F -print0",
+            "S=/tmp; find -L $S -maxdepth $N -name '*.py'",
+            'find "$S" -type f -exec rm {} +',
             "cat f | xargs -0 -n 1 git --no-pager -C . diff",
             "xargs -n 1 echo < f",
             "xargs rm -f < f",
@@ -1438,9 +1452,7 @@ class PushWordFlow(support.Route):
             "unshare -r find . -exec env {} +",
         ):
             r = self.guard(HELD, self.R, cmd)
-            self.ok(
-                f"{cmd}: computed", "subcommand the command computes" in r.out, r.out
-            )
+            self.ok(f"{cmd}: named", "runs, which may be a push" in r.out, r.out)
         for cmd in (
             "flock /tmp/l make check",
             "watch git status",
@@ -2093,6 +2105,8 @@ class ComputedParts(support.Route):
         "$V/bin/$P x",
         "$V/bin/run.sh",
         "$V/tool x",
+        "find $S -exec git $X {} +",
+        "find $(sed -n 1p f) sh x \\;",
         "$V/bin/deploy",
         "$HOME/bin/deploy --now",
         "$V/bin/python3x",

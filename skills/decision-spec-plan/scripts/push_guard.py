@@ -1332,6 +1332,38 @@ XARGS_LONG = {
 }
 # The find actions whose next word is a program find runs
 FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+# The find options before its first starting point, and the tests whose next word is a
+# value find compares with
+FIND_LEADS = frozenset({"-H", "-L", "-P"})
+FIND_TESTS = frozenset(
+    [
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-wholename",
+        "-iwholename",
+        "-regex",
+        "-iregex",
+        "-newer",
+        "-anewer",
+        "-cnewer",
+        "-samefile",
+        "-user",
+        "-group",
+        "-type",
+        "-size",
+        "-perm",
+        "-mtime",
+        "-mmin",
+        "-atime",
+        "-amin",
+        "-ctime",
+        "-cmin",
+        "-maxdepth",
+        "-mindepth",
+    ]
+)
 # The words after which parallel reads its input, not its command
 PARALLEL_INPUTS = frozenset({":::", "::::", ":::+", "::::+"})
 # The runners another runner may pass its words to, each proved by its own table
@@ -1483,6 +1515,28 @@ def runner_proven(cmd: Cmd) -> bool:
         ):
             return False
     return True
+
+
+def find_reads(cmd: Cmd, env: Env) -> Cmd:
+    """Return a find cmd without the computed words that only say where or what to look.
+
+    Its first starting point and the value of a test (FIND_TESTS). A word anywhere else
+    may be an action (`find . $A`), and so may one whose value the line shows to be
+    several words or to start with `-`: those stay, unproved.
+    """
+    if cmd.name != "find":
+        return cmd
+    ws = cmd.words[1:]
+    first = next((i for i, w in enumerate(ws) if w.text not in FIND_LEADS), 0)
+
+    def reads(i: int, w: Word) -> bool:
+        if w.static or not (i == first or ws[i - 1].text in FIND_TESTS):
+            return False
+        value = w.expand(env) or w.text
+        return not value.startswith("-") and len(value.split()) < 2  # noqa: PLR2004
+
+    kept = [w for i, w in enumerate(ws) if not reads(i, w)]
+    return Cmd([], [cmd.words[0], *kept])
 
 
 def runner_name(argv: Sequence[str]) -> str | None:
@@ -3258,12 +3312,13 @@ class _Walk:
             or self._splits(cmd.words[1:])
         ):
             self.pushes.append(Push(dir=here, form=f"a push run through `{cmd.name}`"))
-        elif not runner_proven(cmd):
+        elif not runner_proven(
+            cmd if self.pushing else find_reads(cmd, self.stack[-1][1])
+        ):
             # input the guard cannot see may make any git but a reading one push (`cat f
             # | xargs git`), and so may a shell body that runs what it computes (`eval`)
-            self.pushes.append(
-                Push(dir=here, form="a git subcommand the command computes")
-            )
+            form = f"what `{cmd.name}` runs, which may be a push"
+            self.pushes.append(Push(dir=here, form=form))
 
     def _runner(
         self, cmd: Cmd, here: str | None, program: str, *, elsewhere: bool
