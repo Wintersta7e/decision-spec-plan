@@ -704,6 +704,9 @@ class OldRoutes(support.Route):
         self.ok("activate exits 0", r.code == 0, r.out)
         # the route restarted in a second session: both entries name its marker
         _ = self.write(self.reg / "s2.json", (self.reg / "s1.json").read_text())
+        ends = ("a1-exec.stop", "9.checked", "edits", "asks", "waits.json")
+        for name in (*(f"s1.{e}" for e in ends), "s2.edits", "s7.edits", "s10.edits"):
+            _ = self.write(self.reg / name, "{}")
         r = self.py(RS, self.P, "--phase", "1", "--repo", self.R, "--end")
         self.ok("--end exits 0", r.code == 0, r.out)
         self.ok("--end removes the marker", not self.MK(self.R).exists(), r.out)
@@ -711,6 +714,12 @@ class OldRoutes(support.Route):
             "--end removes every entry naming it, no other",
             sorted(p.name for p in self.reg.glob("*.json")) == ["s7.json", "s8.json"],
             sorted(p.name for p in self.reg.glob("*.json")),
+        )
+        self.ok(
+            "--end removes its sessions' own files, no other session's",
+            sorted(p.name for p in self.reg.glob("s*.*") if p.suffix != ".json")
+            == ["s10.edits", "s7.edits"],
+            sorted(p.name for p in self.reg.iterdir()),
         )
         self.ok(
             "--end prints what it removed",

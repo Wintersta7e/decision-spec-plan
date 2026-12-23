@@ -2,6 +2,7 @@
 """--activate: record a round's arguments where the hooks and push_guard.py see them."""
 
 import fnmatch
+import glob
 import json
 import os
 import pathlib
@@ -1151,7 +1152,8 @@ def end(a: RouteArgs) -> int:
     """Retire this planning dir's route: its marker and every entry that names it.
 
     Every session's registry entry, not only this one's: a route restarted in a new
-    session has two (R6). When the marker itself went, one last line names the upkeep
+    session has two (R6), and the files the hooks kept beside each entry
+    (`<session>.*`). When the marker itself went, one last line names the upkeep
     skill, or says none is installed.
 
     Returns:
@@ -1167,6 +1169,8 @@ def end(a: RouteArgs) -> int:
         if load_json(f).get("marker") == str(path):
             f.unlink(missing_ok=True)
             removed.append(f)
+            for own in REGISTRY.glob(f"{glob.escape(f.stem)}.*"):
+                own.unlink(missing_ok=True)
     with exclusive(marker_lock(path)):
         if path.exists():
             path.unlink()
