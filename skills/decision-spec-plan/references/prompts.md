@@ -12,7 +12,7 @@ model keeps its own configuration.
 |---|---|---|
 | Framing, seam, S and docs reviews as an agent; the seven-sins reviewers | the session's model | never: a Sonnet docs review passed a commit message that a deep review rated Major (F88) |
 | Decision agents | the session's model | only a narrow docs or convention decision that cites no code fact and places no other decision's output: a Sonnet placement ruling (which commit holds what) drew a seam blocker and was rewritten (F88) |
-| Spec and design harvesters; supersede markers | the cheaper pair: replayed at high, each `sonnet` run carried at least the weaker control run's units (below) | it is the default; you still check the output against its inputs (F45) |
+| Spec and design harvesters; supersede markers | the session's model: Sonnet 5.6 fell short on both roles replayed (below) | a harvester only, with a reason, and you check the output against its inputs (F45); never the markers |
 | The register folder | the session's model | allowed with a reason, and you check the output against its inputs: live runs did as well as deep peers (F88), one replay dropped items (F45) |
 | Code harvester, spec authors, reconcilers, plan authors, Stage 5 task groups, integrators | the session's model | never measured on Sonnet |
 | A bug hunt's `hunt-` seats: hunters (§8), the fix-regression check (§8b), the suspects check (§8c) | the session's model | never: unmeasured |
@@ -60,6 +60,13 @@ markers 20, 21 / 20, 21 / 20, 18 of 22 (spread 1); design harvester 9, 9 / 15, 1
 used 9–31% more tokens than the control and cost about 38% less. Register fold: not scored — its
 unit does not occur in a fold's output; on cited criterion ids Sonnet-high 33/30 and Haiku-high
 2/12 against the controls' 29/30.
+**The same round on the 5.6 models (2026-12-23), units carried per run, control / `sonnet`:**
+markers 21, 21 / 19, 16 of 22 (spread 0), and 18, 18 at `xhigh`, which cost as much as the control;
+spec harvester 12, 11 / 10, 11 of 18 (spread 5; these runs could not read two earlier rounds, so
+the counts do not compare with the line above). `sonnet` failed (a) and (b) for both, for the
+harvester by less than the spread, at about half the control's cost. The design harvester was not
+replayed on 5.6. A replay settles a role for the model version it ran on: repeat it when the alias
+moves.
 
 Before dispatching on a copied brief, compare its unmarked text with the template's and print two
 counts: lines rewritten because false for this project (each named), and unmarked paragraphs
