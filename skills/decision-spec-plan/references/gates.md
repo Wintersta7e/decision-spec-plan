@@ -69,8 +69,8 @@ before it — so `xargs git checkout`, `xargs git commit`, `xargs git grep` (its
 command) and a replace-string in git's subcommand position hold; a runner running a shell, an
 interpreter, a wrapper (`env`, `nice`, `sudo`, `timeout`, …), a runner, `docker` or `busybox`;
 an `xargs` option outside GNU's table; `parallel` with any option or a command word that is not
-plain; `find` with a computed word; a program word that is the replace-string or holds `{`; any
-shell under `watch`, `flock`, `uv`, `nix`, `direnv`, `op` or another runner the guard cannot
+plain; `find` with a computed word that is not its first path or a test's value; a program word that is the replace-string or holds
+`{`; any shell under `watch`, `flock`, `uv`, `nix`, `direnv`, `op` or another runner the guard cannot
 follow; a `push` word in a part that writes a file (`echo … > f`, `tee` with or without a file)
 beside a runner, a script it cannot read, an unread interpreter body or a computed name, or on a
 line with a `node -e` or `ruby -e` body. After a directory change the guard cannot read
@@ -84,6 +84,8 @@ On a line that names no push, a computed path to an interpreter or a check tool
 program, and a `RUNNER_READS` subcommand runs in a computed directory (`git -C $W status`,
 `git -C /x/$d log` in a loop), the variable taken for a directory: one whose value spells a push
 is not seen; a wholly computed name or subcommand (`$PY`, `git $C`) stays held.
+`find`'s first path and a test's value (`find "$S" -name "$P"`) are taken for a path and a value: an
+action set where the walk cannot see it (`read E; find "$E" …`) is not held.
 Any other git value (`git $P`, `-c $P`, a `-C $D` before another subcommand) is read only on
 a line of plain assignments, external programs and `cd`, `echo`, `true`, `false`, `:`, `pwd`,
 `test`, `printf` without `-v` or `git`, with no arithmetic, `[[`, special `${…}`, subscript,
