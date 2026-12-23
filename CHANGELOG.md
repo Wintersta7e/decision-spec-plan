@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.2](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.10.1...v1.10.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **push-guard:** stop arresting commands for looking capable of a push ([4d8b761](https://github.com/Wintersta7e/decision-spec-plan/commit/4d8b761b1f5be755e0a03f872dbbccbec9855d4a))
+
 ## [1.10.1](https://github.com/Wintersta7e/decision-spec-plan/compare/v1.10.0...v1.10.1) (2026-12-23)
 
 
