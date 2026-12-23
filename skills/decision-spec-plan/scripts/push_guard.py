@@ -87,25 +87,26 @@ like, a push run as another user or session or on another host or container (`su
 `git submodule foreach`, `rebase -x` or `bisect run`, or by an interpreter's program
 body (`-c`/`-e`, or fed on stdin by a heredoc, a here-string or a pipe) the spawn reader
 cannot read or that runs a command it builds (a body it reads is walked line by line), a
-command name or git subcommand the command computes (or whose value bash would split or
-drop, or a runner fills from its input), a shell alias (`!…`), an alias after a git
-option other than `-C` or in a command that sets GIT_*, HOME or XDG_CONFIG_HOME or
-names `config` (it may define the alias first), stdin or a computed string fed to a
-shell when the command has `push` as a word or a line running git with push after it,
-a script that cannot be read now (computed, missing), and `git send-pack` or
+command name or git subcommand the command computes, a shell alias (`!…`), an alias
+after a git option other than `-C` or in a command that sets GIT_*, HOME or
+XDG_CONFIG_HOME or names `config` (it may define the alias first), stdin or a computed
+string fed to a shell, a script that cannot be read now, and `git send-pack` or
 `git http-push`, which push where git's pre-push hook never runs. A runner's words,
 each also as a command line, and a file fed to it are read as the command is; a file
 fed to a shell (`bash < f`, `cat f | bash`) and an alias the command defines are read.
 A `cd` to a fresh `mktemp` directory leaves the push in no route's repository.
-While the command names no push, a computed path whose last part names an interpreter
-or a check tool (`$V/bin/python3`, `$V/bin/ruff`: CHECK_TOOLS) is read as that program,
-and a git subcommand that only reads (RUNNER_READS) runs in a computed `-C` directory
-(`git -C $W status`): a directory in either variable makes neither a push.
+
+Each of these is held only when the command shows a push (Push.shown): git and a push
+word on one line of its text that is not proved data (shows_push), a git command, alias,
+script file or static value it reads that pushes, or, for a git subcommand the line
+computes, a push word anywhere on it. A command that only may push runs, unread: git's
+pre-push hook checks what it sends. That leaves a hidden push unchecked where git runs
+no such hook, or where the push itself switches the hook off (references/gates.md).
 
 Where git runs no shim (a project's hooks directory, `system`-scope hooks, an install
 the user declined) the reader is the only check: it holds the forms above, but a push a
-non-shell program makes (`python3 rel.py`) is not seen and passes. It reads files,
-never runs one.
+non-shell program makes (`python3 rel.py`) is not seen and passes, as does one no word
+of the command shows. It reads files, never runs one.
 
 Why: on 2026-10-07 a lead pushed main twice without a gate and both CI runs went red; CI
 confirms a state already proven green locally, it never discovers one (failure-modes
@@ -133,7 +134,8 @@ repository's git directory, counts as a route's everywhere above, with no rung, 
 ruling or review, and its gate logs under `<git-common-dir>/dsp-gate/lanes/`.
 
 Every git call of one run shares a 30 s deadline (`HOOK_GIT_SECONDS` in
-dsp_route/common.py); past it a route's command or push is blocked, naming the timeout.
+dsp_route/common.py); past it a command naming git and push, or git's own push, is
+blocked while a route is active, naming the timeout; any other command runs.
 
 Bypass, only on the user's explicit word: DSP_SKIP_PUSH_GUARD=1 in the command skips
 both checks; DSP_SKIP_REVIEW=1 skips only the review. Both reach the hook as environment
@@ -203,6 +205,33 @@ SCRIPT_DEPTH = 3
 PRE_PUSH_FIELDS = 4
 # A line that runs git with a push word after it: a heredoc's text no word holds.
 GIT_PUSH_LINE = re.compile(r"\bgit\b[^\n]*?(?<![\w.$-])push(?![\w(-])")
+# A push spelled out: git, any options of its own, then a subcommand that pushes, as a
+# shell line, as `env -S` escapes it, or as the strings of a list (`["git", "-C", d,
+# "push"]`). `git stash push` is none. A gap and a word share no character, and the
+# options are capped, so no text makes the match backtrack.
+_GAP = r"""(?:[\s,"']|\\[_tnrfv])+"""
+_CHAR = r"""(?:[^\s,"'\\]|\\(?![_tnrfv]))"""
+SPELLED_PUSH = re.compile(
+    rf"""\bgit(?:\.exe)?(?:{_GAP}-{_CHAR}+(?:{_GAP}(?!-){_CHAR}+)?){{0,20}}"""
+    rf"""{_GAP}(?:push|send-pack|http-push)(?![\w(-])"""
+    # git and push as two strings of one line's list, whatever stands between them
+    r"""|["']git(?:\.exe)?["']\s*,(?!\s*\[?\s*["']stash)[^\n]{0,300}?"""
+    r"""["'](?:push|send-pack|http-push)["']"""
+)
+# A pushing subcommand as a word of its own, `${1:-push}`'s default included; not a part
+# of a path, a name or an option's value (`origin/push`, `pre-push`, `a.push(`)
+NAMES_PUSH = re.compile(
+    r"(?:(?<![\w./-])|(?<=:-)|\$\{\w+-)(?:push|send-pack|http-push)(?![\w(-])"
+)
+# git subcommands whose words are a message or a name, never a command
+TAKES_TEXT = frozenset({"commit", "tag", "merge", "notes", "stash"})
+# git as a word of its own or the end of a path; `stash push`, which pushes nothing
+# unless stash is the value of git's option before it (`git -C stash push`)
+GIT_WORD = re.compile(r"(?<![\w.-])git(?:\.exe)?(?![\w/.-])")
+STASH_PUSH = re.compile(
+    r"""(?:(-C|-c|--git-dir|--work-tree|--namespace)["',\s]+)?"""
+    r"""(?<![\w./-])stash["', \t]+push\b"""
+)
 # Variables that point git at another config, which may define an alias.
 CONFIG_HOMES = {"HOME", "XDG_CONFIG_HOME"}
 # Frequent git commands, so an alias lookup runs only for a rare name: git runs no alias
@@ -1238,20 +1267,22 @@ def unalias(
     for _ in range(10):
         if not sub or sub in COMMON or sub in builtins():
             return sub, args, None
+        form = None
         if any(o != "-C" for o, _ in opts):
-            return (
-                sub,
-                args,
-                "git options before an alias (another config or repository)",
-            )
-        if config_env:
-            return sub, args, "a git alias the command's config change may define"
+            form = "git options before an alias (another config or repository)"
+        elif config_env:
+            form = "a git alias the command's config change may define"
+        if form:
+            return sub, args, form
         value = alias(repo, sub)
         if not value:
             return sub, args, None
         if value.startswith("!"):
             return sub, args, f"a shell alias `git {sub}` = `{value}`"
-        split = shlex.split(value)
+        try:
+            split = shlex.split(value)
+        except ValueError:  # an open quote: git refuses the alias, the line goes on
+            return sub, args, f"a git alias git cannot read, `{sub}` = `{value}`"
         sub, args = (split[0] if split else ""), split[1:] + args
     return sub, args, "a git alias loop"
 
@@ -1267,6 +1298,27 @@ def may_push(cmd: Cmd, repo: str | None, *, config_env: bool) -> bool:
         return False
     sub, _, form = unalias(repo, g[1], [], g[0], config_env=config_env)
     return sub in ("push", None) or sub in PACK_PUSHES or bool(form)
+
+
+def _without_stash(text: str) -> str:
+    """Return text with its continued lines joined, as bash does, and no stash push."""
+    return STASH_PUSH.sub(lambda m: m[0] if m[1] else "stash", text.replace("\\\n", ""))
+
+
+def names_push_word(text: str) -> bool:
+    """Return whether text holds a pushing subcommand as a word (`stash push` aside)."""
+    return bool(NAMES_PUSH.search(_without_stash(text)))
+
+
+def shows_push(text: str) -> bool:
+    """Return whether text shows a push: one spelled out, or git and push on one line.
+
+    In any order and with anything between (`git $O push`, `echo push | xargs git`).
+    """
+    text = _without_stash(text)
+    return bool(SPELLED_PUSH.search(text)) or any(
+        GIT_WORD.search(line) and NAMES_PUSH.search(line) for line in text.splitlines()
+    )
 
 
 # The builtins that run a command their words compute
@@ -2014,17 +2066,39 @@ def names_push(
     for w in ws:
         if PUSH_WORD.search(w.expand(env) or w.text):
             return True
-        for sub in FILE_SUB.finditer(w.text):
-            name = _home(sub[1].strip("'\""))
+        for name in _file_subs(w):
             if _basename(name) in written:
                 return True
-            try:
-                with pathlib.Path(here or "", name).open(errors="replace") as f:
-                    if PUSH_WORD.search(f.read(1_000_000)):
-                        return True
-            except (OSError, ValueError):  # missing, or MISSING_DIR's NUL in the path
+            text = _file_text(name, here)
+            if text is None or PUSH_WORD.search(text):
                 return True
     return False
+
+
+def _file_subs(w: Word) -> list[str]:
+    """Return the files a `$(cat f)` or `$(<f)` in w reads."""
+    return [_home(sub[1].strip("'\"")) for sub in FILE_SUB.finditer(w.text)]
+
+
+def _file_text(name: str, here: str | None) -> str | None:
+    """Return what the file name holds, up to a million characters; None if unread."""
+    try:
+        with pathlib.Path(here or "", name).open(errors="replace") as f:
+            return f.read(1_000_000)
+    except (OSError, ValueError):  # missing, or MISSING_DIR's NUL in the path
+        return None
+
+
+def words_show_push(ws: Iterable[Word], env: Env, here: str | None) -> bool:
+    """Return whether ws show a push: their text, values, or a file they read.
+
+    What the guard cannot read shows none.
+    """
+    return any(
+        t is not None and shows_push(t)
+        for w in ws
+        for t in (w.text, w.expand(env), *(_file_text(n, here) for n in _file_subs(w)))
+    )
 
 
 # Builtins that set a variable they name (`export NAME`, `read NAME`, `declare -n
@@ -2532,6 +2606,10 @@ class State:
     seen: Seen
     pushing: bool
     dir: str | None = None
+    # whether text of the command that is not proved data shows a push (shows_push), and
+    # whether any of its text, data or not, has a push word (names_push_word)
+    showing: bool = False
+    naming: bool = False
 
 
 @dataclasses.dataclass
@@ -2541,7 +2619,9 @@ class Push:
     form is set for a push whose target the command does not let the guard read; lone,
     for one that is the whole command (lone_push), the only push the guard checks;
     writes, the files a lone push's redirects write; dash_c, whether git is given its
-    directory by `-C`.
+    directory by `-C`; shown, whether what the walk read shows a push: a git command
+    that pushes, or text that spells one. A part that only may push is not shown, and
+    runs: git's pre-push hook checks what it sends.
     """
 
     dir: str | None
@@ -2553,6 +2633,7 @@ class Push:
     lone: bool = False
     writes: list[str] = dataclasses.field(default_factory=list[str])
     dash_c: bool = False
+    shown: bool = False
 
 
 def _tokens(command: str) -> list[tuple[Word, int, bool]]:
@@ -2684,10 +2765,12 @@ class _Walk:
         self.plain: bool = depth == 0 and plain_first(command, self.found)
         self.fresh: bool = False
         # a child walk (a script, a runner's words, a spawned line) keeps its parent's
-        self.pushing: bool = self.state.pushing or self._pushing(
-            command, self.found, cwd
+        self.pushing: bool = (
+            self._pushing(command, self.found, cwd) or self.state.pushing
         )
         self.state.pushing = self.pushing
+        self.showing: bool = self.state.showing
+        self.state.naming |= names_push_word(text)
 
     def walk(self) -> list[Push]:
         """Return each push the command runs; the state records where it ends."""
@@ -2708,18 +2791,48 @@ class _Walk:
                 ):
                     # in a directory a value the walk does not know chose: any one
                     self.pushes.append(Push(dir=None))
-                if isinstance(c, Opaque):
-                    self._opaque(c)
-                else:
-                    self._command(c)
+                self._walk_part(c)
         self.state.dir = shell = self.stack[0][0]
         for p in self.pushes:
+            p.shown |= self.showing
             p.lone, p.writes = self.lone, self.writes
             if p.dash_c and p.writes:
                 # the shell opens a redirect's file where it runs, not in git's `-C`
                 p.lone = p.lone and shell is not None
                 p.writes = [str(pathlib.Path(shell or "", _home(t))) for t in p.writes]
         return self.pushes
+
+    def _walk_part(self, c: Cmd | Opaque) -> None:
+        """Walk one part, and mark its pushes shown when the part itself says push.
+
+        Whatever branch read it as a push it only may be: its words, values and files
+        decide in one place.
+        """
+        here, env, _ = self.stack[-1]
+        n, before = len(self.pushes), dict(env)
+        if isinstance(c, Opaque):
+            self._opaque(c)
+        else:
+            self._command(c)
+        unshown = [p for p in self.pushes[n:] if not p.shown]
+        if unshown and self._says_push(c, here, before):
+            for p in unshown:
+                p.shown = True
+
+    def _says_push(self, c: Cmd | Opaque, here: str | None, env: Env) -> bool:
+        """Whether the words of part c, or the file fed to it, show a push.
+
+        Not a git command that only reads or takes a message (`git commit -m '…'`).
+        """
+        g = git_args(c) if isinstance(c, Cmd) else None
+        if g and (g[1] in RUNNER_READS or g[1] in TAKES_TEXT):
+            return False
+        if words_show_push(c.words, env, here):
+            return True
+        if not isinstance(c, Cmd) or not c.fed:
+            return False
+        text = read_script(resolved(c.fed, env, ifs=self.seen.ifs), here)
+        return text is not None and shows_push(text)
 
     def _pushing(self, command: str, found: Sequence[Event], cwd: str | None) -> bool:
         """Return whether a push word sits in text of command that is not proved data.
@@ -2747,6 +2860,7 @@ class _Walk:
             if top not in blank and not (top in run and w.source != command)
         ]
         decoded += [w.text for line in spawned for w in words(line)]
+        self.state.showing |= shows_push(text) or shows_push(" ".join(decoded))
         return "push" in decoded or bool(GIT_PUSH_LINE.search(text))
 
     def _dispatch(self, cmd: Cmd, here: str | None) -> str:
@@ -2772,6 +2886,17 @@ class _Walk:
         )
         return next((run for run, test in tests if test()), "none")
 
+    def _git_dir(self, opts: GitOptions, here: str | None, env: Env) -> str | None:
+        """Return the directory git's `-C` options leave it in; None when unread.
+
+        A bare `-C` is a usage error: git runs nothing.
+        """
+        for opt, value in opts:
+            if opt == "-C":
+                to = value and value_of(value, env, ifs=self.seen.ifs)
+                here = cd(here, to, self.made) if value else MISSING_DIR
+        return here
+
     def _git_reads(
         self,
         parsed: tuple[GitOptions, str | None, list[Word]],
@@ -2782,11 +2907,7 @@ class _Walk:
     ) -> bool:
         """Return whether a git command runs nothing _git records (git_reads)."""
         opts, sub, args = parsed
-        repo = here
-        for opt, value in opts:
-            if opt == "-C":
-                to = value and value_of(value, env, ifs=self.seen.ifs)
-                repo = cd(repo, to, self.made) if value else MISSING_DIR
+        repo = self._git_dir(opts, here, env)
         sub, texts, form = unalias(
             repo, sub, [w.text for w in args], opts, config_env=config_env
         )
@@ -3011,6 +3132,7 @@ class _Walk:
             self.pushes.extend(walk(text, here, self.depth + 1, inner))
         # a prefix holds while the sourced file runs; a value the file set itself stays
         if sourced:
+            self.state.naming |= inner.naming
             for n, (was, old) in before.items():
                 if n in env and env[n] == pre[n]:
                     if not was:
@@ -3094,9 +3216,10 @@ class _Walk:
         if not pushes and (program := _computed_program(cmd.words[0])):
             return program
         if pushes or self._hidden(cmd.words[0], env):
-            self.pushes.append(
-                Push(dir=here, form="a command name the command computes")
-            )
+            # read as git's, the words after the name push (`$G -C d push`)
+            shown = self._git_pushes([literal("git"), *cmd.words[1:]], here)
+            form = "a command name the command computes"
+            self.pushes.append(Push(dir=here, form=form, shown=shown))
         return None
 
     def _command(self, c: Cmd) -> None:
@@ -3223,8 +3346,15 @@ class _Walk:
             head = [w for w in head if id(w) not in dirs]
         split = any(not w.static and _unquoted(w) for w in head)
         if split:
+            # with a push word on the line, what the walk cannot read of git's own words
+            # is where that push goes; a `-C` value alone hides no subcommand
+            dirs = [id(v) for o, v in opts if o == "-C"]
+            computed = any(not w.static and id(w) not in dirs for w in head)
+            shown = (computed and self.state.naming) or self._git_pushes(
+                cmd.words, here
+            )
             form = "a git subcommand the command computes"
-            self.pushes.append(Push(dir=here, form=form))
+            self.pushes.append(Push(dir=here, form=form, shown=shown))
         return split
 
     def _bodies(self, cmd: Cmd, here: str | None, env: Env) -> None:
@@ -3295,6 +3425,61 @@ class _Walk:
             env["OLDPWD"] = here if moved_to else None
         self.stack[-1] = (new, env, failed)
 
+    def _sub_pushes(self, repo: str | None, sub: str | None) -> bool:
+        """Whether git's subcommand sub pushes in repo, itself or by an alias it reads.
+
+        A shell alias (`!…`) is walked as the command line it is.
+        """
+        if sub is None:
+            return False
+        name, _, form = unalias(repo, sub, [], [], config_env=False)
+        if name in ("push", *PACK_PUSHES):
+            return True
+        body = alias(repo, name) if form and name else None
+        if not body or self.depth >= SCRIPT_DEPTH:
+            return False
+        state = self._child(self.stack[-1][1], {})
+        found = walk(body.removeprefix("!"), repo, self.depth + 1, state)
+        return any(p.shown for p in found)
+
+    def _git_pushes(self, ws: Sequence[Word], here: str | None) -> bool:
+        """Whether ws are a git command that pushes (_sub_pushes)."""
+        g = git_args(Cmd([], list(ws)))
+        if g is None:
+            return False
+        repo = self._git_dir(g[0], here, self.stack[-1][1])
+        # an alias of an unread directory may still be the user's, read from here
+        return self._sub_pushes(here if repo is None else repo, g[1])
+
+    def _through_shows(self, cmd: Cmd, here: str | None, *, git: bool) -> bool:
+        """Whether a push shows in what cmd runs through another command.
+
+        A push word on a line where it runs git, a git command that pushes among its
+        words, or a script file they name.
+        """
+        ws = cmd.words[1:]
+        if (git and self.state.naming) or any(
+            self._git_pushes(ws[i:], here) for i in range(len(ws))
+        ):
+            return True
+        if self.depth >= SCRIPT_DEPTH:
+            return False
+        starts = (
+            i
+            for i, w in enumerate(ws)
+            if w.static
+            and (_basename(w.text) in SHELLS or run_script(w, here) is not None)
+        )
+        lines = (
+            shlex.join(w.text for w in itertools.takewhile(lambda w: w.static, ws[i:]))
+            for i in starts
+        )
+        return any(
+            q.shown
+            for t in lines
+            for q in walk(t, here, self.depth + 1, self._child(self.stack[-1][1], {}))
+        )
+
     def _through(self, cmd: Cmd, here: str | None, *, config_env: bool) -> None:
         """Record a push a command runs through another (`sudo`, `xargs`, …)."""
         rest = " ".join(cmd.argv[1:])
@@ -3311,14 +3496,17 @@ class _Walk:
             or (git_at and self.pushing)
             or self._splits(cmd.words[1:])
         ):
-            self.pushes.append(Push(dir=here, form=f"a push run through `{cmd.name}`"))
+            form = f"a push run through `{cmd.name}`"
+            shown = self._through_shows(cmd, here, git=git_at is not None)
+            self.pushes.append(Push(dir=here, form=form, shown=shown))
         elif not runner_proven(
             cmd if self.pushing else find_reads(cmd, self.stack[-1][1])
         ):
             # input the guard cannot see may make any git but a reading one push (`cat f
             # | xargs git`), and so may a shell body that runs what it computes (`eval`)
             form = f"what `{cmd.name}` runs, which may be a push"
-            self.pushes.append(Push(dir=here, form=form))
+            shown = self._through_shows(cmd, here, git=git_at is not None)
+            self.pushes.append(Push(dir=here, form=form, shown=shown))
 
     def _runner(
         self, cmd: Cmd, here: str | None, program: str, *, elsewhere: bool
@@ -3352,14 +3540,22 @@ class _Walk:
             fed = read_script(resolved(cmd.fed, env, ifs=self.seen.ifs), here)
             texts += [fed] if fed else []
         pre = {n: v.expand(env) for n, v in cmd.assigns}
-        if (
+        unread = (
             self.pushing
             or names_push([w for w in ws if not w.static], env, here, self.named)
             or (cmd.fed is not None and fed is None and self._hidden(cmd.fed, env))
             or self._splits(ws)
-            or any(walk(t, here, self.depth + 1, child()) for t in texts)
-        ):
-            self.pushes.append(Push(dir=here, form=f"a push run through `{program}`"))
+        )
+        found = shown = False
+        # a line that shows a push shows it whatever the child walks find
+        for t in () if unread and self.showing else texts:
+            pushes = walk(t, here, self.depth + 1, child())
+            found = found or bool(pushes)
+            if shown := any(q.shown for q in pushes):
+                break
+        if unread or found:
+            form = f"a push run through `{program}`"
+            self.pushes.append(Push(dir=here, form=form, shown=shown))
 
     def _git(
         self,
@@ -3372,27 +3568,27 @@ class _Walk:
     ) -> None:
         """Record a push a git command runs, itself or through an alias."""
         opts, sub, args = parsed
-        repo = here
+        repo = self._git_dir(opts, here, env)
         for opt, value in opts:
-            if opt == "-C":
-                # a bare `-C` is a usage error: git runs nothing
-                to = value and value_of(value, env, ifs=self.seen.ifs)
-                repo = cd(repo, to, self.made) if value else MISSING_DIR
-                if (
-                    value
-                    and to is None
-                    and self._hidden(value, env)
-                    and sub not in GIT_BUILTINS
-                ):
-                    # unread only for a value the walk does not know: any repository,
-                    # where a push or an alias its config defines runs
-                    self.pushes.append(Push(dir=None))
+            if (
+                opt == "-C"
+                and value
+                and value_of(value, env, ifs=self.seen.ifs) is None
+                and self._hidden(value, env)
+                and sub not in GIT_BUILTINS
+            ):
+                # unread only for a value the walk does not know: any repository,
+                # where a push or an alias its config defines runs
+                self.pushes.append(Push(dir=None))
         sub, texts, form = unalias(
             repo, sub, [w.text for w in args], opts, config_env=config_env
         )
         if form or sub is None:
             form = form or "a git subcommand the command computes"
-            self.pushes.append(Push(dir=repo, form=form))
+            # the push the line names, or one an alias of this repository runs, whatever
+            # config or option the command gives git beside it
+            shown = self.state.naming or self._sub_pushes(repo, sub)
+            self.pushes.append(Push(dir=repo, form=form, shown=shown))
         elif sub == "push":
             self.pushes.append(
                 Push(
@@ -3402,11 +3598,12 @@ class _Walk:
                     git_env=git_env,
                     pushd=self.seen.pushd,
                     dash_c=any(o == "-C" for o, _ in opts),
+                    shown=True,
                 )
             )
         elif sub in PACK_PUSHES:
             form = f"`git {sub}`, a push git's pre-push hook does not see"
-            self.pushes.append(Push(dir=repo, form=form))
+            self.pushes.append(Push(dir=repo, form=form, shown=True))
         elif program := git_runner(sub, texts):
             ws = [literal(t) for t in ["git", *texts]]
             # each submodule is its own repository, with a local config of its own
@@ -3442,7 +3639,7 @@ def walk(
         return _Walk(command, cwd, depth, state).walk()
     except RecursionError as e:
         found = _flat_push(command, cwd, readings=isinstance(e, TooManyReadingsError))
-        return [] if found is None else [Push(dir=cwd, form=found)]
+        return [] if found is None else [Push(dir=cwd, form=found, shown=True)]
 
 
 def _flat_push(command: str, cwd: str | None, *, readings: bool) -> str | None:
@@ -3924,7 +4121,7 @@ class Guard:
         hook where it is installed, unless `--no-verify` skips it, else here by its
         refspecs. Any other push is held.
         """
-        if p.dir == MISSING_DIR:
+        if p.dir == MISSING_DIR or not p.shown:
             return
         form = _held_form(p)
         if not (marker := self.marker(p, held=bool(form))):
@@ -4447,11 +4644,21 @@ def _ask(*, bypass: bool, passes: Sequence[str] = ()) -> None:
     )
 
 
+def may_name_push(command: str) -> bool:
+    r"""Return whether a command the guard could not read has git and a push word in it.
+
+    With its quotes and backslashes dropped (`g\it p"us"h`), on any of its lines: wider
+    than shows_push, since nothing else will read the command.
+    """
+    text = re.sub(r"""["'\\]""", "", command.replace("\\\n", ""))
+    return bool(GIT_WORD.search(text) and NAMES_PUSH.search(text))
+
+
 def _bash_hook() -> int:
     """Run as the PreToolUse:Bash hook on the event on stdin; a held push exits 2.
 
     Its git calls share one deadline (HOOK_GIT_SECONDS): past it, while a route is
-    active, the command is blocked whatever its words; with none it passes.
+    active, a command that names git and push is blocked; any other passes.
     """
     try:
         event = _json_object(sys.stdin.read())
@@ -4461,7 +4668,9 @@ def _bash_hook() -> int:
         with common.git_deadline(common.HOOK_GIT_SECONDS):
             return _bash_event(event)
     except common.GitDeadlineError as e:
-        if not active_route():
+        given = event.get("tool_input")
+        given = cast("dict[str, object]", given) if isinstance(given, dict) else {}
+        if not may_name_push(str(given.get("command"))) or not active_route():
             return 0
         print(
             f"[push_guard] {e} — git took longer than {common.HOOK_GIT_SECONDS:g} s "
@@ -4515,7 +4724,7 @@ def _bash_event(event: Mapping[str, object]) -> int:
     except common.GitDeadlineError:
         raise
     except Exception as e:  # noqa: BLE001 — a hook that exits 1 lets the push through
-        if active_route() and re.search(r"push|git|\\", command):
+        if may_name_push(command) and active_route():
             print(
                 f"[push_guard] the guard failed on this command ({type(e).__name__}: "
                 f"{e}) while a decision-spec-plan route is active — BLOCKED. "

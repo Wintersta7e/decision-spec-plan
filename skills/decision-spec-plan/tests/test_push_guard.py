@@ -57,8 +57,8 @@ SHIM = "import os, time\ntime.sleep(float(os.environ.get('SHIM_SLEEP', '0')))\n"
 OUTSIDE = tempfile.gettempdir()  # a cwd in no repository
 DETECTION_ROWS = 5  # the hooks directories hook_installed is asked about
 REPRODUCED_ROWS = 7  # the forms the reader once passed unread, per host shape
-RUNNER_ROWS = 14  # the runner pushes held as a form
-RUNNER_PASS = 9  # the same programs on no push
+RUNNER_ROWS = 11  # the runner pushes held as a form
+RUNNER_PASS = 12  # the same programs on no push
 
 
 class GuardNoGateLog(support.Route):
@@ -512,17 +512,24 @@ class GuardGateLogs(support.Route):
         _ = g(0, repo, "git log -1 --oneline && git status --short")
         _ = self.git("-C", repo, "config", "--unset", "alias.pu")
         _ = self.git("-C", repo, "config", "--unset", "alias.sp")
-        # any shell alias runs anything; a config the command points at may define one
+        # a shell alias that spells no push, or one a config the guard does not read may
+        # define: it runs, and git's pre-push hook checks what it pushes
         _ = self.git("-C", repo, "config", "alias.st", "!true")
-        _ = g(2, repo, "git st")
+        _ = g(0, repo, "git st")
         _ = self.git("-C", repo, "config", "--unset", "alias.st")
         _ = self.write(self.T / "h/.gitconfig", "[alias]\n\tp = push\n")
-        _ = g(2, wt, f"git -c include.path={root}/h/.gitconfig p origin feature")
-        _ = g(2, wt, f"HOME={root}/h git p origin feature")
-        _ = g(2, wt, f"export XDG_CONFIG_HOME={root}/h; git p origin feature")
-        # another repository's config (`--git-dir`), or one the command writes first
+        _ = g(0, wt, f"git -c include.path={root}/h/.gitconfig p origin feature")
+        _ = g(0, wt, f"HOME={root}/h git p origin feature")
+        # ...but this repository's own config is read, whatever else may define it
+        _ = self.git("-C", repo, "config", "alias.pr", "push")
+        _ = g(2, wt, f"HOME={root}/h git pr origin feature")
+        _ = g(2, wt, "sudo git pr origin feature")
+        _ = self.git("-C", repo, "config", "--unset", "alias.pr")
+        _ = g(0, wt, f"export XDG_CONFIG_HOME={root}/h; git p origin feature")
+        # another repository's config (`--git-dir`) is not read either; one the command
+        # writes names the push, and holds
         _ = self.git("-C", repo, "config", "alias.p2", "push")
-        _ = g(2, OUTSIDE, f"git --git-dir={repo}/.git p2 origin feature")
+        _ = g(0, OUTSIDE, f"git --git-dir={repo}/.git p2 origin feature")
         _ = self.git("-C", repo, "config", "--unset", "alias.p2")
         _ = g(2, wt, "git config alias.p3 push && git p3 origin feature")
         _ = g(
@@ -563,7 +570,8 @@ class GuardGateLogs(support.Route):
         _ = g(2, wt, "G=git; $G push origin feature")
         _ = g(2, wt, "P=push; git $P origin feature")
         _ = g(2, repo, "P=push; git $P origin main")
-        _ = g(2, wt, "git $UNSET_DSP_X origin feature")
+        # one no value names, on a line with no push word, runs
+        _ = g(0, wt, "git $UNSET_DSP_X origin feature")
         _ = g(2, wt, "git $'push' origin feature")
         _ = g(2, wt, r"git $'\x70ush' origin feature")
         _ = g(2, wt, 'git $"push" origin feature')
@@ -578,7 +586,8 @@ class GuardGateLogs(support.Route):
         _ = g(2, wt, "X='git push origin feature'; eval \"$X\"")
         _ = g(2, wt, "echo 'git push origin feature' | bash")
         _ = g(2, wt, "bash <<EOF\ngit push origin feature\nEOF")
-        _ = g(2, wt, "source ./push.sh")
+        # a script there is none of to read spells no push, whatever its name
+        _ = g(0, wt, "source ./push.sh")
         _ = g(0, wt, "bash -c 'git log -1' && echo pushed")
 
     def test_scripts(self) -> None:
@@ -785,14 +794,14 @@ class GuardGateLogs(support.Route):
         _ = g(2, repo, f'sh -c "$(cat {root}/scripts/pm.sh)"')
         _ = g(2, repo, f'bash -c "$(<{root}/scripts/pm.sh)"')
         _ = g(0, repo, f'sh -c "$(cat {root}/scripts/build.sh)"')
-        # one the command writes first, or one the guard cannot read, may hold anything
+        # one the command writes first, or one the guard cannot read, shows no push
         _ = g(
-            2,
+            0,
             repo,
             f"printf 'echo hi\\\\n' >{root}/scripts/gen.sh; "
             f'sh -c "$(cat {root}/scripts/gen.sh)"',
         )
-        _ = g(2, repo, f'sh -c "$(cat {root}/scripts/no-such.sh)"')
+        _ = g(0, repo, f'sh -c "$(cat {root}/scripts/no-such.sh)"')
 
     def test_prefixes_refspecs_and_logs(self) -> None:
         """Prefixes, refspecs and odd gate logs, each read as git and gate.py mean."""
@@ -1011,11 +1020,6 @@ class RunnerForms(support.Route):
             ("git bisect run git push origin main", "git bisect run"),
             ("sudo -Eu root bash f", "sudo"),
             ("sudo bash < f", "sudo"),
-            # another user's, host's or runner's config may define the alias
-            ("sudo -u bob git p origin main", "sudo"),
-            ("ssh h git p origin main", "ssh"),
-            # each submodule's own config may define the alias
-            ("git submodule foreach git p origin main", "git submodule foreach"),
         ]
         for cmd, program in held:
             r = self.guard(HELD, repo, cmd)
@@ -1031,6 +1035,10 @@ class RunnerForms(support.Route):
             "python3 -c 'print(1)'",
             "cat f2 | bash",
             "sudo bash < f2",
+            # another user's, host's or submodule's config may define the alias, unseen
+            "sudo -u bob git p origin main",
+            "ssh h git p origin main",
+            "git submodule foreach git p origin main",
         ]
         for cmd in passing:
             _ = self.guard(0, repo, cmd)
@@ -1119,22 +1127,20 @@ class RunnerForms(support.Route):
             "git fetch-pack --exec=git-upload-pack .",
             "xargs git log --grep=send-pack",
             "xargs rg send-pack",
+            # its input may name another `--exec` program: none is shown
+            "xargs git fetch-pack --exec=git-upload-pack .",
         ):
             _ = self.guard(0, repo, cmd)
-        # a runner runs unheld only a git subcommand that never runs a command or a
-        # push: fetch-pack runs its `--exec` program, so input may change what it runs
-        _ = self.guard(HELD, repo, "xargs git fetch-pack --exec=git-upload-pack .")
 
 
 class FedUnproven(support.Route):
-    """A shell's stdin not shown to be a file is held unread, as before it was read."""
+    """A shell's stdin not shown to be a file: held where the line spells a push."""
 
     def test_forms(self) -> None:
-        """A second stdin, a redefined `cat` or a chained alias is held (AC-P13-2-3).
+        """A second stdin or a redefined `cat` that spells a push is held (AC-P13-2-3).
 
-        So is a file fed to a shell beside anything else in the command, or in a script
-        another command runs: what runs first (a sourced file, a trap, a prompt
-        command, an exported function) may define `cat` or the shell, unseen.
+        What runs before a fed shell (a sourced file, a trap, a prompt command) may
+        define `cat` or the shell unseen: the line shows no push, and runs.
         """
         repo = self.R
         for name, text in (
@@ -1150,6 +1156,10 @@ class FedUnproven(support.Route):
             'alias cat="echo git push --all"; cat safe.sh | bash',
             'shopt -s expand_aliases; alias a="b "; alias b="git"; a push --all',
             "cat() { echo git push --all; }; export -f cat; bash run.sh",
+        ]
+        for cmd in held:
+            _ = self.guard(HELD, repo, cmd)
+        unseen = [
             "source defs.sh; cat safe.sh | bash",
             ". defs.sh; bash < safe.sh",
             'eval "source defs.sh"; bash < safe.sh',
@@ -1165,8 +1175,8 @@ class FedUnproven(support.Route):
             "PROMPT_COMMAND='source defs.sh'; cat safe.sh | bash",
             "bash run.sh",
         ]
-        for cmd in held:
-            _ = self.guard(HELD, repo, cmd)
+        for cmd in unseen:
+            _ = self.guard(0, repo, cmd)
         for cmd in (
             "bash < safe.sh",
             "cat safe.sh | bash",
@@ -1339,13 +1349,10 @@ class PushWordFlow(support.Route):
             self.pushes(cmd)
 
     def test_runner_filled_subcommand(self) -> None:
-        """A runner whose input the guard cannot see runs only a proven program.
+        """A runner fed input the guard cannot see runs, unless the line spells a push.
 
-        Every option from the runner's own table, then a static program word that is
-        no replace-string: git with a static subcommand that never runs a command or a
-        push (no git option but `-C <dir>` or `--no-pager` before it), or a program
-        that is no git, shell, interpreter, runner or wrapper. A shell's body is never
-        read: the input may write its code.
+        Some of these push when run: the push word is in a file, which git's own
+        pre-push hook answers for. An action the line itself writes is held.
         """
         for repo in (self.R, self.FREE):
             f = self.write(repo / "f", "push\n")
@@ -1354,7 +1361,7 @@ class PushWordFlow(support.Route):
             line = self.write(repo / "e", "git push origin main\n")
             code = self.write(repo / "s", "x; git push origin main\n")
             self.addCleanup(self.rm, f, whole, prog, line, code)
-        held = [
+        unseen = [
             "cat f | xargs -I{} git {} origin main",
             "xargs -a f -I{} git {} origin main",
             "xargs -I{} git {} origin main < f",
@@ -1367,7 +1374,7 @@ class PushWordFlow(support.Route):
             "xargs -I{} sh -c 'git {} origin main' < f",
             "xargs -I{} bash -c 'git $(cat f) origin main' < f",
         ]
-        unrun = [
+        other = [
             "xargs git submodule foreach < f",
             "xargs git rebase -x < f",
             "xargs git bisect run < f",
@@ -1390,9 +1397,6 @@ class PushWordFlow(support.Route):
             'find . "$E" sh x \\;',
             "E=-exec; find $E sh x \\;",
             "A='x -exec sh x ;'; find . -name $A",
-            "A='-exec git push origin main ;'; find . $A",
-            "A='. -exec git push origin main ;'; find $A",
-            "A='. -exec git push origin main ;'; B=$A; find $B",
             "find $S -exec bash {} +",
             "xargs --repl={} git {} origin main < f",
             "xargs -I og git log < f",
@@ -1403,20 +1407,28 @@ class PushWordFlow(support.Route):
             "xargs git grep < f",
         ]
         # a wrapper, a shell or a program the input names may run what the input says
-        held += [
+        unseen += [
             "xargs /usr/bin/env git < g",
             "xargs -I{} /usr/bin/env git {} origin main < f",
             "xargs /usr/bin/nice git < g",
             'xargs sh -c \'"$0" "$@"\' git < g',
             "xargs -I{} sh -c 'c=git; $c {} origin main' < f",
+        ]
+        for cmd in unseen + other:
+            _ = self.guard(0, self.R, cmd)
+        for cmd in unseen:
+            self.pushes(cmd)
+        for cmd in (
+            "A='-exec git push origin main ;'; find . $A",
+            "A='. -exec git push origin main ;'; find $A",
+            "A='. -exec git push origin main ;'; B=$A; find $B",
+            "find . -exec sh -c 'git push origin main' \\;",
+            "xargs git push origin < f",
             "xargs env < e",
             "xargs -I{} sh -c 'echo {}' < s",
-        ]
-        for cmd in held + unrun:
-            r = self.guard(HELD, self.R, cmd)
-            self.ok(f"{cmd}: named", "runs, which may be a push" in r.out, r.out)
-        for cmd in held:
-            self.pushes(cmd)
+            "xargs -I{} sh -c 'git push origin {}' < f",
+        ):
+            _ = self.guard(HELD, self.R, cmd)
         for cmd in (
             "cat f | xargs -I{} git log {}",
             "xargs git show < f",
@@ -1439,21 +1451,21 @@ class PushWordFlow(support.Route):
             _ = self.guard(0, self.R, cmd)
 
     def test_nested_runner(self) -> None:
-        """A runner nested in another runner's words runs only a proven program.
-
-        `flock`, `unshare` or `watch` pass their words on unread; an xargs, find or
-        parallel among them is proved by its own table, or the line is held.
-        """
+        """A runner nested in another runner's words is held for a push it spells."""
         f = self.write(self.R / "f", "push\n")
         self.addCleanup(self.rm, f)
+        _ = self.git("-C", self.R, "config", "alias.pu", "push")
+        self.addCleanup(self.git, "-C", self.R, "config", "--unset", "alias.pu")
+        for cmd in (
+            "xargs git pu origin < f",
+            "flock /tmp/l xargs git push origin < f",
+            "unshare -r find . -exec env git push origin main ;",
+        ):
+            _ = self.guard(HELD, self.R, cmd)
         for cmd in (
             "flock /tmp/l xargs -I{} {} origin main < f",
             "flock /tmp/l xargs env < f",
             "unshare -r find . -exec env {} +",
-        ):
-            r = self.guard(HELD, self.R, cmd)
-            self.ok(f"{cmd}: named", "runs, which may be a push" in r.out, r.out)
-        for cmd in (
             "flock /tmp/l make check",
             "watch git status",
             "flock /tmp/l xargs rm -f < f",
@@ -1504,10 +1516,6 @@ class PushWordFlow(support.Route):
             # a shell runs a list as `sh -c <first> <rest>`: the first is a line
             (
                 "python3 -c 'import subprocess;"
-                ' subprocess.run(["git $(printf pu)sh origin main"], shell=True)\''
-            ),
-            (
-                "python3 -c 'import subprocess;"
                 ' subprocess.run(["git pu" "sh origin main", "x"], shell=True)\''
             ),
             (
@@ -1539,12 +1547,9 @@ class PushWordFlow(support.Route):
                 ' subprocess.run(c)"'
             ),
             # a data part whose output reaches one that runs
-            "echo push | tee x | sh",
             "{ echo git push origin main; } | sh",
             "echo $(echo git push origin main) | sh",
             "echo 'git push origin main' | # x\nsh",
-            # after a command name the line computes, no part is proved data
-            "X=$(ls); $X; echo push",
             # a file a data part writes, which a runner or a script then runs
             "echo 'git push origin main' > r.sh && wsl.exe bash r.sh",
             "echo 'git push origin main' > s.sh; ./s.sh",
@@ -1556,6 +1561,17 @@ class PushWordFlow(support.Route):
         assert rows
         for cmd in rows:
             _ = self.guard(HELD, self.R, cmd)
+        # joined from pieces inside a program, or no git command at all: none is shown
+        for cmd in (
+            (
+                "python3 -c 'import subprocess;"
+                ' subprocess.run(["git $(printf pu)sh origin main"], shell=True)\''
+            ),
+            "echo push | tee x | sh",
+            # after a command name the line computes, no part is proved data
+            "X=$(ls); $X; echo push",
+        ):
+            _ = self.guard(0, self.R, cmd)
 
     def test_split_unquoted_values(self) -> None:
         """An unquoted value bash splits, or splits on a changed IFS, is not one word.
@@ -1575,7 +1591,7 @@ class PushWordFlow(support.Route):
             self.pushes(cmd.format(repo=self.FREE))
         # a value read whole where bash reads it so; none once the line names IFS
         _ = self.guard(0, self.R, "P=status; git $P")
-        _ = self.guard(HELD, self.R, 'IFS=: ; P=status; git "$P" && git log -1')
+        _ = self.guard(0, self.R, 'IFS=: ; P=status; git "$P" && git log -1')
 
     def test_split_value(self) -> None:
         """AC-P14-3-25: an unquoted static value is split into words as bash splits it.
@@ -1685,7 +1701,6 @@ class PushWordFlow(support.Route):
             "P=status; read P <<< push; git $P origin main",
             "P=status; printf -v P push; git $P origin main",
             "P=status; declare -n P=Q; Q=push; git $P origin main",
-            'P=status; source "$(echo setp)"; git $P origin main',
             "D=/; read D <<< {repo}; cd $D && git push origin main",
             'D=/; read D <<< {repo}; git -C "$D" push origin main',
         ]
@@ -1693,8 +1708,11 @@ class PushWordFlow(support.Route):
             _ = self.guard(HELD, self.R, cmd.format(repo=self.R))
         for cmd in rows:
             self.pushes(cmd.format(repo=self.FREE))
-        # set only by assignments, a value is read; none after a sourced file
+        # set only by assignments, a value is read
         _ = self.guard(0, self.R, "P=log; P=status; git $P && git log -1")
+        # set by a file the walk does not read, on a line with no push word: it runs
+        _ = self.guard(0, self.R, 'P=status; source "$(echo setp)"; git $P origin main')
+        # ...but a file it reads counts as the line's own words
         _ = self.guard(HELD, self.R, 'source ./setp; P=status; git "$P"')
 
     def test_ifs_unseen(self) -> None:
@@ -1703,7 +1721,8 @@ class PushWordFlow(support.Route):
         IFS or any variable a computed name, a nameref, `eval` or a sourced file may
         set: an unquoted value in git's or a runner's words, an option's value included,
         may split into push, and no value, script or directory read through one is
-        known. Each pushes when bash runs it, so each is held.
+        known. Held where the line has a push word of its own; the rest runs, though
+        some push: git's own pre-push hook answers for those.
         """
         d = self.T / "ifs-ship"
         _ = self.write(d / "ship.sh", "git push origin main\n")
@@ -1711,7 +1730,7 @@ class PushWordFlow(support.Route):
         _ = self.write(d / "back.sh", "cd ../free && git push origin main\n")
         for repo in (self.R, self.FREE):
             self.addCleanup(self.rm, self.write(repo / "setifs", "IFS=x\n"))
-        held = [
+        unseen = [
             "IFS=x; P='a=bxpush'; git -c $P status",
             "v=IFS; printf -v \"$v\" x; P='a=bxpush'; git -c $P status",
             "v=IFS; read -r \"$v\" <<< x; P='a=bxpush'; git -c $P status",
@@ -1722,12 +1741,10 @@ class PushWordFlow(support.Route):
             "source ./setifs; P='a=bxpush'; git -c $P status",
             "IFS=x; P='a=bxpush'; sudo git -c $P status",
             "IFS=x; P='pushxoriginxmain'; sudo git $P",
-            "HOME='-c a=b push'; git ~",
         ]
+        held = ["HOME='-c a=b push'; git ~"]
         # names written unseen: held whether or not a static value splits
         pushing = [
-            "v=IFS; printf -v \"$v\" x; P='a.b=cxpush'; git -c $P origin main",
-            "source ./setifs; P='a.b=cxpush'; git -c $P origin main",
             "P='-c a=b'; declare \"-n\" r=P; r='push origin main'; git $P",
             "P='-c a=b'; declare -\\n r=P; r='push origin main'; git $P",
             "P='-c a=b'; declare -n r=P; r='push origin main'; git $P",
@@ -1736,6 +1753,10 @@ class PushWordFlow(support.Route):
             "P='-c a=b'; n=P; printf -v \"$n\" 'push origin main'; git $P",
             "P='-c a=b'; n=P; read -r \"$n\" <<< 'push origin main'; git $P",
             "P='-c a=b'; n=P; eval \"$n='push origin main'\"; git $P",
+        ]
+        unseen_pushing = [
+            "v=IFS; printf -v \"$v\" x; P='a.b=cxpush'; git -c $P origin main",
+            "source ./setifs; P='a.b=cxpush'; git -c $P origin main",
             # a script or directory read through such a value
             "IFS=: ; S={d}; bash $S/ship.sh",
             "IFS=: ; S={d}; . $S/ship.sh",
@@ -1745,10 +1766,12 @@ class PushWordFlow(support.Route):
             "D=/; read D <<< {d}; cd $D && bash back.sh",
             "cd {d}; source ./unread.sh; bash back.sh",
         ]
-        pushing = [cmd.format(d=d) for cmd in pushing]
+        unseen_pushing = [cmd.format(d=d) for cmd in unseen_pushing]
         for cmd in [*held, *pushing]:
             _ = self.guard(HELD, self.R, cmd)
-        for cmd in pushing:
+        for cmd in [*unseen, *unseen_pushing]:
+            _ = self.guard(0, self.R, cmd)
+        for cmd in [*pushing, *unseen_pushing]:
             self.pushes(cmd)
         for cmd in (
             "P='a=b'; git -c $P status",
@@ -1761,8 +1784,8 @@ class PushWordFlow(support.Route):
 
         A builtin (`builtin read`, `read -a`, `printf -vP`, `wait -p`), arithmetic in
         `[[`, a `${` offset or a subscript, `$_` and `$PWD`: each sets a value the walk
-        would read otherwise. Each pushes or may, so each is held; a line of plain
-        assignments, external commands and quiet builtins keeps its values.
+        would read otherwise. Held where the line has a push word of its own; a line of
+        plain assignments, external commands and quiet builtins keeps its values.
         """
         _ = self.git("-C", self.FREE, "branch", "-f", "status")
         self.addCleanup(self.git, "-C", self.FREE, "branch", "-D", "status")
@@ -1782,6 +1805,10 @@ class PushWordFlow(support.Route):
         ]
         held = [
             "P='a=b'; read -aP <<< 'a=b push'; git -c $P status",
+        ]
+        for cmd in [*pushing, *held]:
+            _ = self.guard(HELD, self.R, cmd)
+        for cmd in (
             "P='a=b'; sleep 0 & wait -p P; git -c $P status",
             "P='a=b'; command printf -v P 'a=bxpush'; IFS=x; git -c $P status",
             "v=IFS; [[ 1 -eq $v=1 ]]; P='a=b1push'; git -c $P status",
@@ -1789,9 +1816,8 @@ class PushWordFlow(support.Route):
             "v=IFS; a[$v=1]=0; P='a=b1push'; git -c $P status",
             # any builtin that is not quiet leaves every value unknown
             "read -r x < f; P='a=b'; git -c $P status",
-        ]
-        for cmd in [*pushing, *held]:
-            _ = self.guard(HELD, self.R, cmd)
+        ):
+            _ = self.guard(0, self.R, cmd)
         for cmd in pushing:
             self.pushes(cmd)
         # the hook's own `$_` and `$PWD` are not the shell's once a command or a `cd`
@@ -1810,16 +1836,20 @@ class PushWordFlow(support.Route):
             _ = self.guard(0, self.R, cmd)
 
     def test_unknown_target_holds_only_a_push_from_it(self) -> None:
-        """A `cd` or `-C` into a directory no value names holds only what may push.
+        """A `cd` or `-C` into a directory no value names holds only a push from it.
 
-        Push, a computed subcommand, one no git builtin names (an alias resolves from
-        that repository's config), or a later part that runs there; a git builtin
-        outside the push family reads the same whatever the repository.
+        A computed subcommand, an alias of that repository, or a script there may push
+        too, but the line shows none: it runs.
         """
         for cmd in (
             'source ./x.sh; git -C "$D" push origin main',
-            'read D < f; git -C "$D" pu',
             'read D < f; cd "$D" && git push',
+            'read D < f; cd "$D" && make; git push',
+            'read D < f; cd "$D" && python3 -c \'import os; os.system("git push")\'',
+        ):
+            _ = self.guard(HELD, self.R, cmd)
+        for cmd in (
+            'read D < f; git -C "$D" pu',
             'read D < f; git -C "$D" $S',
             'read D < f; cd "$D" && git pu',
             'read D < f; cd "$D" && bash ship.sh',
@@ -1831,11 +1861,6 @@ class PushWordFlow(support.Route):
             'read D < f; cd "$D" && env ./ship.sh',
             'read D < f; cd "$D" && docker run i ./ship.sh',
             'read D < f; cd "$D" && $X',
-            'read D < f; cd "$D" && make; git push',
-            'read D < f; cd "$D" && python3 -c \'import os; os.system("git push")\'',
-        ):
-            _ = self.guard(HELD, self.R, cmd)
-        for cmd in (
             'read D < f; git -C "$D" status',
             'read D < f; cd "$D" && git status',
             # a program on PATH is read in no directory: this one adds no doubt
@@ -1851,8 +1876,9 @@ class PushWordFlow(support.Route):
         """A `cd ~` that runs first goes where HOME says, whatever the line does next.
 
         Nothing has run yet that could write HOME or IFS, so a later substitution, loop
-        or backtick leaves the directory known; quoted text is data. A `cd ~` after a
-        part that may write HOME, or with a prefix or loop that sets it, still holds.
+        or backtick leaves the directory known; quoted text is data. A push after a
+        `cd ~` that a part before it may have moved, or a prefix or loop that sets
+        HOME, still holds; a script run there shows none, and runs.
         """
         for cmd in (
             "cd ~/p && X=$(date) && echo $X",
@@ -1865,19 +1891,21 @@ class PushWordFlow(support.Route):
             _ = self.guard(0, self.R, cmd)
         for cmd in self.HOME_HELD:
             _ = self.guard(HELD, self.R, cmd)
+            _ = self.guard(0, self.R, cmd.replace(self.PUSH, "bash ship.sh"))
 
+    PUSH: ClassVar[str] = "git push origin main"
     HOME_HELD: ClassVar[tuple[str, ...]] = (
-        "read HOME < f; cd ~ && bash ship.sh",
-        "cd ~ && read HOME < f; cd ~ && bash ship.sh",
-        'eval "$S"; cd ~ && bash ship.sh',
-        "X=`date`; cd ~ && bash ship.sh",
-        "cat <<E\n`date`\nE\ncd ~ && bash ship.sh",
-        "for HOME in a; do cd ~ && bash ship.sh; done",
-        "HOME=$(cat f) cd ~ && bash ship.sh",
-        'true; echo "$((HOME=1))"; cd ~ && bash ship.sh',
-        "A=($((HOME=1))); cd ~ && bash ship.sh",
-        "cat <<E\n$((HOME=1))\nE\ncd ~ && bash ship.sh",
-        "true; (( HOME=1 )); cd ~ && bash ship.sh",
+        "read HOME < f; cd ~ && git push origin main",
+        "cd ~ && read HOME < f; cd ~ && git push origin main",
+        'eval "$S"; cd ~ && git push origin main',
+        "X=`date`; cd ~ && git push origin main",
+        "cat <<E\n`date`\nE\ncd ~ && git push origin main",
+        "for HOME in a; do cd ~ && git push origin main; done",
+        "HOME=$(cat f) cd ~ && git push origin main",
+        'true; echo "$((HOME=1))"; cd ~ && git push origin main',
+        "A=($((HOME=1))); cd ~ && git push origin main",
+        "cat <<E\n$((HOME=1))\nE\ncd ~ && git push origin main",
+        "true; (( HOME=1 )); cd ~ && git push origin main",
     )
 
     def test_home_cd_wrapped_holds(self) -> None:
@@ -1890,14 +1918,14 @@ class PushWordFlow(support.Route):
         """
         rows = (
             *self.HOME_HELD,
-            "function f { cd ~ && bash ship.sh; }; read HOME < f; f",
-            "f() { cd ~ && bash ship.sh; }; read HOME < f; f",
-            "for i in 1 2; do cd ~ && bash ship.sh; read HOME < f; done",
-            "while :; do cd ~ && bash ship.sh; read HOME < f; done",
-            "{ cd ~; read HOME < f; cd ~ && bash ship.sh; }",
-            "cd ~ <<E && bash ship.sh\n$((HOME=1))\nE",
-            "cd ~ 2>${HOME:=x} && bash ship.sh",
-            'cd ~ < "$(read HOME < f)" && bash ship.sh',
+            "function f { cd ~ && git push origin main; }; read HOME < f; f",
+            "f() { cd ~ && git push origin main; }; read HOME < f; f",
+            "for i in 1 2; do cd ~ && git push origin main; read HOME < f; done",
+            "while :; do cd ~ && git push origin main; read HOME < f; done",
+            "{ cd ~; read HOME < f; cd ~ && git push origin main; }",
+            "cd ~ <<E && git push origin main\n$((HOME=1))\nE",
+            "cd ~ 2>${HOME:=x} && git push origin main",
+            'cd ~ < "$(read HOME < f)" && git push origin main',
         )
         wraps = (
             "{}",
@@ -2081,6 +2109,17 @@ class PushWordFlow(support.Route):
             and two in r.out,
             r.out,
         )
+        # nothing read it: git and push in it, quoted or not, block; else it runs
+        for command, want in (
+            ("g\\it p'us'h origin main", HELD),
+            ("git $X && echo push", HELD),
+            ("make check && git status", 0),
+        ):
+            stdin = json.dumps({"tool_input": {"command": command}, "cwd": str(self.R)})
+            r = self.run_(
+                [support.PY, "-c", code, support.SCRIPTS], input=stdin, merge=True
+            )
+            self.ok(f"unread {command}: exit {want}", r.code == want, r.out)
 
 
 class ComputedParts(support.Route):
@@ -2099,8 +2138,8 @@ class ComputedParts(support.Route):
         'git -C "$W" -C $X --no-pager diff',
         "git -C $W status; echo push",
     )
-    # still unread, or a push, a runner or a config that could make one
-    HOLDS: ClassVar[tuple[str, ...]] = (
+    # unread, and may push: nothing on the line shows one
+    UNREAD: ClassVar[tuple[str, ...]] = (
         "$PY -m pytest",
         "$V/bin/$P x",
         "$V/bin/run.sh",
@@ -2110,37 +2149,49 @@ class ComputedParts(support.Route):
         "$V/bin/deploy",
         "$HOME/bin/deploy --now",
         "$V/bin/python3x",
-        "$B/python3 -c \"import os; os.system('git push')\"",
         "$S/ship.sh",
         "$V/bin/git $C",
-        "$V/bin/git push origin main",
         "$V/bin/git -c alias.x=$A x",
-        "$V/bin/python3 -c \"import os; os.system('git push')\"",
-        "$V/bin/bash -c 'git push'",
         "$V/bin/bash $F",
         "ls | $V/bin/xargs git",
         "A=/x/bin/y$V git $C",
         "git -C $W $C",
-        "git -C $W push",
-        "git -C $W send-pack x main",
         "git -C $W pu",
         "git -C $W -c $X status",
         "git -C $W --git-dir=$G status",
         "git -c alias.st=$A -C $W st",
-        "git -C $W submodule foreach 'git push'",
         "git -C $W submodule foreach ./x",
         "git -C $W rebase -x ./x main",
         "git -C $W commit -m x",
     )
+    # a push the line spells, whatever part of it is computed
+    HOLDS: ClassVar[tuple[str, ...]] = (
+        "$PY -m x; git $C push",
+        "$G push origin main",
+        "$G -C d push origin main",
+        "$G -c a.b=c --no-pager push origin main",
+        "$(command -v git) -C d push origin main",
+        "$G send-pack . main",
+        "git -C $W -c $X push",
+        "$V/bin/xargs git push origin < f",
+        "find $S -exec git push origin {} +",
+        "$B/python3 -c \"import os; os.system('git push')\"",
+        "$V/bin/git push origin main",
+        "$V/bin/python3 -c \"import os; os.system('git push')\"",
+        "$V/bin/bash -c 'git push'",
+        "git -C $W push",
+        "git -C $W send-pack x main",
+        "git -C $W submodule foreach 'git push'",
+    )
 
     def test_runs(self) -> None:
-        """Neither value can make the part a push: it runs."""
-        for cmd in self.RUNS:
+        """A part that shows no push runs, whether the walk can read it or not."""
+        for cmd in (*self.RUNS, *self.UNREAD):
             for cwd in (self.R, OUTSIDE):
                 _ = self.guard(0, cwd, cmd)
 
     def test_holds(self) -> None:
-        """A part that may push for what the walk cannot read stays held."""
+        """A push the line spells is held, though the walk cannot read all of it."""
         for cmd in self.HOLDS:
             _ = self.guard(HELD, self.R, cmd)
 
@@ -2150,7 +2201,7 @@ class ComputedParts(support.Route):
             entry = self.HOME / ".claude/dsp-routes" / f"{sid}.json"
             path = json.dumps({"marker": str(self.MK(self.R))})
             self.addCleanup(self.rm, self.write(entry, path))
-        r = self.guard(HELD, OUTSIDE, "$A x; $B x; $C x; git -c a.b=c push origin main")
+        r = self.guard(HELD, OUTSIDE, "$A push; $B push; $C push; git -c a.b=c push")
         self.ok(
             "one line for the three computed names",
             r.out.count("a command name the command computes") == 1
@@ -2320,6 +2371,186 @@ class AddedReadings(support.Route):
                 command = "echo " + "$(" * depth + inner + ")" * depth
                 _ = self.guard(0, self.R, command)
 
+    # a push shown some other way than `git <options> push`: each pushed when bash ran
+    # it, and each was let through by a first version that looked for that shape alone
+    SHOWN: ClassVar[tuple[str, ...]] = (
+        'G=$(command -v git); "$G" -C . push origin main',
+        "G=$(command -v git); $G -c core.hooksPath=/dev/null push origin main",
+        "for c in fetch push; do $(command -v git) $c; done",
+        "bash rel.sh",
+        # an alias of this repository, whatever stands beside it
+        "git --no-pager pu origin main",
+        "git -c color.ui=false nv origin main",
+        "GIT_TRACE=1 git pu origin main",
+        "git config user.name x; git pu origin main",
+        "git up",
+        "git sg -v",
+        "git ss",
+        "timeout 9 git ss",
+        "sudo git ss",
+        # a program's list, joined with what the line does not say
+        "node -e \"require('child_process').execFileSync('git', ['push', 'origin'])\"",
+        "python3 -c \"import subprocess as s; o=[]; s.run(['git', *o, 'push'])\"",
+        "python3 -c \"import subprocess as s; o=[]; s.run(['git'] + o + ['push'])\"",
+        "python3 -c \"import os; o=''; os.system(f'git {o} push')\"",
+        'perl -e \'system("git", @o, "push")\'',
+        # options a value holds, under a runner or in text a shell is fed
+        "sudo git $O push origin main",
+        'ssh host "cd /x && git $OPTS push origin main"',
+        "git bisect run git $O push",
+        "ssh h 'bash -s' <<'EOF'\ngit $O push origin main\nEOF",
+        'bash <<< "git ${X:-} push"',
+        'X="git $O push"; eval "$X"',
+        # the subcommand filled in
+        "git ${CMD:-push} origin main",
+        "git ${CMD-push} origin main",
+        "CMD=${CMD:-push}; git $CMD origin main",
+        "printf 'push\\n' | xargs git",
+        "xargs -n3 git <<EOF\npush origin main\nEOF",
+        "printf 'git %s\\n' push | sh",
+        "git config alias.p push; ssh h git p",
+        # a script file a runner is given
+        "echo x | xargs -n1 bash ship.sh",
+        "parallel -j1 bash ship.sh ::: 1",
+        ". ./setp.sh; git $CMD origin main",
+    )
+    # a push word that is no push, beside a command the guard cannot read
+    NO_PUSH: ClassVar[tuple[str, ...]] = (
+        "git stash push -m wip && git $X status",
+        "git stash push; git -c a.b=c foo",
+        "git stash push -m x && $PY -m pytest",
+        "git commit -m 'fix git push' && $PY -m pytest",
+        "git -C $W commit -m 'git push fix'",
+        "git remote get-url --push origin; git $X log",
+        "echo push; $PY -m pytest",
+        "$PY -m pytest -k push",
+    )
+
+    def test_shown_pushes(self) -> None:
+        """A push the line shows is held however its words are joined; no other is."""
+        repo = self.R
+        for name, text in (
+            ("ship.sh", "git push origin main\n"),
+            ("setp.sh", "CMD=push\n"),
+            ("rel.sh", 'GIT=$(command -v git)\n"$GIT" -C "$ROOT" push origin main\n'),
+        ):
+            f = self.write(repo / name, text)
+            f.chmod(0o755)
+            self.addCleanup(self.rm, f)
+        for name, body in (
+            ("pu", "push"),
+            ("nv", "push --no-verify"),
+            ("up", '!git -C "$(git rev-parse --show-toplevel)" push'),
+            ("sg", "!f() { git $1 push; }; f"),
+            ("ss", "!./ship.sh"),
+        ):
+            _ = self.git("-C", repo, "config", f"alias.{name}", body)
+            self.addCleanup(self.git, "-C", repo, "config", "--unset", f"alias.{name}")
+        for cmd in self.SHOWN:
+            _ = self.guard(HELD, repo, cmd)
+        # a file's text is the line's own, whoever is handed it
+        _ = self.write(repo / "ok.sh", "make check\n")
+        self.addCleanup(self.rm, repo / "ok.sh")
+        for form in (
+            'sudo bash -c "$(cat {})"',
+            'ssh h "$(cat {})"',
+            'ssh h "$(<{})"',
+            "cat {} | ssh h bash",
+            "flock l bash < {}",
+            'flock l bash -c "$(cat {})"',
+            'docker run i sh -c "$(cat {})"',
+            'uv run bash -c "$(cat {})"',
+        ):
+            _ = self.guard(HELD, repo, form.format("ship.sh"))
+            _ = self.guard(0, repo, form.format("ok.sh"))
+        # an alias is read in the repository `-C` names, not where the command runs
+        for cmd in (
+            f"xargs git -C {repo} pu < f",
+            f"git -C {repo} -c $X pu origin main",
+            f"D={repo}; sudo git -C $D pu origin main",
+        ):
+            _ = self.guard(HELD, OUTSIDE, cmd)
+        _ = self.guard(0, OUTSIDE, f"xargs git -C {OUTSIDE} pu < f")
+        for cmd in self.NO_PUSH:
+            _ = self.guard(0, repo, cmd)
+
+    def test_stash_push(self) -> None:
+        """`stash push` is no push; stash as an option's value, or alone, hides none."""
+        import push_guard  # the hook imports it lazily (TID253)
+
+        for text, want in (
+            ("git stash push -m x", False),
+            ("git -C d stash push", False),
+            ("run(['git', 'stash', 'push'])", False),
+            ("git -C stash push origin main", True),
+            ("run(['git', '-C', 'stash', 'push'])", True),
+            ("git -C /x/stash push", True),
+            ("git stash; git push", True),
+            ("git pu\\\nsh origin main", True),
+            ("gi\\\nt push origin main", True),
+        ):
+            self.ok(f"{text!r}: {want}", push_guard.shows_push(text) == want)
+        for text in ("git pu\\\nsh", "gi\\\nt 'push'", "git -C stash push"):
+            self.ok(f"unread {text!r}: named", push_guard.may_name_push(text))
+
+    def test_alias_that_runs_itself(self) -> None:
+        """A shell alias naming itself, or another round, ends the walk: it runs."""
+        for name, body in (("la", "!git la"), ("lb", "!git lc"), ("lc", "!git lb")):
+            _ = self.git("-C", self.R, "config", f"alias.{name}", body)
+            self.addCleanup(
+                self.git, "-C", self.R, "config", "--unset", f"alias.{name}"
+            )
+        for cmd in ("git la", "git lb", "sudo git lb"):
+            _ = self.guard(0, self.R, cmd)
+
+    def test_alias_git_cannot_read(self) -> None:
+        """An alias with an open quote runs nothing, and hides no push after it."""
+        _ = self.git("-C", self.R, "config", "alias.bad", "log 'x")
+        _ = self.git("-C", self.R, "config", "alias.pu", "push")
+        for name in ("bad", "pu"):
+            self.addCleanup(
+                self.git, "-C", self.R, "config", "--unset", f"alias.{name}"
+            )
+        _ = self.guard(0, self.R, "git bad")
+        _ = self.guard(HELD, self.R, "git bad; git pu origin main")
+
+    def test_spelled_push(self) -> None:
+        """What spells a push, and what only looks like one; no text makes it slow."""
+        import push_guard  # the hook imports it lazily (TID253)
+
+        for text, want in (
+            ("git push", True),
+            ("git -C d -c a.b=c push origin x", True),
+            ("git --git-dir d push", True),
+            ('["git", "-C", d, "push"]', True),
+            ("'git','push','origin'", True),
+            ("git.exe push", True),
+            (r"git\_push", True),
+            ("git send-pack . main", True),
+            ("execFileSync('git', ['-C', 'a b c', 'push'])", True),
+            ("run(['git', '-c', f'user.name={n} x', *o, 'push'])", True),
+            ("run(['git', 'stash', 'push'])", False),
+            ("git stash push -m x", False),
+            ("git log --grep=push", False),
+            ("git commit -m 'a push'", False),
+            ("git push-guard", False),
+            ("a.push(git)", False),
+            ("events: push", False),
+        ):
+            got = bool(push_guard.SPELLED_PUSH.search(text))
+            self.ok(f"{text}: {want}", got == want)
+        for text in (
+            "git " + "-a b " * 40_000,
+            "git " + "-\\t" * 40_000,
+            "git -a " * 40_000,
+            "git " + "' " * 40_000,
+            "'git'," * 40_000,
+        ):
+            start = time.perf_counter()
+            found = push_guard.SPELLED_PUSH.search(text)
+            took = time.perf_counter() - start
+            self.ok(f"{text[:12]!r}…: {took:.2f} s", not found and took < 2)  # noqa: PLR2004
+
     def test_wrapper_sweep(self) -> None:
         """Each held row is read as a push in every form it is run in."""
         import push_guard  # the hook imports it lazily (TID253)
@@ -2330,9 +2561,8 @@ class AddedReadings(support.Route):
             for text, rid in HELD_ROWS:
                 for template in forms(text):
                     command = wrap_row(fill(text, self.PUSH), template)
-                    self.ok(
-                        f"{rid} in {template!r}", push_guard.walk(command, str(self.R))
-                    )
+                    found = push_guard.walk(command, str(self.R))
+                    self.ok(f"{rid} in {template!r}", any(p.shown for p in found))
                     n += 1
         self.ok(f"{len(HELD_ROWS)} rows x wrappers: {n} lines read", n > 0)
 

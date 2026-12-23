@@ -113,11 +113,11 @@ GATES_PUSH = (
     "`delta=` stamps",
     "a near-host push skips the gate proof, never the review",
     "`git -C <dir> push`",
-    "`RUNNER_READS`",
+    "holds only a push the command shows",
+    "**A command that may push but shows none runs**",
+    "Two cases have no second check",
     "`'pu'+'sh'`",
     "`@(push)`",
-    *("a directory change the guard cannot read", '`read D < f; cd "$D"`'),
-    "a script by a relative path",
     "a command git runs from its config",
 )
 GATES_PUSH_OLD = "a push is checked only as a command of its own"
