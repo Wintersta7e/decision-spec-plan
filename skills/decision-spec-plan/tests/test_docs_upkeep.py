@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The install docs name every plugin the marketplace lists, the upkeep one included.
 
-The upkeep plugin is read as files only, never imported; an installed copy of this
-plugin has no folder beside it, and these tests skip there.
+The upkeep plugin is read as files only, never imported. An installed copy may have it
+beside this one, but never the repo's own files: these tests skip there.
 """
 
 import json
@@ -15,10 +15,7 @@ from support import PLUGIN
 
 REPO = PLUGIN.parents[1]
 MARKETPLACE = REPO / ".claude-plugin" / "marketplace.json"
-has_upkeep = unittest.skipUnless(
-    (REPO / "skills/project-upkeep").is_dir(),
-    "the upkeep plugin is not beside this one",
-)
+in_repo = unittest.skipUnless(MARKETPLACE.is_file(), "no marketplace: not the repo")
 
 
 def layout(readme: str) -> str:
@@ -27,7 +24,7 @@ def layout(readme: str) -> str:
     return found.group(1) if found else ""
 
 
-@has_upkeep
+@in_repo
 class UpkeepDocs(support.Sandbox):
     """README.md and INSTALL.md install both plugins and name the upkeep switch."""
 
