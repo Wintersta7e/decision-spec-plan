@@ -17,6 +17,7 @@ import pathlib
 import re
 import tempfile
 import time
+from collections.abc import Callable
 from unittest import mock
 
 import shell_cmd
@@ -325,6 +326,21 @@ class ArgumentData(support.Route):
 class FillCap(support.Route):
     """The cap on body commands read for one line keeps a fan-out line fast."""
 
+    @staticmethod
+    def fastest(
+        cpu: Callable[[], float], name: str, stand_in: Callable[..., object]
+    ) -> tuple[float, float]:
+        """The least cpu() with stand_in for argflow's name, and the least without.
+
+        The two take turns, so a busy moment of the machine slows both, not one.
+        """
+        base = took = float("inf")
+        for _ in range(7):
+            with mock.patch.object(argflow, name, stand_in):
+                base = min(base, cpu())
+            took = min(took, cpu())
+        return base, took
+
     def test_fan_out_time(self) -> None:
         """A fan-out line reads within 3x its reading without function bodies."""
         from dsp_route.outward import line_state  # the hook imports it lazily (TID253)
@@ -340,9 +356,7 @@ class FillCap(support.Route):
             """No filled calls: the reading before function bodies were read."""
             return []
 
-        with mock.patch.object(argflow, "filled_calls", none):
-            base = min(cpu() for _ in range(3))
-        took = min(cpu() for _ in range(3))
+        base, took = self.fastest(cpu, "filled_calls", none)
         print(f"base {base:.3f}s, capped {took:.3f}s")  # noqa: T201
         self.ok("base measured", base > 0, base)
         self.ok("within 3x the base", took <= 3 * base, (took, base))
@@ -388,9 +402,7 @@ class FillCap(support.Route):
             """No proof: the reading before function arguments were proved data."""
             return True
 
-        with mock.patch.object(argflow, "runs_argument", executable):
-            base = min(cpu() for _ in range(3))
-        took = min(cpu() for _ in range(3))
+        base, took = self.fastest(cpu, "runs_argument", executable)
         print(f"base {base:.3f}s, proofs capped {took:.3f}s")  # noqa: T201
         self.ok("base measured", base > 0, base)
         self.ok("within 3x the base", took <= 3 * base, (took, base))
