@@ -996,6 +996,18 @@ class Monitor:
         return self.code
 
 
+def fastest(*runs: Callable[[], float], rounds: int = 3) -> list[float]:
+    """The least seconds each run returns over the rounds, the runs taking turns.
+
+    For a test that compares timings: a busy moment of the machine then slows every
+    run's samples, not all of one's.
+    """
+    best = [float("inf")] * len(runs)
+    for _ in range(rounds):
+        best = [min(b, run()) for b, run in zip(best, runs, strict=True)]
+    return best
+
+
 def _first_line(proc: subprocess.Popen[str], timeout: float) -> str:
     """Proc's first stdout line within timeout; "" when it ends or the time runs out."""
     out: IO[str] | None = proc.stdout

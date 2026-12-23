@@ -1227,25 +1227,26 @@ class UnknownPasses(support.Route):
                 if outward.outward_kind(c):
                     _ = excerpt(" ".join(c.argv), line, c.origin)
 
-        def best(run: typing.Callable[[], object]) -> float:
-            times: list[float] = []
-            for _ in range(3):
-                for module in (shell_cmd, commands, outward):
-                    namespace: dict[str, object] = vars(module)
-                    for value in list(namespace.values()):
-                        clear: object = getattr(value, "cache_clear", None)
-                        if callable(clear):
-                            _ = clear()
-                start = time.process_time()
-                _ = run()
-                times.append(time.process_time() - start)
-            return min(times)
+        def cpu(run: typing.Callable[[], object]) -> float:
+            for module in (shell_cmd, commands, outward):
+                namespace: dict[str, object] = vars(module)
+                for value in list(namespace.values()):
+                    clear: object = getattr(value, "cache_clear", None)
+                    if callable(clear):
+                        _ = clear()
+            start = time.process_time()
+            _ = run()
+            return time.process_time() - start
 
-        head = best(base)
-        held = best(lambda: outward.line_state(line))
         parts = outward._outward_parts  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-        every = best(
-            lambda: excerpts([c for c, _ in parts(commands.read_line(line))], line)
+
+        def all_parts() -> object:
+            return excerpts([c for c, _ in parts(commands.read_line(line))], line)
+
+        head, held, every = support.fastest(
+            lambda: cpu(base),
+            lambda: cpu(lambda: outward.line_state(line)),
+            lambda: cpu(all_parts),
         )
         print(f"head {head:.3f}s held {held:.3f}s every part {every:.3f}s")  # noqa: T201
         self.ok("base measured", head > 0, head)

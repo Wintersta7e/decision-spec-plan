@@ -5,7 +5,7 @@
 own output, redirected or copied, passes.
 """
 
-import statistics
+import functools
 import subprocess
 import time
 import unittest
@@ -403,6 +403,12 @@ class GateLogWrites(support.Route):
             code, out = 124, "timed out after 20 s"
         return code, out, time.monotonic() - start
 
+    def _passed(self, command: str) -> float:
+        """The hook's seconds for a lead's Bash command it lets pass in silence."""
+        code, out, took = self._read(command)
+        self.ok("read and passed", code == 0 and out == "", (code, out))
+        return took
+
     def _linear_time(self) -> None:
         """Long lines are read in linear time; an agent never acts on the host."""
         # a line of many calls is read in linear time
@@ -426,13 +432,15 @@ class GateLogWrites(support.Route):
         )
         # (a read-only `gh` pair: one off the forge's read-only list is asked, below)
         _ = self.hook("ask:gh pr x", leadbash("s1", "gh pr x"))
-        short = statistics.median(self._read("gh pr view")[2] for _ in range(3))
         for long in ("gh pr view " * 1000, "git x push y " * 1000):
-            code, out, took = self._read(long)
+            short, took = support.fastest(
+                functools.partial(self._passed, "gh pr view"),
+                functools.partial(self._passed, long),
+            )
             self.ok(
                 f"a {len(long)}-byte line is read in {took / short:.1f} short reads",
-                code == 0 and out == "" and took < LINE_RATIO * short,
-                f"{took} s, a short line {short} s, {out}",
+                took < LINE_RATIO * short,
+                f"{took} s, a short line {short} s",
             )
         _ = self.hook(
             "deny:a route agent never runs one", self.inagent("x1", "gh pr close 5")

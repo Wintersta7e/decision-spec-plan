@@ -330,15 +330,14 @@ class FillCap(support.Route):
     def fastest(
         cpu: Callable[[], float], name: str, stand_in: Callable[..., object]
     ) -> tuple[float, float]:
-        """The least cpu() with stand_in for argflow's name, and the least without.
+        """The least cpu() with stand_in for argflow's name, and the least without."""
 
-        The two take turns, so a busy moment of the machine slows both, not one.
-        """
-        base = took = float("inf")
-        for _ in range(7):
+        def plain() -> float:
+            """One cpu() with the stand-in."""
             with mock.patch.object(argflow, name, stand_in):
-                base = min(base, cpu())
-            took = min(took, cpu())
+                return cpu()
+
+        base, took = support.fastest(plain, cpu, rounds=7)
         return base, took
 
     def test_fan_out_time(self) -> None:

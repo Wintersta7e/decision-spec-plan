@@ -15,6 +15,7 @@ The bash checks skip when bash is absent.
 """
 
 import ast
+import functools
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ import pytest
 from typing_extensions import override
 
 import shell_cmd
+import support
 from reading_rows import (
     BASH_52_ONLY,
     BASH_SETUP,
@@ -936,23 +938,23 @@ class ReadTime(Checks):
             "push_guard.walk": push_guard.walk,
         }
 
-        def best(reader: Callable[[str, str], object], text: str) -> float:
-            """The fastest of 3 reads of text in CPU seconds, each from empty caches.
+        def cpu(reader: Callable[[str, str], object], text: str) -> float:
+            """One read of text in CPU seconds, from empty caches.
 
             CPU time, not wall-clock: other work on the cores (an xdist worker beside
             this one) stretches the wall-clock of one point and not the other.
             """
-            times: list[float] = []
-            for _ in range(3):
-                clear_caches()
-                start = time.process_time()
-                _ = reader(text, cwd)
-                times.append(time.process_time() - start)
-            return min(times)
+            clear_caches()
+            start = time.process_time()
+            _ = reader(text, cwd)
+            return time.process_time() - start
 
         for shape, line in self.SHAPES.items():
             for name, reader in readers.items():
-                t1, t10 = best(reader, line(1000)), best(reader, line(10000))
+                t1, t10 = support.fastest(
+                    functools.partial(cpu, reader, line(1000)),
+                    functools.partial(cpu, reader, line(10000)),
+                )
                 r = t10 / t1
                 msg = f"{name} {shape}: {t1:.3f} s / {t10:.3f} s = {r:.1f}"
                 msg += f" (< {self.RATIO})"
