@@ -76,6 +76,8 @@ Run sets H, G and the r5 clean room were measured in today's units.
 Opus 5.6 and Sonnet 5.6 cost the same per token as 5.5, so the units stand (read 2026-12-22). Every
 measurement here predates them, and an effort level does not buy the same amount of thinking on both:
 treat the medians as unmeasured on 5.6 until a route on it replaces them.
+Two roles have a first figure on Opus 5.6 at `high`, from a replay (2 runs each, 2026-12-23): markers
+0.36M and 0.36M, a spec harvester 1.0M and 1.2M.
 
 **Run sets, per role** (converted):
 
